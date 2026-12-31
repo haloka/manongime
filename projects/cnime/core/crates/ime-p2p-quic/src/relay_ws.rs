@@ -20,10 +20,15 @@ use zeroize::Zeroizing;
 use crate::hub::{
     AuthRejectKind, HubError, RelayOpenResponse, classify_http_401_code, extract_authority,
     format_uuid, is_loopback_http_url, is_loopback_ws_url, is_valid_authority, is_valid_port,
-    is_valid_relay_ws_path, parse_error_status, parse_uuid_bytes, validate_relay_open_response,
+    is_valid_relay_ws_path, parse_error_status_with_retry_after, parse_uuid_bytes,
+    validate_relay_open_response,
 };
 use crate::pairing::strip_disallowed_and_truncate;
-use crate::stun_mux::{RelayState, is_virtual_relay_ip};
+use crate::protocol::{
+    CNIME_PROTO_HTTP_HEADER, CNIME_PROTO_HTTP_HEADER_VALUE, CNIME_PROTOCOL_MISMATCH_CODE,
+    RelayTransportKind, parse_retry_after_secs,
+};
+use crate::stun_mux::{LeasedPacketBuf, RelaySlotGuard, is_virtual_relay_ip};
 
 pub const MAX_RELAY_DATAGRAM_BYTES: usize = 2048;
 pub const RELAY_READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,10 +55,13 @@ const IO_CHUNK_BYTES: usize = 4096;
 pub(crate) const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// Custom WebSocket close codes (`docs/ime-relay-design.md` §3.3 & §4.2(2)).
+/// Custom WebSocket close codes.
 pub const WS_CLOSE_SUPERSEDED: u16 = 4001;
 pub const WS_CLOSE_PASSPORT_EXPIRED: u16 = 4002;
 pub const WS_CLOSE_PASSPORT_SUPERSEDED: u16 = 4003;
+pub const WS_CLOSE_PROTOCOL_MISMATCH: u16 = 4004;
+pub const WS_CLOSE_DAILY_QUOTA_EXCEEDED: u16 = 4008;
+pub const WS_CLOSE_MONTHLY_FUSE_TRIPPED: u16 = 4009;
 pub const WS_CLOSE_POLICY_VIOLATION: u16 = 1008;
 
 const OP_CONT: u8 = 0x00;
@@ -72,7 +80,11 @@ pub enum RelayError {
     Proxy(String),
     Tls(String),
     Io(String),
-    HttpStatus { status: u16, code: String },
+    HttpStatus {
+        status: u16,
+        code: String,
+        retry_after_secs: Option<u64>,
+    },
     Handshake(String),
     Protocol(String),
     FrameTooLarge { len: usize, max: usize },
@@ -101,6 +113,88 @@ impl RelayError {
         )
     }
 
+    /// Returns `true` ONLY when an authoritative protocol mismatch occurred:
+    /// HTTP `426` with `code == "protocol_version_mismatch"` (distinguished from proxy
+    /// `426 upgrade_required`), or WS Close `4004`.
+    #[must_use]
+    pub fn is_protocol_version_mismatch(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus {
+                status: 426,
+                code,
+                ..
+            } if code == CNIME_PROTOCOL_MISMATCH_CODE
+        ) || matches!(
+            self,
+            Self::Closed {
+                code: Some(WS_CLOSE_PROTOCOL_MISMATCH),
+                ..
+            }
+        )
+    }
+
+    /// Returns `true` on HTTP `429 daily_quota_exceeded` or WS Close `4008`.
+    #[must_use]
+    pub fn is_daily_quota_exceeded(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus {
+                status: 429,
+                code,
+                ..
+            } if code == "daily_quota_exceeded"
+        ) || matches!(
+            self,
+            Self::Closed {
+                code: Some(WS_CLOSE_DAILY_QUOTA_EXCEEDED),
+                ..
+            }
+        )
+    }
+
+    /// Returns `true` on HTTP `503 monthly_fuse_tripped` / `quota_table_full` or WS Close `4009`.
+    #[must_use]
+    pub fn is_monthly_fuse_or_table_full(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus {
+                status: 503,
+                code,
+                ..
+            } if matches!(code.as_str(), "monthly_fuse_tripped" | "quota_table_full")
+        ) || matches!(
+            self,
+            Self::Closed {
+                code: Some(WS_CLOSE_MONTHLY_FUSE_TRIPPED),
+                ..
+            }
+        )
+    }
+
+    /// Returns `true` on node quota/fuse rejection: HTTP `429 daily_quota_exceeded`,
+    /// HTTP `503 monthly_fuse_tripped` / `quota_table_full`, or WS Close `4008` / `4009`.
+    #[must_use]
+    pub fn is_quota_or_fuse_rejected(&self) -> bool {
+        self.is_daily_quota_exceeded() || self.is_monthly_fuse_or_table_full()
+    }
+
+    /// Returns server-supplied `Retry-After` seconds from HTTP status headers or WS Close
+    /// `4008`/`4009` reasons (`retry_after=<sec>`), clamped to `1..=MAX_RETRY_AFTER_SECS`.
+    #[must_use]
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::HttpStatus {
+                retry_after_secs, ..
+            } => *retry_after_secs,
+            Self::Closed {
+                code: Some(WS_CLOSE_DAILY_QUOTA_EXCEEDED | WS_CLOSE_MONTHLY_FUSE_TRIPPED),
+                reason,
+            } => parse_ws_close_retry_after_secs(reason),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn is_revocations_not_synced(&self) -> bool {
         matches!(
@@ -108,6 +202,7 @@ impl RelayError {
             Self::HttpStatus {
                 status: 503,
                 code,
+                ..
             } if code == "revocations_not_synced"
         )
     }
@@ -116,7 +211,9 @@ impl RelayError {
     #[must_use]
     pub fn auth_reject_kind(&self) -> Option<AuthRejectKind> {
         match self {
-            Self::HttpStatus { status: 401, code } => Some(classify_http_401_code(code)),
+            Self::HttpStatus {
+                status: 401, code, ..
+            } => Some(classify_http_401_code(code)),
             Self::Closed {
                 code: Some(WS_CLOSE_PASSPORT_EXPIRED),
                 ..
@@ -140,6 +237,21 @@ impl RelayError {
     }
 }
 
+fn parse_ws_close_retry_after_secs(reason: &str) -> Option<u64> {
+    for tok in reason.split_ascii_whitespace() {
+        let Some(raw) = tok.strip_prefix("retry_after=") else {
+            continue;
+        };
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(secs) = raw.parse::<u64>() {
+            return Some(secs.clamp(1, crate::protocol::MAX_RETRY_AFTER_SECS));
+        }
+    }
+    None
+}
+
 impl Display for RelayError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -147,7 +259,7 @@ impl Display for RelayError {
             Self::Proxy(m) => write!(f, "relay proxy error: {m}"),
             Self::Tls(m) => write!(f, "relay TLS error: {m}"),
             Self::Io(m) => write!(f, "relay IO error: {m}"),
-            Self::HttpStatus { status, code } => {
+            Self::HttpStatus { status, code, .. } => {
                 if code.is_empty() {
                     write!(f, "relay HTTP upgrade rejected: {status}")
                 } else {
@@ -1079,6 +1191,7 @@ pub(crate) fn validate_upgrade_response(
         return Err(RelayError::HttpStatus {
             status,
             code: String::new(),
+            retry_after_secs: None,
         });
     }
     let mut has_upgrade = false;
@@ -1580,13 +1693,31 @@ async fn read_http_body_bounded(
     Ok((std::mem::take(&mut stream.leftover), false))
 }
 
-/// Fully async, cancel-safe `POST /api/v1/ime/relay/open` client using `Connection: keep-alive`
-/// and returning a [`ReusableRelayTransport`] when the stream is cleanly reusable for a
-/// same-origin `GET /api/v1/ime/relay` WebSocket Upgrade.
+/// Fully async, cancel-safe `POST /api/v1/ime/relay/open` client (WSS transport) using
+/// `Connection: keep-alive` and returning a [`ReusableRelayTransport`] for same-origin WS Upgrade reuse.
 pub async fn open_relay_reusable_async(
     signal_base_url: &str,
     passport: &str,
     target_device_id_uuid: &str,
+    timeout: Duration,
+) -> Result<PreparedRelayOpen, HubError> {
+    open_relay_reusable_with_transport_async(
+        signal_base_url,
+        passport,
+        target_device_id_uuid,
+        RelayTransportKind::Wss,
+        timeout,
+    )
+    .await
+}
+
+/// Fully async, cancel-safe `POST /api/v1/ime/relay/open` client supporting explicit single-transport
+/// selection (`"udp"` or `"wss"`).
+pub async fn open_relay_reusable_with_transport_async(
+    signal_base_url: &str,
+    passport: &str,
+    target_device_id_uuid: &str,
+    transport: RelayTransportKind,
     timeout: Duration,
 ) -> Result<PreparedRelayOpen, HubError> {
     let target_bytes = parse_uuid_bytes(target_device_id_uuid.trim())?;
@@ -1596,7 +1727,16 @@ pub async fn open_relay_reusable_async(
         std::env::var(k).ok()
     })
     .map_err(|e| HubError::Http(e.to_string()))?;
-    open_relay_async_inner(origin, proxy, passport, &target_bytes, timeout, None).await
+    open_relay_async_inner(
+        origin,
+        proxy,
+        passport,
+        &target_bytes,
+        transport,
+        timeout,
+        None,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1610,14 +1750,20 @@ pub(crate) async fn open_relay_reusable_async_with_tls_config(
     let target_bytes = parse_uuid_bytes(target_device_id_uuid.trim())?;
     let origin =
         parse_hub_origin(signal_base_url).map_err(|e| HubError::InvalidUrl(e.to_string()))?;
-    open_relay_async_inner(origin, None, passport, &target_bytes, timeout, Some(tls_cfg)).await
+    open_relay_async_inner(
+        origin,
+        None,
+        passport,
+        &target_bytes,
+        RelayTransportKind::Wss,
+        timeout,
+        Some(tls_cfg),
+    )
+    .await
 }
 
 /// Fully async, cancel-safe `POST /api/v1/ime/relay/open` client reusing the zero-dependency
 /// TCP + HTTP `CONNECT` proxy + `rustls-platform-verifier` TLS transport.
-/// Authenticates strictly with a cloud `Passport` (NEVER `device_token_b64`).
-/// Dropping this future immediately tears down the underlying socket without blocking worker threads.
-/// Never follows 3xx redirects; only HTTP 401 satisfies `HubError::is_unauthorized()`.
 pub async fn open_relay_async(
     signal_base_url: &str,
     passport: &str,
@@ -1635,15 +1781,18 @@ async fn open_relay_async_inner(
     proxy: Option<ProxyConfig>,
     passport: &str,
     target_device_id: &[u8; 16],
+    transport: RelayTransportKind,
     timeout: Duration,
     tls_cfg_override: Option<Arc<rustls::ClientConfig>>,
 ) -> Result<PreparedRelayOpen, HubError> {
     #[derive(Serialize)]
     struct OpenRelayReq {
         target_device_id: String,
+        transport: RelayTransportKind,
     }
     let body = serde_json::to_vec(&OpenRelayReq {
         target_device_id: format_uuid(target_device_id),
+        transport,
     })
     .map_err(|_| HubError::Decode("failed to encode relay open request".to_owned()))?;
     let clean_passport = Zeroizing::new(passport.trim().to_owned());
@@ -1654,11 +1803,12 @@ async fn open_relay_async_inner(
     {
         return Err(HubError::Decode("invalid passport header value".to_owned()));
     }
-    let mut req = Zeroizing::new(String::with_capacity(256 + clean_passport.len()));
+    let mut req = Zeroizing::new(String::with_capacity(288 + clean_passport.len()));
     let _ = write!(
         req,
         "POST /api/v1/ime/relay/open HTTP/1.1\r\n\
          Host: {}\r\n\
+         {}: {}\r\n\
          Content-Type: application/json\r\n\
          Accept: application/json\r\n\
          Authorization: Bearer {}\r\n\
@@ -1666,6 +1816,8 @@ async fn open_relay_async_inner(
          Connection: keep-alive\r\n\
          \r\n",
         origin.host_header,
+        CNIME_PROTO_HTTP_HEADER,
+        CNIME_PROTO_HTTP_HEADER_VALUE,
         clean_passport.as_str(),
         body.len(),
     );
@@ -1720,15 +1872,23 @@ async fn open_relay_async_inner(
         let is_http11 = header_bytes.starts_with(b"HTTP/1.1 ");
         let (status, headers) = parse_http_headers(&header_bytes, true)
             .map_err(|_| HubError::Http("invalid relay open response headers".to_owned()))?;
+        let retry_after_secs = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Retry-After"))
+            .and_then(|(_, v)| parse_retry_after_secs(v));
         let server_sent_connection_close = headers_have_token(&headers, "Connection", "close");
         let (resp_body, exact_body_framing) =
             read_http_body_bounded(&mut stream, &headers, MAX_OPEN_RELAY_RESP_BODY_BYTES).await?;
         if status != 200 {
-            return Err(parse_error_status(status, &resp_body));
+            return Err(parse_error_status_with_retry_after(
+                status,
+                &resp_body,
+                retry_after_secs,
+            ));
         }
         let resp: RelayOpenResponse = serde_json::from_slice(&resp_body)
             .map_err(|_| HubError::Decode("invalid relay open response json".to_owned()))?;
-        let response = validate_relay_open_response(resp)?;
+        let response = validate_relay_open_response(resp, transport)?;
         let reusable = if is_http11
             && !server_sent_connection_close
             && exact_body_framing
@@ -1748,9 +1908,6 @@ async fn open_relay_async_inner(
 }
 
 /// Performs the HTTP/1.1 WebSocket Upgrade exchange on an already-connected `RelayStream`.
-/// Returns `Err((err, received_any_response_bytes))` so same-origin Keep-Alive reuse can
-/// distinguish a zero-byte pre-response IO/EOF drop (safe for one fresh-dial fallback) from
-/// an explicit server HTTP rejection or post-response protocol error (never retried).
 async fn upgrade_ws_on_stream(
     mut stream: RelayStream,
     host_header: &str,
@@ -1763,11 +1920,12 @@ async fn upgrade_ws_on_stream(
     let ws_key = BASE64_STD.encode(key_bytes);
     let expected_accept = compute_ws_accept(&ws_key);
 
-    let mut req = Zeroizing::new(String::with_capacity(256 + clean_passport.len()));
+    let mut req = Zeroizing::new(String::with_capacity(288 + clean_passport.len()));
     let _ = write!(
         req,
         "GET {} HTTP/1.1\r\n\
          Host: {}\r\n\
+         {}: {}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: {}\r\n\
@@ -1776,6 +1934,8 @@ async fn upgrade_ws_on_stream(
          \r\n",
         ws_path,
         host_header,
+        CNIME_PROTO_HTTP_HEADER,
+        CNIME_PROTO_HTTP_HEADER_VALUE,
         ws_key,
         clean_passport,
     );
@@ -1791,8 +1951,6 @@ async fn upgrade_ws_on_stream(
     drop(req);
     stream.flush_all().await.map_err(|e| (e, false))?;
 
-    // Parse HTTP 101 response keeping ALL trailing bytes in `stream.leftover` so coalesced
-    // `welcome`, `{"event":"ready"}`, or `Binary` frames in the same TCP segment are preserved.
     let mut received_any_bytes = !stream.leftover.is_empty();
     let hdr_end = loop {
         if let Some(pos) = find_header_end(&stream.leftover) {
@@ -1830,21 +1988,36 @@ async fn upgrade_ws_on_stream(
     match validate_upgrade_response(&header_bytes, &expected_accept) {
         Ok(()) => Ok(stream),
         Err(RelayError::HttpStatus { status, .. }) => {
-            // Best-effort bounded read of JSON error code (e.g. `passport_expired`,
-            // `passport_superseded`, `passport_revoked`, `revocations_not_synced`).
+            // Best-effort bounded read of JSON error code & Retry-After (e.g. `426 protocol_version_mismatch`,
+            // `426 upgrade_required`, `429 daily_quota_exceeded`, `503 monthly_fuse_tripped`, `401 passport_expired`).
             let mut code = String::new();
-            if matches!(status, 401 | 403 | 429 | 503)
+            let mut retry_after_secs = None;
+            if matches!(status, 401 | 403 | 426 | 429 | 503)
                 && let Ok((_, headers)) = parse_http_headers(&header_bytes, true)
-                && let Ok(Ok((body, _))) = tokio::time::timeout(
+            {
+                retry_after_secs = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("Retry-After"))
+                    .and_then(|(_, v)| parse_retry_after_secs(v));
+                if let Ok(Ok((body, _))) = tokio::time::timeout(
                     Duration::from_millis(200),
                     read_http_body_bounded(&mut stream, &headers, MAX_UPGRADE_ERR_BODY_BYTES),
                 )
                 .await
-                && let HubError::Status { code: parsed, .. } = parse_error_status(status, &body)
-            {
-                code = parsed;
+                    && let HubError::Status { code: parsed, .. } =
+                        parse_error_status_with_retry_after(status, &body, retry_after_secs)
+                {
+                    code = parsed;
+                }
             }
-            Err((RelayError::HttpStatus { status, code }, true))
+            Err((
+                RelayError::HttpStatus {
+                    status,
+                    code,
+                    retry_after_secs,
+                },
+                true,
+            ))
         }
         Err(other) => Err((other, true)),
     }
@@ -2202,18 +2375,19 @@ impl RelayWsConn {
     }
 
     /// Full-duplex cancel-safe bridge pump transferring binary frames between this WebSocket
-    /// and a virtual relay slot in `P2pStunMuxSocket`.
+    /// and a virtual relay slot backed by `sdr_udp_relay::RelaySlotGuard`.
     pub(crate) async fn pump(
         &mut self,
-        relay_state: Arc<RelayState>,
-        slot_id: u16,
-        mut out_rx: mpsc::Receiver<Vec<u8>>,
+        slot: RelaySlotGuard,
+        mut out_rx: mpsc::Receiver<LeasedPacketBuf>,
         mut closed_rx: watch::Receiver<bool>,
+        mut sdr_closed_rx: Option<watch::Receiver<bool>>,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<(), RelayError> {
         let ready_deadline = (!self.ready).then(|| Instant::now() + RELAY_READY_TIMEOUT);
         loop {
-            if *cancel_rx.borrow() || *closed_rx.borrow() {
+            let sdr_closed = sdr_closed_rx.as_ref().is_some_and(|rx| *rx.borrow());
+            if *cancel_rx.borrow() || *closed_rx.borrow() || sdr_closed {
                 let _ = self.send_close_best_effort(1000, b"closed").await;
                 return Ok(());
             }
@@ -2232,7 +2406,7 @@ impl RelayWsConn {
                             ));
                         }
                         if !payload.is_empty() {
-                            relay_state.inject_inbound(slot_id, payload);
+                            let _ = slot.inject_inbound_slice(&payload);
                         }
                     }
                     WsFrame::Ping(payload) => {
@@ -2294,20 +2468,33 @@ impl RelayWsConn {
                         return Ok(());
                     }
                 }
+                _ = async {
+                    match sdr_closed_rx.as_mut() {
+                        Some(rx) => { let _ = rx.changed().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if sdr_closed_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        let _ = self.send_close_best_effort(1000, b"slot-closed").await;
+                        return Ok(());
+                    }
+                }
                 maybe_pkt = out_rx.recv(), if can_take_outbound => {
-                    if *cancel_rx.borrow() || *closed_rx.borrow() {
+                    let sdr_closed = sdr_closed_rx.as_ref().is_some_and(|rx| *rx.borrow());
+                    if *cancel_rx.borrow() || *closed_rx.borrow() || sdr_closed {
                         let _ = self.send_close_best_effort(1000, b"closed").await;
                         return Ok(());
                     }
                     match maybe_pkt {
                         Some(pkt) => {
-                            if pkt.is_empty() {
+                            let slice = pkt.as_slice();
+                            if slice.is_empty() {
                                 continue;
                             }
-                            if pkt.len() > MAX_RELAY_DATAGRAM_BYTES {
+                            if slice.len() > MAX_RELAY_DATAGRAM_BYTES {
                                 continue;
                             }
-                            let frame = encode_client_frame(OP_BINARY, &pkt)?;
+                            let frame = encode_client_frame(OP_BINARY, slice)?;
                             let _ = self.stream.queue_bytes(&frame, false)?;
                             let _ = self.stream.try_flush_tx();
                         }
@@ -2351,7 +2538,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     const TEST_SESSION_ID: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_";
-    const TEST_PASSPORT: &str = "v1.rk2026.eyJ2IjoxLCJraWQiOiJyazIwMjYiLCJleHAiOjE5OTk5OTk5OTl9.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const TEST_PASSPORT: &str = "v2.rk2026.eyJ2IjoyLCJwdiI6Miwia2lkIjoicmsyMDI2IiwicGsiOiJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBIiwidWUiOjEsImV4cCI6MTk5OTk5OTk5OX0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     fn test_ws_path() -> String {
         format!("/api/v1/ime/relay?session={TEST_SESSION_ID}")
@@ -2530,7 +2717,8 @@ mod tests {
             err,
             RelayError::HttpStatus {
                 status: 302,
-                code: String::new()
+                code: String::new(),
+                retry_after_secs: None,
             }
         );
         let rendered = format!("{err} {err:?}");
@@ -2925,6 +3113,8 @@ mod tests {
         let expected_bearer = format!("Bearer {TEST_PASSPORT}");
 
         let ok_json = serde_json::json!({
+            "protocol_version": 2,
+            "transport": "wss",
             "session_id": TEST_SESSION_ID,
             "relay_id": "jp-osaka-1",
             "ws_path": format!("/api/v1/ime/relay?session={TEST_SESSION_ID}"),
@@ -2936,6 +3126,8 @@ mod tests {
         })
         .to_string();
         let bad_low_json = serde_json::json!({
+            "protocol_version": 2,
+            "transport": "wss",
             "session_id": TEST_SESSION_ID,
             "relay_id": "jp-osaka-1",
             "ws_path": format!("/api/v1/ime/relay?session={TEST_SESSION_ID}"),
@@ -2946,6 +3138,8 @@ mod tests {
         })
         .to_string();
         let bad_high_json = serde_json::json!({
+            "protocol_version": 2,
+            "transport": "wss",
             "session_id": TEST_SESSION_ID,
             "relay_id": "jp-osaka-1",
             "ws_path": format!("/api/v1/ime/relay?session={TEST_SESSION_ID}"),
@@ -3093,6 +3287,8 @@ mod tests {
 
     fn test_ok_relay_open_json() -> String {
         serde_json::json!({
+            "protocol_version": 2,
+            "transport": "wss",
             "session_id": TEST_SESSION_ID,
             "relay_id": "jp-osaka-1",
             "ws_path": format!("/api/v1/ime/relay?session={TEST_SESSION_ID}"),
@@ -3504,7 +3700,8 @@ mod tests {
         let rm_env = crate::passport::sign_envelope(
             crate::passport::DOMAIN_RELAY_MAP,
             &crate::passport::RelayMapWire {
-                v: 1,
+                v: 2,
+                pv: crate::protocol::CNIME_NET_PROTOCOL_VERSION,
                 map_seq: 1,
                 generated_at: 1_798_400_000,
                 nodes: vec![crate::passport::RelayMapNode {
@@ -3513,7 +3710,9 @@ mod tests {
                     signal_base_url: "https://relay-jp1.socie.link".to_owned(),
                     relay_ws_base_url: "wss://relay-jp1.socie.link".to_owned(),
                     stun_addrs: vec![],
+                    udp_relay_addr: String::new(),
                     priority: 10,
+                    protocol_version: crate::protocol::CNIME_NET_PROTOCOL_VERSION,
                 }],
             },
             &[&sk],
@@ -4086,7 +4285,8 @@ mod tests {
                 err,
                 RelayError::HttpStatus {
                     status: 409,
-                    code: String::new()
+                    code: String::new(),
+                    retry_after_secs: None,
                 }
             );
             srv.await.unwrap();
@@ -4096,5 +4296,114 @@ mod tests {
                 "explicit HTTP 409 rejection must NOT trigger a second dial"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn upgrade_426_disambiguates_protocol_mismatch_vs_upgrade_required_and_parses_retry_after() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let cases = [
+                (
+                    "426 Upgrade Required",
+                    "Retry-After: 3600\r\n",
+                    r#"{"error":{"code":"protocol_version_mismatch","message":"require v2"}}"#,
+                ),
+                (
+                    "426 Upgrade Required",
+                    "",
+                    r#"{"error":{"code":"upgrade_required","message":"missing upgrade header"}}"#,
+                ),
+                (
+                    "429 Too Many Requests",
+                    "Retry-After: 7200\r\n",
+                    r#"{"error":{"code":"daily_quota_exceeded","message":"quota reached"}}"#,
+                ),
+                (
+                    "503 Service Unavailable",
+                    "Retry-After: 1800\r\n",
+                    r#"{"error":{"code":"monthly_fuse_tripped","message":"fuse"}}"#,
+                ),
+            ];
+            for (status_line, extra_hdr, body) in cases {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let req = read_http_req(&mut s).await;
+                assert!(req.contains("X-CNIME-Proto: 2\r\n"));
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        // 1. 426 + protocol_version_mismatch -> authoritative mismatch!
+        let err1 = RelayWsConn::connect(&base_url, &test_ws_path(), TEST_PASSPORT)
+            .await
+            .err()
+            .unwrap();
+        assert!(err1.is_protocol_version_mismatch());
+        assert_eq!(err1.retry_after_secs(), Some(3600));
+
+        // 2. 426 + upgrade_required -> NOT protocol mismatch!
+        let err2 = RelayWsConn::connect(&base_url, &test_ws_path(), TEST_PASSPORT)
+            .await
+            .err()
+            .unwrap();
+        assert!(!err2.is_protocol_version_mismatch());
+        assert_eq!(err2.http_status(), Some(426));
+
+        // 3. 429 daily_quota_exceeded with Retry-After clamped to 3600s.
+        let err3 = RelayWsConn::connect(&base_url, &test_ws_path(), TEST_PASSPORT)
+            .await
+            .err()
+            .unwrap();
+        assert!(err3.is_quota_or_fuse_rejected());
+        assert_eq!(err3.retry_after_secs(), Some(3600));
+
+        // 4. 503 monthly_fuse_tripped with Retry-After 1800s.
+        let err4 = RelayWsConn::connect(&base_url, &test_ws_path(), TEST_PASSPORT)
+            .await
+            .err()
+            .unwrap();
+        assert!(err4.is_quota_or_fuse_rejected());
+        assert_eq!(err4.retry_after_secs(), Some(1800));
+
+        // 5. WS close codes 4004 / 4008 / 4009 classification & retry_after=<sec> parsing.
+        assert!(
+            RelayError::Closed {
+                code: Some(WS_CLOSE_PROTOCOL_MISMATCH),
+                reason: "proto".to_owned(),
+            }
+            .is_protocol_version_mismatch()
+        );
+        let ws_4008 = RelayError::Closed {
+            code: Some(WS_CLOSE_DAILY_QUOTA_EXCEEDED),
+            reason: "daily_quota_exceeded retry_after=120".to_owned(),
+        };
+        assert!(ws_4008.is_quota_or_fuse_rejected());
+        assert!(ws_4008.is_daily_quota_exceeded());
+        assert!(!ws_4008.is_monthly_fuse_or_table_full());
+        assert_eq!(ws_4008.retry_after_secs(), Some(120));
+
+        let ws_4009 = RelayError::Closed {
+            code: Some(WS_CLOSE_MONTHLY_FUSE_TRIPPED),
+            reason: "monthly_fuse_tripped retry_after=99999".to_owned(),
+        };
+        assert!(ws_4009.is_quota_or_fuse_rejected());
+        assert!(ws_4009.is_monthly_fuse_or_table_full());
+        assert!(!ws_4009.is_daily_quota_exceeded());
+        assert_eq!(ws_4009.retry_after_secs(), Some(3600));
+
+        assert_eq!(
+            RelayError::Closed {
+                code: Some(WS_CLOSE_DAILY_QUOTA_EXCEEDED),
+                reason: "daily_quota_exceeded".to_owned(),
+            }
+            .retry_after_secs(),
+            None
+        );
+
+        srv.await.unwrap();
     }
 }

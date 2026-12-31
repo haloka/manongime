@@ -6,15 +6,29 @@ use std::io;
 use std::path::Path;
 
 use aws_lc_rs::digest::{SHA384, digest};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use ime_context::{ContextFeaturesV2, semantic_token_suffixes};
+use miniz_oxide::DataFormat;
+use miniz_oxide::deflate::compress_to_vec;
+use miniz_oxide::inflate::stream::{InflateState, inflate};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 const MAGIC: &[u8; 8] = b"CNIMEUD1";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const MIN_READABLE_VERSION: u32 = 1;
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 const SYNC_CHUNK_MAGIC: &[u8; 8] = b"CNIMEUDK";
+pub const SYNC_CHUNK_Z_MAGIC: &[u8; 8] = b"CNIMEUDZ";
+pub const SYNC_CODEC_RAW: u8 = 0;
+pub const SYNC_CODEC_DEFLATE: u8 = 1;
 pub const MAX_SYNC_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_SYNC_CHUNK_TARGET_BYTES: usize = 1024 * 1024;
+pub const MAX_SYNC_CHUNKS_PER_ROUND: usize = 128;
+pub const MAX_SYNC_ROUND_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_SYNC_COMPRESSION_RATIO: usize = 20;
+pub const SYNC_RATIO_MIN_RAW_BYTES: usize = 64 * 1024;
+pub const SYNC_WATERMARKS_V2_FILENAME: &str = "sync-watermarks-v2.json";
+pub const SYNC_WATERMARKS_V2_VERSION: u32 = 2;
 pub const MAX_TOMBSTONES: usize = 4_096;
 pub const MAX_USER_TERMS: usize = 100_000;
 pub const MAX_LEARNED_CANDIDATES: usize = 1_000_000;
@@ -55,6 +69,295 @@ pub enum TermOrigin {
     Explicit,
     Learned,
     Imported,
+}
+
+fn generate_store_id() -> [u8; 16] {
+    let mut out = [0_u8; 16];
+    let rng = SystemRandom::new();
+    if rng.fill(&mut out).is_err() || out == [0_u8; 16] {
+        // Guaranteed non-zero fallback even in constrained environments.
+        static FALLBACK_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = FALLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = u64::from(std::process::id());
+        let mut seed = [0_u8; 16];
+        seed[..8].copy_from_slice(&pid.to_le_bytes());
+        seed[8..].copy_from_slice(&seq.to_le_bytes());
+        let h = digest(&SHA384, &seed);
+        out.copy_from_slice(&h.as_ref()[..16]);
+        if out == [0_u8; 16] {
+            out[0] = 1;
+        }
+    }
+    out
+}
+
+pub fn encode_store_id_hex(store_id: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in store_id {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn decode_store_id_hex(hex: &str) -> Result<[u8; 16], String> {
+    if hex.len() != 32 {
+        return Err("invalid store_id hex length".to_owned());
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0_u8; 16];
+    for i in 0..16 {
+        let hi = (bytes[i * 2] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex in store_id".to_owned())?;
+        let lo = (bytes[i * 2 + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex in store_id".to_owned())?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
+mod hex_store_id {
+    use super::{decode_store_id_hex, encode_store_id_hex};
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(val: &[u8; 16], ser: S) -> Result<S::Ok, S::Error> {
+        ser.serialize_str(&encode_store_id_hex(val))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<[u8; 16], D::Error> {
+        let s = String::deserialize(de)?;
+        if s.is_empty() {
+            return Ok([0_u8; 16]);
+        }
+        decode_store_id_hex(&s).map_err(de::Error::custom)
+    }
+}
+
+/// Frames one serialized `CNIMEUDK` chunk inside `CNIMEUDZ` (20B header + payload) using pure-Rust
+/// `miniz_oxide` DEFLATE. Automatically falls back to `codec = 0` (raw) when compression does not
+/// shrink the payload OR when a legitimate highly repetitive chunk (`> 64 KiB`) exceeds the `20:1`
+/// ratio limit so the receiver's zip-bomb defense never rejects valid user data.
+pub fn compress_sync_chunk_v2(raw: &[u8]) -> io::Result<Vec<u8>> {
+    if raw.len() > MAX_SYNC_CHUNK_BYTES {
+        return Err(invalid("CRDT sync chunk exceeds 2 MiB limit"));
+    }
+    let raw_len = u32::try_from(raw.len()).map_err(invalid)?;
+    let raw_crc = crc32(raw);
+    let deflated = compress_to_vec(raw, 6);
+    let exceeds_ratio = raw.len() > SYNC_RATIO_MIN_RAW_BYTES
+        && raw.len() > deflated.len().saturating_mul(MAX_SYNC_COMPRESSION_RATIO);
+    let (codec, body): (u8, &[u8]) = if deflated.len() >= raw.len() || exceeds_ratio {
+        (SYNC_CODEC_RAW, raw)
+    } else {
+        (SYNC_CODEC_DEFLATE, deflated.as_slice())
+    };
+    let mut framed = Vec::with_capacity(20 + body.len());
+    framed.extend_from_slice(SYNC_CHUNK_Z_MAGIC);
+    framed.push(codec);
+    framed.extend_from_slice(&[0_u8; 3]);
+    framed.extend_from_slice(&raw_len.to_le_bytes());
+    framed.extend_from_slice(&raw_crc.to_le_bytes());
+    framed.extend_from_slice(body);
+    Ok(framed)
+}
+
+/// Decodes and verifies one `CNIMEUDZ` chunk with bounded streaming decompression (`16 KiB` step),
+/// enforcing per-chunk `<= 2 MiB`, per-round aggregate `<= 32 MiB`, and dynamic `<= 20:1` inflation
+/// ratio when output exceeds `64 KiB`.
+pub fn decompress_sync_chunk_v2(
+    framed: &[u8],
+    remaining_round_budget: &mut usize,
+) -> io::Result<Vec<u8>> {
+    if framed.len() < 20 || &framed[..8] != SYNC_CHUNK_Z_MAGIC || framed[9..12] != [0_u8; 3] {
+        return Err(invalid("invalid CNIMEUDZ sync chunk header"));
+    }
+    let codec = framed[8];
+    let expected_raw_len =
+        usize::try_from(u32::from_le_bytes(framed[12..16].try_into().unwrap())).map_err(invalid)?;
+    let expected_crc = u32::from_le_bytes(framed[16..20].try_into().unwrap());
+    if expected_raw_len > MAX_SYNC_CHUNK_BYTES {
+        return Err(invalid("CNIMEUDZ declared raw_len exceeds 2 MiB limit"));
+    }
+    if expected_raw_len > *remaining_round_budget {
+        return Err(invalid(
+            "CNIMEUDZ sync round exceeds 32 MiB decompressed budget",
+        ));
+    }
+    let payload = &framed[20..];
+    if payload.len() > MAX_SYNC_CHUNK_BYTES {
+        return Err(invalid("CNIMEUDZ compressed payload exceeds 2 MiB limit"));
+    }
+    let out = match codec {
+        SYNC_CODEC_RAW => {
+            if payload.len() != expected_raw_len {
+                return Err(invalid("CNIMEUDZ raw payload length mismatch"));
+            }
+            payload.to_vec()
+        }
+        SYNC_CODEC_DEFLATE => {
+            if expected_raw_len > SYNC_RATIO_MIN_RAW_BYTES
+                && expected_raw_len > payload.len().saturating_mul(MAX_SYNC_COMPRESSION_RATIO)
+            {
+                return Err(invalid("CNIMEUDZ declared compression ratio exceeds 20:1"));
+            }
+            let mut state = InflateState::new_boxed(DataFormat::Raw);
+            let mut in_pos = 0_usize;
+            let mut first_iter = true;
+            let mut out = Vec::with_capacity(expected_raw_len.min(64 * 1024));
+            let mut scratch = [0_u8; 16 * 1024];
+            loop {
+                let flush = if first_iter || in_pos < payload.len() {
+                    miniz_oxide::MZFlush::None
+                } else {
+                    miniz_oxide::MZFlush::Finish
+                };
+                first_iter = false;
+                let res = inflate(&mut state, &payload[in_pos..], &mut scratch, flush);
+                in_pos = in_pos.saturating_add(res.bytes_consumed);
+                let produced = res.bytes_written;
+                if produced > 0 {
+                    let next_len = out.len().saturating_add(produced);
+                    if next_len > MAX_SYNC_CHUNK_BYTES
+                        || next_len > expected_raw_len
+                        || next_len > *remaining_round_budget
+                    {
+                        return Err(invalid("CNIMEUDZ stream exceeds output size limit"));
+                    }
+                    if next_len > SYNC_RATIO_MIN_RAW_BYTES
+                        && next_len > payload.len().saturating_mul(MAX_SYNC_COMPRESSION_RATIO)
+                    {
+                        return Err(invalid("CNIMEUDZ stream compression ratio exceeds 20:1"));
+                    }
+                    out.extend_from_slice(&scratch[..produced]);
+                }
+                match res.status {
+                    Ok(miniz_oxide::MZStatus::StreamEnd) => break,
+                    Ok(miniz_oxide::MZStatus::Ok) => {
+                        if res.bytes_consumed == 0 && produced == 0 {
+                            return Err(invalid("CNIMEUDZ deflate stream stalled"));
+                        }
+                    }
+                    Err(miniz_oxide::MZError::Buf) => {
+                        if res.bytes_consumed == 0 && produced == 0 {
+                            return Err(invalid("CNIMEUDZ deflate stream truncated"));
+                        }
+                    }
+                    Ok(miniz_oxide::MZStatus::NeedDict) | Err(_) => {
+                        return Err(invalid("CNIMEUDZ deflate stream corrupt"));
+                    }
+                }
+            }
+            if in_pos != payload.len() || out.len() != expected_raw_len {
+                return Err(invalid("CNIMEUDZ decompressed length or trailing bytes mismatch"));
+            }
+            out
+        }
+        _ => return Err(invalid("unsupported CNIMEUDZ codec")),
+    };
+    if crc32(&out) != expected_crc {
+        return Err(invalid("CNIMEUDZ raw CRC-32 mismatch"));
+    }
+    *remaining_round_budget = remaining_round_budget.saturating_sub(out.len());
+    Ok(out)
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerSyncWatermarkV2 {
+    pub peer_store_id_hex: String,
+    pub peer_clear_epoch: u64,
+    pub peer_clear_all_epoch: u64,
+    pub peer_acked_seq: u64,
+    pub local_sent_seq: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncWatermarksV2 {
+    pub version: u32,
+    pub local_store_id_hex: String,
+    #[serde(default)]
+    pub peers: BTreeMap<String, PeerSyncWatermarkV2>,
+}
+
+impl SyncWatermarksV2 {
+    #[must_use]
+    pub fn new(local_store_id_hex: impl Into<String>) -> Self {
+        Self {
+            version: SYNC_WATERMARKS_V2_VERSION,
+            local_store_id_hex: local_store_id_hex.into(),
+            peers: BTreeMap::new(),
+        }
+    }
+
+    /// Loads `sync-watermarks-v2.json` and validates `local_store_id_hex`. If the file is missing,
+    /// unreadable, has an unsupported version, or its `local_store_id_hex` differs from the live
+    /// store (e.g., backup restore / clear_all / corruption rebuild), returns a fresh empty table
+    /// bound to `local_store_id_hex` so peers automatically perform a safe full resync.
+    #[must_use]
+    pub fn load_for_store(path: &Path, local_store_id_hex: &str) -> Self {
+        let Ok(raw) = fs::read(path) else {
+            return Self::new(local_store_id_hex);
+        };
+        let Ok(mut parsed) = serde_json::from_slice::<Self>(&raw) else {
+            return Self::new(local_store_id_hex);
+        };
+        if parsed.version != SYNC_WATERMARKS_V2_VERSION
+            || parsed.local_store_id_hex != local_store_id_hex
+        {
+            return Self::new(local_store_id_hex);
+        }
+        parsed.peers.retain(|k, _| !k.is_empty());
+        parsed
+    }
+
+    /// Resets `peers` and rebinds `local_store_id_hex` if the local store rotated. Returns `true`
+    /// when a reset occurred.
+    pub fn validate_or_reset_for_store(&mut self, local_store_id_hex: &str) -> bool {
+        if self.version != SYNC_WATERMARKS_V2_VERSION
+            || self.local_store_id_hex != local_store_id_hex
+        {
+            self.version = SYNC_WATERMARKS_V2_VERSION;
+            self.local_store_id_hex = local_store_id_hex.to_owned();
+            self.peers.clear();
+            return true;
+        }
+        false
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
+        static WM_TEMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        use std::io::Write;
+        let bytes = serde_json::to_vec(self).map_err(invalid)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let seq = WM_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("wm-tmp-{}-{seq}", std::process::id()));
+        let write_res = (|| -> io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 /// Derives the deterministic 8-byte CRDT node short ID from a device ID (`SHA-384(device_id)[0..8]`).
@@ -327,6 +630,10 @@ struct Snapshot {
     learning_enabled: bool,
     #[serde(default, with = "hex_node_id")]
     node_id: [u8; 8],
+    #[serde(default, with = "hex_store_id")]
+    store_id: [u8; 16],
+    #[serde(default)]
+    next_mutation_seq: u64,
     #[serde(default)]
     clear_epoch: u64,
     #[serde(default)]
@@ -343,12 +650,30 @@ struct Snapshot {
     new_term_evidence: Vec<NewTermEvidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     next_word_pairs: Vec<NextWordPairEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tombstone_seqs: BTreeMap<u64, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    source_revocation_seqs: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    term_seqs: BTreeMap<u64, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    learned_candidate_seqs: BTreeMap<u64, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    contextual_entry_seqs: BTreeMap<u64, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    new_term_evidence_seqs: BTreeMap<u64, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    next_word_pair_seqs: BTreeMap<u64, u64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct UserData {
     learning_enabled: bool,
     node_id: [u8; 8],
+    store_id: [u8; 16],
+    next_mutation_seq: u64,
+    persisted_mutation_seq: u64,
+    snapshot_upgrade_unpersisted: bool,
     clear_epoch: u64,
     clear_all_epoch: u64,
     tombstones: BTreeMap<u64, TombstoneEntry>,
@@ -362,6 +687,33 @@ pub struct UserData {
     new_term_evidence: BTreeMap<u64, NewTermEvidence>,
     next_word_pairs: BTreeMap<u64, NextWordPairEntry>,
     next_word_prev_index: BTreeMap<String, Vec<u64>>,
+    tombstone_seqs: BTreeMap<u64, u64>,
+    source_revocation_seqs: BTreeMap<String, u64>,
+    term_seqs: BTreeMap<u64, u64>,
+    learned_candidate_seqs: BTreeMap<u64, u64>,
+    contextual_entry_seqs: BTreeMap<u64, u64>,
+    new_term_evidence_seqs: BTreeMap<u64, u64>,
+    next_word_pair_seqs: BTreeMap<u64, u64>,
+}
+
+impl PartialEq for UserData {
+    fn eq(&self, other: &Self) -> bool {
+        self.learning_enabled == other.learning_enabled
+            && self.node_id == other.node_id
+            && self.clear_epoch == other.clear_epoch
+            && self.clear_all_epoch == other.clear_all_epoch
+            && self.tombstones == other.tombstones
+            && self.source_revocations == other.source_revocations
+            && self.terms == other.terms
+            && self.pinyin_index == other.pinyin_index
+            && self.t9_digits_index == other.t9_digits_index
+            && self.t9_jianpin_index == other.t9_jianpin_index
+            && self.learned_candidates == other.learned_candidates
+            && self.contextual_entries == other.contextual_entries
+            && self.new_term_evidence == other.new_term_evidence
+            && self.next_word_pairs == other.next_word_pairs
+            && self.next_word_prev_index == other.next_word_prev_index
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -371,6 +723,24 @@ pub struct SyncDigest {
     pub max_bucket: u32,
     pub term_count: usize,
     pub learned_count: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncDigestV2 {
+    pub store_id_hex: String,
+    pub clear_epoch: u64,
+    pub clear_all_epoch: u64,
+    pub persisted_mutation_seq: u64,
+    pub next_mutation_seq: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExportSyncBatchV2 {
+    pub digest: SyncDigestV2,
+    pub chunks: Vec<Vec<u8>>,
+    pub batch_max_seq: u64,
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -410,6 +780,10 @@ impl Default for UserData {
         Self {
             learning_enabled: true,
             node_id: [0_u8; 8],
+            store_id: generate_store_id(),
+            next_mutation_seq: 0,
+            persisted_mutation_seq: 0,
+            snapshot_upgrade_unpersisted: false,
             clear_epoch: 0,
             clear_all_epoch: 0,
             tombstones: BTreeMap::new(),
@@ -423,11 +797,115 @@ impl Default for UserData {
             new_term_evidence: BTreeMap::new(),
             next_word_pairs: BTreeMap::new(),
             next_word_prev_index: BTreeMap::new(),
+            tombstone_seqs: BTreeMap::new(),
+            source_revocation_seqs: BTreeMap::new(),
+            term_seqs: BTreeMap::new(),
+            learned_candidate_seqs: BTreeMap::new(),
+            contextual_entry_seqs: BTreeMap::new(),
+            new_term_evidence_seqs: BTreeMap::new(),
+            next_word_pair_seqs: BTreeMap::new(),
         }
     }
 }
 
 impl UserData {
+    fn bump_seq(&mut self) -> u64 {
+        self.next_mutation_seq = self.next_mutation_seq.saturating_add(1);
+        self.next_mutation_seq
+    }
+
+    #[must_use]
+    pub const fn store_id(&self) -> [u8; 16] {
+        self.store_id
+    }
+
+    #[must_use]
+    pub fn store_id_hex(&self) -> String {
+        encode_store_id_hex(&self.store_id)
+    }
+
+    #[must_use]
+    pub const fn next_mutation_seq(&self) -> u64 {
+        self.next_mutation_seq
+    }
+
+    #[must_use]
+    pub const fn persisted_mutation_seq(&self) -> u64 {
+        self.persisted_mutation_seq
+    }
+
+    /// Returns `true` when either unpersisted local mutations exist OR the store's `store_id`
+    /// was freshly generated/rotated in memory (e.g., `v1..v4 -> v5` upgrade, `rotate_store_id`,
+    /// or `clear_all`) and has not yet been durably written to disk.
+    #[must_use]
+    pub const fn needs_snapshot_persist(&self) -> bool {
+        self.next_mutation_seq > self.persisted_mutation_seq || self.snapshot_upgrade_unpersisted
+    }
+
+    /// Records that all mutations up through the current `next_mutation_seq` and any pending
+    /// `v4 -> v5` / `store_id` rotation have been durably persisted to disk, unlocking them for
+    /// causal incremental export.
+    pub fn mark_persisted(&mut self) {
+        self.persisted_mutation_seq = self.next_mutation_seq;
+        self.snapshot_upgrade_unpersisted = false;
+    }
+
+    /// Rotates `store_id` to a fresh CSPRNG 16-byte identity and re-stamps all current entries
+    /// with strictly monotonic local mutation sequence numbers. MUST be called on backup restore,
+    /// snapshot replacement, or corruption rebuild so peer causal watermarks force a safe full sync.
+    pub fn rotate_store_id(&mut self) {
+        self.store_id = generate_store_id();
+        self.next_mutation_seq = 0;
+        self.persisted_mutation_seq = 0;
+        self.snapshot_upgrade_unpersisted = true;
+        self.restamp_all_entries_monotonic();
+    }
+
+    fn restamp_all_entries_monotonic(&mut self) {
+        self.tombstone_seqs.clear();
+        self.source_revocation_seqs.clear();
+        self.term_seqs.clear();
+        self.learned_candidate_seqs.clear();
+        self.contextual_entry_seqs.clear();
+        self.new_term_evidence_seqs.clear();
+        self.next_word_pair_seqs.clear();
+        let tomb_ids: Vec<u64> = self.tombstones.keys().copied().collect();
+        for id in tomb_ids {
+            let seq = self.bump_seq();
+            self.tombstone_seqs.insert(id, seq);
+        }
+        let rev_keys: Vec<String> = self.source_revocations.keys().cloned().collect();
+        for k in rev_keys {
+            let seq = self.bump_seq();
+            self.source_revocation_seqs.insert(k, seq);
+        }
+        let term_ids: Vec<u64> = self.terms.keys().copied().collect();
+        for id in term_ids {
+            let seq = self.bump_seq();
+            self.term_seqs.insert(id, seq);
+        }
+        let cand_ids: Vec<u64> = self.learned_candidates.keys().copied().collect();
+        for id in cand_ids {
+            let seq = self.bump_seq();
+            self.learned_candidate_seqs.insert(id, seq);
+        }
+        let ctx_ids: Vec<u64> = self.contextual_entries.keys().copied().collect();
+        for id in ctx_ids {
+            let seq = self.bump_seq();
+            self.contextual_entry_seqs.insert(id, seq);
+        }
+        let ev_ids: Vec<u64> = self.new_term_evidence.keys().copied().collect();
+        for id in ev_ids {
+            let seq = self.bump_seq();
+            self.new_term_evidence_seqs.insert(id, seq);
+        }
+        let nw_ids: Vec<u64> = self.next_word_pairs.keys().copied().collect();
+        for id in nw_ids {
+            let seq = self.bump_seq();
+            self.next_word_pair_seqs.insert(id, seq);
+        }
+    }
+
     #[must_use]
     pub const fn learning_enabled(&self) -> bool {
         self.learning_enabled
@@ -499,6 +977,10 @@ impl UserData {
         let mut view = Self {
             learning_enabled: false,
             node_id: self.node_id,
+            store_id: self.store_id,
+            next_mutation_seq: self.next_mutation_seq,
+            persisted_mutation_seq: self.persisted_mutation_seq,
+            snapshot_upgrade_unpersisted: self.snapshot_upgrade_unpersisted,
             clear_epoch: self.clear_epoch,
             clear_all_epoch: self.clear_all_epoch,
             tombstones: self.tombstones.clone(),
@@ -517,6 +999,13 @@ impl UserData {
             new_term_evidence: BTreeMap::new(),
             next_word_pairs: BTreeMap::new(),
             next_word_prev_index: BTreeMap::new(),
+            tombstone_seqs: self.tombstone_seqs.clone(),
+            source_revocation_seqs: self.source_revocation_seqs.clone(),
+            term_seqs: self.term_seqs.clone(),
+            learned_candidate_seqs: BTreeMap::new(),
+            contextual_entry_seqs: BTreeMap::new(),
+            new_term_evidence_seqs: BTreeMap::new(),
+            next_word_pair_seqs: BTreeMap::new(),
         };
         view.rebuild_pinyin_index();
         view
@@ -545,6 +1034,7 @@ impl UserData {
             }
         }
         self.rebuild_pinyin_index();
+        self.rotate_store_id();
     }
 
     #[must_use]
@@ -574,6 +1064,7 @@ impl UserData {
             .tombstones
             .remove(&entry_id)
             .map_or(0, |t| t.deleted_ver.seq.max(u64::from(t.deleted_at_bucket > 0)));
+        self.tombstone_seqs.remove(&entry_id);
         let prev_term_seq = self.terms.get(&entry_id).map_or(0, |t| t.life_ver.seq);
         let life_ver = ManualAdjustmentVersion {
             seq: prev_tomb_seq.max(prev_term_seq).saturating_add(1),
@@ -592,6 +1083,8 @@ impl UserData {
             manual_adjustment_ver: ManualAdjustmentVersion::default(),
             life_ver,
         })?;
+        let seq = self.bump_seq();
+        self.term_seqs.insert(entry_id, seq);
         Ok(entry_id)
     }
 
@@ -631,6 +1124,7 @@ impl UserData {
                 .tombstones
                 .remove(&entry_id)
                 .map_or(0, |t| t.deleted_ver.seq.max(u64::from(t.deleted_at_bucket > 0)));
+            self.tombstone_seqs.remove(&entry_id);
             let life_ver = ManualAdjustmentVersion {
                 seq: prev_tomb_seq.max(src_rev_seq).saturating_add(1),
                 node_id: self.node_id,
@@ -648,6 +1142,8 @@ impl UserData {
                 manual_adjustment_ver: ManualAdjustmentVersion::default(),
                 life_ver,
             })?;
+            let seq = self.bump_seq();
+            self.term_seqs.insert(entry_id, seq);
         }
         Ok(ids.len())
     }
@@ -663,6 +1159,7 @@ impl UserData {
             .collect();
         for (id, entry) in removed_entries {
             self.terms.remove(&id);
+            self.term_seqs.remove(&id);
             removed_count += 1;
             max_seq = max_seq.max(entry.life_ver.seq);
             self.record_tombstone_for_term(id, entry.last_used_bucket, entry.life_ver.seq, 0);
@@ -675,6 +1172,8 @@ impl UserData {
                     node_id: self.node_id,
                 },
             );
+            let seq = self.bump_seq();
+            self.source_revocation_seqs.insert(source_id.to_owned(), seq);
             self.prune_source_revocations();
         }
         self.prune_tombstones();
@@ -705,13 +1204,17 @@ impl UserData {
                 deleted_ver: next_ver,
             },
         );
+        let seq = self.bump_seq();
+        self.tombstone_seqs.insert(entry_id, seq);
     }
 
     pub fn remove_term(&mut self, entry_id: u64) -> bool {
         let Some(existing) = self.terms.remove(&entry_id) else {
             return false;
         };
+        self.term_seqs.remove(&entry_id);
         self.new_term_evidence.remove(&entry_id);
+        self.new_term_evidence_seqs.remove(&entry_id);
         self.record_tombstone_for_term(entry_id, existing.last_used_bucket, existing.life_ver.seq, 0);
         self.prune_tombstones();
         self.rebuild_pinyin_index();
@@ -722,7 +1225,9 @@ impl UserData {
         let Some(existing) = self.terms.remove(&entry_id) else {
             return false;
         };
+        self.term_seqs.remove(&entry_id);
         self.new_term_evidence.remove(&entry_id);
+        self.new_term_evidence_seqs.remove(&entry_id);
         self.record_tombstone_for_term(
             entry_id,
             existing.last_used_bucket,
@@ -747,6 +1252,8 @@ impl UserData {
             seq: entry.manual_adjustment_ver.seq.saturating_add(1),
             node_id: self.node_id,
         };
+        let seq = self.bump_seq();
+        self.term_seqs.insert(entry_id, seq);
         Ok(())
     }
 
@@ -770,6 +1277,8 @@ impl UserData {
             seq: entry.manual_adjustment_ver.seq.saturating_add(1),
             node_id: self.node_id,
         };
+        let seq = self.bump_seq();
+        self.learned_candidate_seqs.insert(stable_id, seq);
         self.prune_learned();
         Ok(())
     }
@@ -796,6 +1305,8 @@ impl UserData {
             .selection_counts
             .increment(self.node_id, MAX_SELECTION_COUNT);
         entry.last_used_bucket = entry.last_used_bucket.max(time_bucket);
+        let seq = self.bump_seq();
+        self.term_seqs.insert(entry_id, seq);
         LearningOutcome::Updated
     }
 
@@ -832,6 +1343,8 @@ impl UserData {
             .selection_counts
             .increment(self.node_id, MAX_SELECTION_COUNT);
         entry.last_used_bucket = entry.last_used_bucket.max(time_bucket);
+        let seq = self.bump_seq();
+        self.learned_candidate_seqs.insert(stable_id, seq);
         self.prune_learned();
         LearningOutcome::Updated
     }
@@ -897,6 +1410,8 @@ impl UserData {
             .update_counts
             .increment(self.node_id, MAX_SELECTION_COUNT);
         entry.last_used_bucket = entry.last_used_bucket.max(current_bucket);
+        let seq = self.bump_seq();
+        self.contextual_entry_seqs.insert(key, seq);
         self.prune_contextual();
         LearningOutcome::Updated
     }
@@ -957,6 +1472,8 @@ impl UserData {
             .update_counts
             .increment(self.node_id, MAX_SELECTION_COUNT);
         entry.last_used_bucket = entry.last_used_bucket.max(current_bucket);
+        let seq = self.bump_seq();
+        self.contextual_entry_seqs.insert(key, seq);
         self.prune_contextual();
         LearningOutcome::Updated
     }
@@ -1269,6 +1786,8 @@ impl UserData {
             evidence.observations >= NEW_TERM_MIN_OBSERVATIONS
                 && evidence.context_mask.count_ones() >= NEW_TERM_MIN_DISTINCT_CONTEXTS
         };
+        let seq = self.bump_seq();
+        self.new_term_evidence_seqs.insert(key, seq);
         self.prune_new_term_evidence();
         if ready && self.terms.len() < MAX_USER_TERMS {
             let evidence = self
@@ -1284,19 +1803,25 @@ impl UserData {
                 seq: prev_tomb_seq.saturating_add(1),
                 node_id: self.node_id,
             };
-            let _ = self.insert_term(UserTerm {
-                entry_id: key,
-                text: evidence.text,
-                pinyin: evidence.pinyin,
-                origin: TermOrigin::Learned,
-                source_id: None,
-                selection_count: u32::from(evidence.observations),
-                last_used_bucket: current_bucket,
-                manual_adjustment: 0,
-                selection_counts: evidence.observation_counts,
-                manual_adjustment_ver: ManualAdjustmentVersion::default(),
-                life_ver,
-            });
+            if self
+                .insert_term(UserTerm {
+                    entry_id: key,
+                    text: evidence.text,
+                    pinyin: evidence.pinyin,
+                    origin: TermOrigin::Learned,
+                    source_id: None,
+                    selection_count: u32::from(evidence.observations),
+                    last_used_bucket: current_bucket,
+                    manual_adjustment: 0,
+                    selection_counts: evidence.observation_counts,
+                    manual_adjustment_ver: ManualAdjustmentVersion::default(),
+                    life_ver,
+                })
+                .is_ok()
+            {
+                let term_seq = self.bump_seq();
+                self.term_seqs.insert(key, term_seq);
+            }
         }
         LearningOutcome::Updated
     }
@@ -1343,6 +1868,7 @@ impl UserData {
             .tombstones
             .remove(&key)
             .map_or(0, |t| t.deleted_ver.seq.max(u64::from(t.deleted_at_bucket > 0)));
+        self.tombstone_seqs.remove(&key);
         let life_ver = ManualAdjustmentVersion {
             seq: prev_tomb_seq.saturating_add(1),
             node_id: self.node_id,
@@ -1363,7 +1889,10 @@ impl UserData {
         if self.insert_term(term).is_err() {
             return LearningOutcome::UnknownEntry;
         }
+        let term_seq = self.bump_seq();
+        self.term_seqs.insert(key, term_seq);
         self.new_term_evidence.remove(&key);
+        self.new_term_evidence_seqs.remove(&key);
         LearningOutcome::Updated
     }
 
@@ -1571,6 +2100,8 @@ impl UserData {
                 bucket.insert(pos, key);
             }
         }
+        let seq = self.bump_seq();
+        self.next_word_pair_seqs.insert(key, seq);
         self.prune_next_word_pairs();
         LearningOutcome::Updated
     }
@@ -1633,12 +2164,22 @@ impl UserData {
         self.new_term_evidence.clear();
         self.next_word_pairs.clear();
         self.next_word_prev_index.clear();
+        self.learned_candidate_seqs.clear();
+        self.contextual_entry_seqs.clear();
+        self.new_term_evidence_seqs.clear();
+        self.next_word_pair_seqs.clear();
         self.terms
             .retain(|_, entry| entry.origin != TermOrigin::Learned);
+        self.term_seqs.retain(|id, _| self.terms.contains_key(id));
         for entry in self.terms.values_mut() {
             entry.selection_count = 0;
             entry.selection_counts.clear();
             entry.last_used_bucket = 0;
+        }
+        let term_ids: Vec<u64> = self.terms.keys().copied().collect();
+        for id in term_ids {
+            let seq = self.bump_seq();
+            self.term_seqs.insert(id, seq);
         }
         self.rebuild_pinyin_index();
     }
@@ -1657,11 +2198,225 @@ impl UserData {
         self.new_term_evidence.clear();
         self.next_word_pairs.clear();
         self.next_word_prev_index.clear();
+        self.tombstone_seqs.clear();
+        self.source_revocation_seqs.clear();
+        self.term_seqs.clear();
+        self.learned_candidate_seqs.clear();
+        self.contextual_entry_seqs.clear();
+        self.new_term_evidence_seqs.clear();
+        self.next_word_pair_seqs.clear();
+        self.store_id = generate_store_id();
+        self.next_mutation_seq = 0;
+        self.persisted_mutation_seq = 0;
+        self.snapshot_upgrade_unpersisted = true;
     }
 
     #[must_use]
     pub const fn clear_all_epoch(&self) -> u64 {
         self.clear_all_epoch
+    }
+
+    #[must_use]
+    pub fn sync_digest_v2(&self) -> SyncDigestV2 {
+        SyncDigestV2 {
+            store_id_hex: self.store_id_hex(),
+            clear_epoch: self.clear_epoch,
+            clear_all_epoch: self.clear_all_epoch,
+            persisted_mutation_seq: self.persisted_mutation_seq.min(self.next_mutation_seq),
+            next_mutation_seq: self.next_mutation_seq,
+        }
+    }
+
+    /// Exports persisted CRDT entries causally after `since_seq` (`0` or any `(store_id, clear_epoch,
+    /// clear_all_epoch)` mismatch triggers a full export), sorted by `local_mutation_seq` ascending,
+    /// paginated cleanly at `MAX_SYNC_CHUNKS_PER_ROUND` / `MAX_SYNC_ROUND_DECOMPRESSED_BYTES`, and
+    /// compressed per chunk into `CNIMEUDZ` (`miniz_oxide`).
+    pub fn export_sync_chunks_v2(
+        &self,
+        since_seq: u64,
+        expected_store_id_hex: Option<&str>,
+        expected_clear_epoch: Option<u64>,
+        expected_clear_all_epoch: Option<u64>,
+        max_chunk_bytes: usize,
+    ) -> io::Result<ExportSyncBatchV2> {
+        let max_bytes = max_chunk_bytes.clamp(16 * 1024, MAX_SYNC_CHUNK_BYTES);
+        let digest = self.sync_digest_v2();
+        let max_exportable_seq = digest.persisted_mutation_seq;
+        let is_full = since_seq == 0
+            || since_seq > max_exportable_seq
+            || expected_store_id_hex != Some(digest.store_id_hex.as_str())
+            || expected_clear_epoch != Some(self.clear_epoch)
+            || expected_clear_all_epoch != Some(self.clear_all_epoch);
+
+        #[derive(Clone)]
+        enum SyncItem {
+            Tomb(TombstoneEntry),
+            Revocation(SourceRevocationEntry),
+            Term(UserTerm),
+            Learned(LearnedCandidate),
+            Contextual(ContextualEntry),
+            Evidence(NewTermEvidence),
+            NextWordPair(NextWordPairEntry),
+        }
+
+        let include = |seq: u64| -> bool {
+            if seq > max_exportable_seq {
+                return false;
+            }
+            if is_full { true } else { seq > since_seq }
+        };
+
+        let mut stamped: Vec<(u64, SyncItem)> = Vec::new();
+        for (&id, &t) in &self.tombstones {
+            let seq = self.tombstone_seqs.get(&id).copied().unwrap_or(0);
+            if include(seq) {
+                stamped.push((seq, SyncItem::Tomb(t)));
+            }
+        }
+        for (src, &ver) in &self.source_revocations {
+            let seq = self.source_revocation_seqs.get(src).copied().unwrap_or(0);
+            if include(seq) {
+                stamped.push((
+                    seq,
+                    SyncItem::Revocation(SourceRevocationEntry {
+                        source_id: src.clone(),
+                        ver,
+                    }),
+                ));
+            }
+        }
+        for (&id, t) in &self.terms {
+            let seq = self.term_seqs.get(&id).copied().unwrap_or(0);
+            if include(seq) {
+                stamped.push((seq, SyncItem::Term(t.clone())));
+            }
+        }
+        for (&id, c) in &self.learned_candidates {
+            let seq = self.learned_candidate_seqs.get(&id).copied().unwrap_or(0);
+            if include(seq) {
+                stamped.push((seq, SyncItem::Learned(c.clone())));
+            }
+        }
+        for (&id, c) in &self.contextual_entries {
+            let seq = self.contextual_entry_seqs.get(&id).copied().unwrap_or(0);
+            if include(seq) {
+                stamped.push((seq, SyncItem::Contextual(c.clone())));
+            }
+        }
+        for (&id, e) in &self.new_term_evidence {
+            let seq = self.new_term_evidence_seqs.get(&id).copied().unwrap_or(0);
+            if include(seq) {
+                stamped.push((seq, SyncItem::Evidence(e.clone())));
+            }
+        }
+        for (&id, p) in &self.next_word_pairs {
+            let seq = self.next_word_pair_seqs.get(&id).copied().unwrap_or(0);
+            if include(seq) {
+                stamped.push((seq, SyncItem::NextWordPair(p.clone())));
+            }
+        }
+        stamped.sort_by_key(|(seq, _)| *seq);
+
+        let build_chunk = |slice: &[(u64, SyncItem)], idx: u32, total: u32| -> SyncChunk {
+            let mut chunk = SyncChunk {
+                clear_epoch: self.clear_epoch,
+                clear_all_epoch: self.clear_all_epoch,
+                chunk_index: idx,
+                total_chunks: total,
+                tombstones: Vec::new(),
+                source_revocations: Vec::new(),
+                terms: Vec::new(),
+                learned_candidates: Vec::new(),
+                contextual_entries: Vec::new(),
+                new_term_evidence: Vec::new(),
+                next_word_pairs: Vec::new(),
+            };
+            for (_, item) in slice {
+                match item {
+                    SyncItem::Tomb(v) => chunk.tombstones.push(*v),
+                    SyncItem::Revocation(v) => chunk.source_revocations.push(v.clone()),
+                    SyncItem::Term(v) => chunk.terms.push(v.clone()),
+                    SyncItem::Learned(v) => chunk.learned_candidates.push(v.clone()),
+                    SyncItem::Contextual(v) => chunk.contextual_entries.push(v.clone()),
+                    SyncItem::Evidence(v) => chunk.new_term_evidence.push(v.clone()),
+                    SyncItem::NextWordPair(v) => chunk.next_word_pairs.push(v.clone()),
+                }
+            }
+            chunk
+        };
+
+        let mut groups: Vec<(SyncChunk, u64)> = Vec::new();
+        let mut total_raw_bytes = 0_usize;
+        let mut cursor = 0_usize;
+        if stamped.is_empty() {
+            if is_full && (self.clear_epoch > 0 || self.clear_all_epoch > 0) {
+                groups.push((build_chunk(&[], 0, 1), max_exportable_seq));
+            }
+        } else {
+            while cursor < stamped.len() && groups.len() < MAX_SYNC_CHUNKS_PER_ROUND {
+                let mut take = (stamped.len() - cursor).min(4096);
+                let (probe, raw_len) = loop {
+                    let probe = build_chunk(&stamped[cursor..cursor + take], u32::MAX, u32::MAX);
+                    let encoded_len = serde_json::to_vec(&probe).map_err(invalid)?.len() + 12;
+                    if encoded_len <= max_bytes || take == 1 {
+                        break (probe, encoded_len);
+                    }
+                    take = (take / 2).max(1);
+                };
+                if !groups.is_empty()
+                    && total_raw_bytes.saturating_add(raw_len) > MAX_SYNC_ROUND_DECOMPRESSED_BYTES
+                {
+                    break;
+                }
+                let group_max_seq = stamped[cursor + take - 1].0;
+                total_raw_bytes = total_raw_bytes.saturating_add(raw_len);
+                groups.push((probe, group_max_seq));
+                cursor += take;
+            }
+        }
+        let has_more = cursor < stamped.len();
+        let batch_max_seq = if has_more {
+            groups.last().map_or(since_seq, |(_, s)| *s)
+        } else {
+            max_exportable_seq
+        };
+
+        let total = u32::try_from(groups.len()).map_err(invalid)?;
+        let mut out = Vec::with_capacity(groups.len());
+        for (idx, (mut chunk, _)) in groups.into_iter().enumerate() {
+            chunk.chunk_index = u32::try_from(idx).map_err(invalid)?;
+            chunk.total_chunks = total;
+            let payload = serde_json::to_vec(&chunk).map_err(invalid)?;
+            let mut raw_framed = Vec::with_capacity(12 + payload.len());
+            raw_framed.extend_from_slice(SYNC_CHUNK_MAGIC);
+            raw_framed.extend_from_slice(&crc32(&payload).to_le_bytes());
+            raw_framed.extend_from_slice(&payload);
+            out.push(compress_sync_chunk_v2(&raw_framed)?);
+        }
+
+        Ok(ExportSyncBatchV2 {
+            digest,
+            chunks: out,
+            batch_max_seq,
+            has_more,
+        })
+    }
+
+    /// Decompresses a round of `CNIMEUDZ` chunks (enforcing `<= 128` chunks, `<= 32 MiB` aggregate
+    /// uncompressed budget, and `<= 20:1` streaming zip-bomb guard) and applies them idempotently.
+    pub fn apply_sync_chunks_v2(&mut self, framed_chunks: &[Vec<u8>]) -> io::Result<bool> {
+        if framed_chunks.is_empty() {
+            return Ok(false);
+        }
+        if framed_chunks.len() > MAX_SYNC_CHUNKS_PER_ROUND {
+            return Err(invalid("CRDT v2 sync round exceeds max chunk count"));
+        }
+        let mut remaining_budget = MAX_SYNC_ROUND_DECOMPRESSED_BYTES;
+        let mut raw_chunks = Vec::with_capacity(framed_chunks.len());
+        for framed in framed_chunks {
+            raw_chunks.push(decompress_sync_chunk_v2(framed, &mut remaining_budget)?);
+        }
+        self.apply_sync_chunks(&raw_chunks)
     }
 
     #[must_use]
@@ -2006,6 +2761,13 @@ impl UserData {
             self.new_term_evidence.clear();
             self.next_word_pairs.clear();
             self.next_word_prev_index.clear();
+            self.tombstone_seqs.clear();
+            self.source_revocation_seqs.clear();
+            self.term_seqs.clear();
+            self.learned_candidate_seqs.clear();
+            self.contextual_entry_seqs.clear();
+            self.new_term_evidence_seqs.clear();
+            self.next_word_pair_seqs.clear();
             self.clear_all_epoch = remote.clear_all_epoch;
             self.clear_epoch = remote.clear_epoch;
             changed = true;
@@ -2017,12 +2779,22 @@ impl UserData {
             self.new_term_evidence.clear();
             self.next_word_pairs.clear();
             self.next_word_prev_index.clear();
+            self.learned_candidate_seqs.clear();
+            self.contextual_entry_seqs.clear();
+            self.new_term_evidence_seqs.clear();
+            self.next_word_pair_seqs.clear();
             self.terms
                 .retain(|_, entry| entry.origin != TermOrigin::Learned);
+            self.term_seqs.retain(|id, _| self.terms.contains_key(id));
             for entry in self.terms.values_mut() {
                 entry.selection_count = 0;
                 entry.selection_counts.clear();
                 entry.last_used_bucket = 0;
+            }
+            let term_ids: Vec<u64> = self.terms.keys().copied().collect();
+            for id in term_ids {
+                let seq = self.bump_seq();
+                self.term_seqs.insert(id, seq);
             }
             self.clear_epoch = remote.clear_epoch;
             changed = true;
@@ -2031,6 +2803,8 @@ impl UserData {
 
         for &tomb in remote.tombstones.values() {
             if merge_tombstone_entry(&mut self.tombstones, tomb) {
+                let seq = self.bump_seq();
+                self.tombstone_seqs.insert(tomb.entry_id, seq);
                 changed = true;
             }
         }
@@ -2038,6 +2812,8 @@ impl UserData {
 
         for (src, &ver) in &remote.source_revocations {
             if merge_source_revocation(&mut self.source_revocations, src.clone(), ver) {
+                let seq = self.bump_seq();
+                self.source_revocation_seqs.insert(src.clone(), seq);
                 changed = true;
             }
         }
@@ -2048,6 +2824,7 @@ impl UserData {
             !term_is_suppressed(term, self.tombstones.get(entry_id), &self.source_revocations)
         });
         if self.terms.len() != prev_terms_len {
+            self.term_seqs.retain(|id, _| self.terms.contains_key(id));
             changed = true;
         }
         if changed {
@@ -2081,16 +2858,24 @@ impl UserData {
                 let combined = combine_user_terms(existing.clone(), incoming);
                 let mut mutated = combined != existing;
                 if combined.entry_id != eid {
+                    this.term_seqs.remove(&eid);
                     this.unindex_term_entry(eid, &existing.pinyin);
                     this.index_term_entry(combined.entry_id, &combined.pinyin);
                     mutated = true;
                 }
-                this.terms.insert(combined.entry_id, combined);
+                let final_id = combined.entry_id;
+                this.terms.insert(final_id, combined);
+                if mutated {
+                    let seq = this.bump_seq();
+                    this.term_seqs.insert(final_id, seq);
+                }
                 mutated
             } else {
                 let id = incoming.entry_id;
                 this.index_term_entry(id, &incoming.pinyin);
                 this.terms.insert(id, incoming);
+                let seq = this.bump_seq();
+                this.term_seqs.insert(id, seq);
                 true
             }
         };
@@ -2118,7 +2903,10 @@ impl UserData {
                 let mut rc = rcand.clone();
                 rc.selection_counts.set_legacy_if_empty(rc.selection_count);
                 rc.selection_count = rc.selection_counts.total(MAX_SELECTION_COUNT);
+                let cid = rc.stable_id;
                 if merge_learned_candidate(&mut self.learned_candidates, rc) {
+                    let seq = self.bump_seq();
+                    self.learned_candidate_seqs.insert(cid, seq);
                     changed = true;
                 }
             }
@@ -2130,7 +2918,10 @@ impl UserData {
                 let mut rc = rctx.clone();
                 rc.update_counts.set_legacy_if_empty(rc.updates);
                 rc.updates = rc.update_counts.total(MAX_SELECTION_COUNT);
+                let key = rc.key;
                 if merge_contextual_entry(&mut self.contextual_entries, rc) {
+                    let seq = self.bump_seq();
+                    self.contextual_entry_seqs.insert(key, seq);
                     changed = true;
                 }
             }
@@ -2144,7 +2935,10 @@ impl UserData {
                     .set_legacy_if_empty(u32::from(rv.observations));
                 rv.observations = u16::try_from(rv.observation_counts.total(u32::from(u16::MAX)))
                     .unwrap_or(u16::MAX);
+                let key = rv.key;
                 if merge_new_term_evidence_entry(&mut self.new_term_evidence, rv) {
+                    let seq = self.bump_seq();
+                    self.new_term_evidence_seqs.insert(key, seq);
                     changed = true;
                 }
             }
@@ -2156,7 +2950,10 @@ impl UserData {
                 let mut rp = rpair.clone();
                 rp.counts.set_legacy_if_empty(rp.selection_count);
                 rp.selection_count = rp.counts.total(MAX_SELECTION_COUNT);
+                let key = rp.key;
                 if merge_next_word_pair_entry(&mut self.next_word_pairs, rp) {
+                    let seq = self.bump_seq();
+                    self.next_word_pair_seqs.insert(key, seq);
                     changed = true;
                 }
             }
@@ -2213,6 +3010,8 @@ impl UserData {
             schema_version: VERSION,
             learning_enabled: self.learning_enabled,
             node_id: self.node_id,
+            store_id: self.store_id,
+            next_mutation_seq: self.next_mutation_seq,
             clear_epoch: self.clear_epoch,
             clear_all_epoch: self.clear_all_epoch,
             tombstones: self.tombstones.values().copied().collect(),
@@ -2229,6 +3028,13 @@ impl UserData {
             contextual_entries: self.contextual_entries.values().cloned().collect(),
             new_term_evidence: self.new_term_evidence.values().cloned().collect(),
             next_word_pairs: self.next_word_pairs.values().cloned().collect(),
+            tombstone_seqs: self.tombstone_seqs.clone(),
+            source_revocation_seqs: self.source_revocation_seqs.clone(),
+            term_seqs: self.term_seqs.clone(),
+            learned_candidate_seqs: self.learned_candidate_seqs.clone(),
+            contextual_entry_seqs: self.contextual_entry_seqs.clone(),
+            new_term_evidence_seqs: self.new_term_evidence_seqs.clone(),
+            next_word_pair_seqs: self.next_word_pair_seqs.clone(),
         };
         let payload = serde_json::to_vec(&snapshot).map_err(invalid)?;
         if payload.len() > MAX_SNAPSHOT_BYTES {
@@ -2266,9 +3072,23 @@ impl UserData {
         {
             return Err(invalid("user data snapshot exceeds schema limits"));
         }
+        let upgraded_from_v4 = version < 5 || snapshot.store_id == [0_u8; 16];
+        let store_id = if upgraded_from_v4 {
+            generate_store_id()
+        } else {
+            snapshot.store_id
+        };
         let mut value = Self {
             learning_enabled: snapshot.learning_enabled,
             node_id: snapshot.node_id,
+            store_id,
+            next_mutation_seq: if upgraded_from_v4 {
+                0
+            } else {
+                snapshot.next_mutation_seq
+            },
+            persisted_mutation_seq: 0,
+            snapshot_upgrade_unpersisted: upgraded_from_v4,
             clear_epoch: snapshot.clear_epoch,
             clear_all_epoch: snapshot.clear_all_epoch,
             tombstones: BTreeMap::new(),
@@ -2282,6 +3102,41 @@ impl UserData {
             new_term_evidence: BTreeMap::new(),
             next_word_pairs: BTreeMap::new(),
             next_word_prev_index: BTreeMap::new(),
+            tombstone_seqs: if upgraded_from_v4 {
+                BTreeMap::new()
+            } else {
+                snapshot.tombstone_seqs
+            },
+            source_revocation_seqs: if upgraded_from_v4 {
+                BTreeMap::new()
+            } else {
+                snapshot.source_revocation_seqs
+            },
+            term_seqs: if upgraded_from_v4 {
+                BTreeMap::new()
+            } else {
+                snapshot.term_seqs
+            },
+            learned_candidate_seqs: if upgraded_from_v4 {
+                BTreeMap::new()
+            } else {
+                snapshot.learned_candidate_seqs
+            },
+            contextual_entry_seqs: if upgraded_from_v4 {
+                BTreeMap::new()
+            } else {
+                snapshot.contextual_entry_seqs
+            },
+            new_term_evidence_seqs: if upgraded_from_v4 {
+                BTreeMap::new()
+            } else {
+                snapshot.new_term_evidence_seqs
+            },
+            next_word_pair_seqs: if upgraded_from_v4 {
+                BTreeMap::new()
+            } else {
+                snapshot.next_word_pair_seqs
+            },
         };
         for tomb in snapshot.tombstones {
             merge_tombstone_entry(&mut value.tombstones, tomb);
@@ -2357,7 +3212,84 @@ impl UserData {
             }
         }
         value.rebuild_next_word_index();
+        if upgraded_from_v4 {
+            value.restamp_all_entries_monotonic();
+        } else {
+            value.tombstone_seqs.retain(|k, _| value.tombstones.contains_key(k));
+            value.source_revocation_seqs.retain(|k, _| value.source_revocations.contains_key(k));
+            value.term_seqs.retain(|k, _| value.terms.contains_key(k));
+            value.learned_candidate_seqs.retain(|k, _| value.learned_candidates.contains_key(k));
+            value.contextual_entry_seqs.retain(|k, _| value.contextual_entries.contains_key(k));
+            value.new_term_evidence_seqs.retain(|k, _| value.new_term_evidence.contains_key(k));
+            value.next_word_pair_seqs.retain(|k, _| value.next_word_pairs.contains_key(k));
+            let mut max_seen = value.next_mutation_seq;
+            for &s in value
+                .tombstone_seqs
+                .values()
+                .chain(value.source_revocation_seqs.values())
+                .chain(value.term_seqs.values())
+                .chain(value.learned_candidate_seqs.values())
+                .chain(value.contextual_entry_seqs.values())
+                .chain(value.new_term_evidence_seqs.values())
+                .chain(value.next_word_pair_seqs.values())
+            {
+                max_seen = max_seen.max(s);
+            }
+            value.next_mutation_seq = max_seen;
+            for &id in &value.tombstones.keys().copied().collect::<Vec<_>>() {
+                if !value.tombstone_seqs.contains_key(&id) {
+                    let s = value.bump_seq();
+                    value.tombstone_seqs.insert(id, s);
+                }
+            }
+            for src in &value.source_revocations.keys().cloned().collect::<Vec<_>>() {
+                if !value.source_revocation_seqs.contains_key(src) {
+                    let s = value.bump_seq();
+                    value.source_revocation_seqs.insert(src.clone(), s);
+                }
+            }
+            for &id in &value.terms.keys().copied().collect::<Vec<_>>() {
+                if !value.term_seqs.contains_key(&id) {
+                    let s = value.bump_seq();
+                    value.term_seqs.insert(id, s);
+                }
+            }
+            for &id in &value.learned_candidates.keys().copied().collect::<Vec<_>>() {
+                if !value.learned_candidate_seqs.contains_key(&id) {
+                    let s = value.bump_seq();
+                    value.learned_candidate_seqs.insert(id, s);
+                }
+            }
+            for &id in &value.contextual_entries.keys().copied().collect::<Vec<_>>() {
+                if !value.contextual_entry_seqs.contains_key(&id) {
+                    let s = value.bump_seq();
+                    value.contextual_entry_seqs.insert(id, s);
+                }
+            }
+            for &id in &value.new_term_evidence.keys().copied().collect::<Vec<_>>() {
+                if !value.new_term_evidence_seqs.contains_key(&id) {
+                    let s = value.bump_seq();
+                    value.new_term_evidence_seqs.insert(id, s);
+                }
+            }
+            for &id in &value.next_word_pairs.keys().copied().collect::<Vec<_>>() {
+                if !value.next_word_pair_seqs.contains_key(&id) {
+                    let s = value.bump_seq();
+                    value.next_word_pair_seqs.insert(id, s);
+                }
+            }
+        }
+        if !upgraded_from_v4 {
+            value.persisted_mutation_seq = value.next_mutation_seq;
+        }
         Ok(value)
+    }
+
+    /// Atomically persists the snapshot to `path` and marks all current mutations as persisted.
+    pub fn write_snapshot_and_mark_persisted(&mut self, path: &Path) -> io::Result<()> {
+        self.write_snapshot(path)?;
+        self.mark_persisted();
+        Ok(())
     }
 
     pub fn write_snapshot(&self, path: &Path) -> io::Result<()> {
@@ -2492,6 +3424,7 @@ impl UserData {
         keys.select_nth_unstable(remove_count);
         for &(_, _, key) in &keys[..remove_count] {
             self.next_word_pairs.remove(&key);
+            self.next_word_pair_seqs.remove(&key);
         }
         self.rebuild_next_word_index();
         true
@@ -2510,6 +3443,7 @@ impl UserData {
         keys.select_nth_unstable(remove_count);
         for (_, _, id) in &keys[..remove_count] {
             self.tombstones.remove(id);
+            self.tombstone_seqs.remove(id);
         }
     }
 
@@ -2526,6 +3460,7 @@ impl UserData {
         keys.select_nth_unstable(remove_count);
         for (_, src) in &keys[..remove_count] {
             self.source_revocations.remove(src);
+            self.source_revocation_seqs.remove(src);
         }
     }
 
@@ -2559,6 +3494,7 @@ impl UserData {
         keys.select_nth_unstable(remove_count);
         for &(_, _, _, _, id) in &keys[..remove_count] {
             self.terms.remove(&id);
+            self.term_seqs.remove(&id);
         }
         self.rebuild_pinyin_index();
     }
@@ -2583,6 +3519,7 @@ impl UserData {
         keys.select_nth_unstable(remove_count);
         for &(_, _, _, id) in &keys[..remove_count] {
             self.learned_candidates.remove(&id);
+            self.learned_candidate_seqs.remove(&id);
         }
         true
     }
@@ -2611,6 +3548,8 @@ impl UserData {
             seq: entry.weight_ver.seq.saturating_add(1),
             node_id: self.node_id,
         };
+        let seq = self.bump_seq();
+        self.contextual_entry_seqs.insert(key, seq);
     }
 
     fn update_global_domain_key(&mut self, key: u64, current_bucket: u32, delta: f32) {
@@ -2636,6 +3575,8 @@ impl UserData {
             seq: entry.weight_ver.seq.saturating_add(1),
             node_id: self.node_id,
         };
+        let seq = self.bump_seq();
+        self.contextual_entry_seqs.insert(key, seq);
     }
 
     fn prune_contextual(&mut self) -> bool {
@@ -2664,6 +3605,7 @@ impl UserData {
         });
         for &(_, _, key) in &keys[..remove_count] {
             self.contextual_entries.remove(&key);
+            self.contextual_entry_seqs.remove(&key);
         }
         true
     }
@@ -2681,6 +3623,7 @@ impl UserData {
         keys.select_nth_unstable(remove_count);
         for &(_, _, key) in &keys[..remove_count] {
             self.new_term_evidence.remove(&key);
+            self.new_term_evidence_seqs.remove(&key);
         }
         true
     }
@@ -4116,11 +5059,10 @@ mod tests {
         c_ba.merge_crdt(&a);
         c_ba.prune_terms_to(3);
 
-        assert_eq!(ab_c.encode_snapshot().unwrap(), {
-            let mut copy = c_ba.clone();
-            copy.set_node_id(ab_c.node_id());
-            copy.encode_snapshot().unwrap()
-        });
+        assert_eq!(
+            ab_c.export_sync_chunks(0, 64 * 1024).unwrap(),
+            c_ba.export_sync_chunks(0, 64 * 1024).unwrap()
+        );
     }
 
     #[test]
@@ -4583,5 +5525,210 @@ mod tests {
                 .is_empty()
         );
         assert!(phone.query_t9_jianpin("2995", &[], 8, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wave3_crdt_v2_causal_sync_persisted_gate_idempotency_pagination_and_zip_bomb_guards() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cnime-ud-w3-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut pc = UserData::default();
+        pc.set_node_id(derive_node_id(b"pc-w3"));
+        let mut phone = UserData::default();
+        phone.set_node_id(derive_node_id(b"phone-w3"));
+
+        // 1. Unpersisted mutations MUST NOT be exported until `write_snapshot_and_mark_persisted`
+        //    so crash-before-flush can never reuse mutation_seq and permanently drop terms!
+        pc.add_explicit(TermInput::new("未落盘词", "wei luo pan ci")).unwrap();
+        assert_eq!(pc.persisted_mutation_seq(), 0);
+        let unpersisted_batch = pc
+            .export_sync_chunks_v2(0, None, None, None, 64 * 1024)
+            .unwrap();
+        assert!(unpersisted_batch.chunks.is_empty());
+        assert_eq!(unpersisted_batch.batch_max_seq, 0);
+
+        let pc_snap_path = tmp.join("pc.snapshot");
+        pc.write_snapshot_and_mark_persisted(&pc_snap_path).unwrap();
+        assert!(pc.persisted_mutation_seq() > 0);
+        let reloaded_pc = UserData::read_snapshot(&pc_snap_path).unwrap();
+        assert_eq!(reloaded_pc.store_id(), pc.store_id());
+        assert_eq!(reloaded_pc.next_mutation_seq(), pc.next_mutation_seq());
+        assert_eq!(reloaded_pc.persisted_mutation_seq(), pc.next_mutation_seq());
+
+        // 2. Causal full export + apply + idempotent anti-ping-pong check:
+        //    re-applying identical chunks MUST NOT advance `next_mutation_seq`!
+        let batch1 = pc
+            .export_sync_chunks_v2(0, None, None, None, 64 * 1024)
+            .unwrap();
+        assert!(!batch1.chunks.is_empty());
+        assert!(!batch1.has_more);
+        assert!(phone.apply_sync_chunks_v2(&batch1.chunks).unwrap());
+        let phone_seq_after_first = phone.next_mutation_seq();
+        assert!(phone_seq_after_first > 0);
+        assert!(!phone.apply_sync_chunks_v2(&batch1.chunks).unwrap());
+        assert_eq!(
+            phone.next_mutation_seq(),
+            phone_seq_after_first,
+            "idempotent re-apply MUST NOT bump next_mutation_seq (anti-ping-pong)"
+        );
+
+        // 3. Incremental causal export catches terms with `last_used_bucket == 0` or backward clock!
+        let d = pc.sync_digest_v2();
+        pc.add_explicit(TermInput::new("因果增量", "yin guo zeng liang")).unwrap();
+        pc.mark_persisted();
+        let batch2 = pc
+            .export_sync_chunks_v2(
+                batch1.batch_max_seq,
+                Some(&d.store_id_hex),
+                Some(d.clear_epoch),
+                Some(d.clear_all_epoch),
+                64 * 1024,
+            )
+            .unwrap();
+        assert_eq!(batch2.chunks.len(), 1);
+        assert!(phone.apply_sync_chunks_v2(&batch2.chunks).unwrap());
+        assert_eq!(phone.query("yin guo zeng liang", 4, false).unwrap().len(), 1);
+
+        // 4. Backup restore / `rotate_store_id()` rotates store_id and resets `SyncWatermarksV2`!
+        let wm_path = tmp.join(SYNC_WATERMARKS_V2_FILENAME);
+        let mut wm = SyncWatermarksV2::load_for_store(&wm_path, &phone.store_id_hex());
+        wm.peers.insert(
+            "pc-1".to_owned(),
+            PeerSyncWatermarkV2 {
+                peer_store_id_hex: pc.store_id_hex(),
+                peer_clear_epoch: pc.clear_epoch(),
+                peer_clear_all_epoch: pc.clear_all_epoch(),
+                peer_acked_seq: batch2.batch_max_seq,
+                local_sent_seq: phone.next_mutation_seq(),
+            },
+        );
+        wm.save_atomic(&wm_path).unwrap();
+        assert_eq!(
+            SyncWatermarksV2::load_for_store(&wm_path, &phone.store_id_hex())
+                .peers
+                .len(),
+            1
+        );
+        phone.rotate_store_id();
+        assert!(
+            SyncWatermarksV2::load_for_store(&wm_path, &phone.store_id_hex())
+                .peers
+                .is_empty(),
+            "store_id rotation must invalidate stale sync-watermarks-v2.json"
+        );
+
+        // 5. CNIMEUDZ >20:1 legitimate high-repetition data degrades to codec=0 on sender,
+        //    while a forged codec=1 zip-bomb (>20:1) is aborted by streaming decompressor!
+        let repeated = vec![b'A'; 128 * 1024];
+        let framed_rep = compress_sync_chunk_v2(&repeated).unwrap();
+        assert_eq!(
+            framed_rep[8], SYNC_CODEC_RAW,
+            ">20:1 legitimate repetitive payload must auto-fallback to codec=0"
+        );
+        let mut budget = MAX_SYNC_ROUND_DECOMPRESSED_BYTES;
+        assert_eq!(
+            decompress_sync_chunk_v2(&framed_rep, &mut budget).unwrap(),
+            repeated
+        );
+
+        // Craft a malicious codec=1 zip-bomb (>20:1 ratio) and verify receiver rejects it!
+        let bomb_deflated = compress_to_vec(&repeated, 6);
+        assert!(repeated.len() > bomb_deflated.len() * MAX_SYNC_COMPRESSION_RATIO);
+        let mut malicious = Vec::with_capacity(20 + bomb_deflated.len());
+        malicious.extend_from_slice(SYNC_CHUNK_Z_MAGIC);
+        malicious.push(SYNC_CODEC_DEFLATE);
+        malicious.extend_from_slice(&[0_u8; 3]);
+        malicious.extend_from_slice(&(repeated.len() as u32).to_le_bytes());
+        malicious.extend_from_slice(&crc32(&repeated).to_le_bytes());
+        malicious.extend_from_slice(&bomb_deflated);
+        let mut bomb_budget = MAX_SYNC_ROUND_DECOMPRESSED_BYTES;
+        assert!(
+            decompress_sync_chunk_v2(&malicious, &mut bomb_budget).is_err(),
+            "codec=1 zip-bomb exceeding 20:1 must be rejected"
+        );
+
+        // 6. Normal realistic chunk compresses cleanly with codec=1 and round-trips.
+        let mut realistic = Vec::new();
+        for i in 0..800_u32 {
+            realistic.extend_from_slice(
+                format!("{{\"id\":{i},\"text\":\"词{i}\",\"py\":\"ci {i}\"}},").as_bytes(),
+            );
+        }
+        let framed_real = compress_sync_chunk_v2(&realistic).unwrap();
+        assert_eq!(framed_real[8], SYNC_CODEC_DEFLATE);
+        assert!(framed_real.len() < realistic.len());
+        let mut real_budget = MAX_SYNC_ROUND_DECOMPRESSED_BYTES;
+        assert_eq!(
+            decompress_sync_chunk_v2(&framed_real, &mut real_budget).unwrap(),
+            realistic
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave3_v4_to_v5_upgrade_marks_needs_snapshot_persist_and_stabilizes_store_id_across_restarts()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "cnime-v4-upgrade-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let snap_path = tmp.join("user-data.bin");
+
+        // Build a genuine VERSION = 4 snapshot payload (schema_version = 4, no v5 store_id).
+        let mut seed = UserData::default();
+        seed.set_node_id([0x44; 8]);
+        seed.record_composed_term(100, "升级词", "sheng ji ci", false);
+        let to_v4_snapshot = |ud: &UserData| -> Vec<u8> {
+            let v5 = ud.encode_snapshot().unwrap();
+            let mut val: serde_json::Value = serde_json::from_slice(&v5[16..]).unwrap();
+            let obj = val.as_object_mut().unwrap();
+            obj.insert("schema_version".to_owned(), serde_json::json!(4));
+            obj.remove("store_id");
+            obj.remove("next_mutation_seq");
+            obj.remove("term_seqs");
+            let payload = serde_json::to_vec(&val).unwrap();
+            let mut raw = Vec::with_capacity(16 + payload.len());
+            raw.extend_from_slice(MAGIC);
+            raw.extend_from_slice(&4_u32.to_le_bytes());
+            raw.extend_from_slice(&crc32(&payload).to_le_bytes());
+            raw.extend_from_slice(&payload);
+            raw
+        };
+        let v4_bytes = to_v4_snapshot(&seed);
+
+        // Decoding a v4 snapshot must flag `needs_snapshot_persist() == true` and gate export
+        // until the upgraded v5 snapshot is durably written to disk.
+        let mut upgraded = UserData::decode_snapshot(&v4_bytes).unwrap();
+        assert!(upgraded.needs_snapshot_persist());
+        assert_eq!(upgraded.persisted_mutation_seq(), 0);
+        let assigned_store_id = upgraded.store_id_hex();
+        assert!(!assigned_store_id.is_empty());
+
+        // Persisting the upgraded v5 snapshot clears the upgrade flag and stabilizes `store_id`
+        // across restarts so subsequent restarts do NOT trigger `need_full`.
+        upgraded.write_snapshot_and_mark_persisted(&snap_path).unwrap();
+        assert!(!upgraded.needs_snapshot_persist());
+        assert_eq!(upgraded.persisted_mutation_seq(), upgraded.next_mutation_seq());
+
+        let reloaded = UserData::read_snapshot(&snap_path).unwrap();
+        assert!(!reloaded.needs_snapshot_persist());
+        assert_eq!(reloaded.store_id_hex(), assigned_store_id);
+        assert_eq!(reloaded.persisted_mutation_seq(), reloaded.next_mutation_seq());
+
+        // Empty v4 snapshot also flags `needs_snapshot_persist() == true` until persisted as v5.
+        let empty_v4 = to_v4_snapshot(&UserData::default());
+        let mut upgraded_empty = UserData::decode_snapshot(&empty_v4).unwrap();
+        assert!(upgraded_empty.needs_snapshot_persist());
+        upgraded_empty.mark_persisted();
+        assert!(!upgraded_empty.needs_snapshot_persist());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

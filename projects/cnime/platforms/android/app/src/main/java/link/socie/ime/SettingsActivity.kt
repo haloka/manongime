@@ -46,7 +46,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import link.socie.ime.p2p.CrdtV3SyncCommitHelper
+import link.socie.ime.p2p.LocalNetworkInterfaceCollector
 import link.socie.ime.p2p.MdnsPeerDiscovery
+import link.socie.ime.p2p.NetProtocolV2Ui
 import link.socie.ime.p2p.PeerChannelLabels
 import link.socie.ime.security.KeystoreClipboardStore
 import link.socie.ime.security.KeystoreCredentialsStore
@@ -66,8 +69,10 @@ import uniffi.ime_ffi.RunMode
 import uniffi.ime_ffi.TrustedPeerSummary
 import uniffi.ime_ffi.connectPairingQr
 import uniffi.ime_ffi.generateDeviceCredentials
+import uniffi.ime_ffi.inspectPairingQrVersion
 import uniffi.ime_ffi.isHubAccountLinked
 import uniffi.ime_ffi.listTrustedPeers
+import uniffi.ime_ffi.localNetProtocolVersion
 import uniffi.ime_ffi.removeTrustedPeer
 import uniffi.ime_ffi.startHubLink
 import uniffi.ime_ffi.unlinkHubAccount
@@ -95,6 +100,9 @@ class SettingsActivity : Activity() {
         val currentAddr: String,
         val hubLinked: Boolean,
         val pendingLua: PendingLuaProposalFfi?,
+        val legacyCredentialsVersion: Int?,
+        val futureCredentialsVersion: Int?,
+        val lastFailReason: String,
     )
 
     private fun submitSafe(executor: ExecutorService, block: () -> Unit) {
@@ -135,6 +143,7 @@ class SettingsActivity : Activity() {
     private var effectiveDark: Boolean = false
     private var activeTabIndex: Int = TAB_APPEARANCE
     private var versionName: String = "0.1.0"
+    private var localProtoVersion: Int = NetProtocolV2Ui.EXPECTED_NET_PROTOCOL_VERSION
 
     private lateinit var mainScrollView: ScrollView
     private lateinit var headerSubtitleView: TextView
@@ -281,6 +290,9 @@ class SettingsActivity : Activity() {
         versionName = runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
         }.getOrNull() ?: "0.1.0"
+        localProtoVersion = runCatching {
+            localNetProtocolVersion().toInt()
+        }.getOrDefault(NetProtocolV2Ui.EXPECTED_NET_PROTOCOL_VERSION)
 
         activeTabIndex = savedInstanceState?.getInt(
             STATE_ACTIVE_TAB,
@@ -474,7 +486,7 @@ class SettingsActivity : Activity() {
         TAB_APPEARANCE -> "v$versionName · 全拼本地优先"
         TAB_TYPING -> "输入与解码增强"
         TAB_LEXICON -> "短语 · 个人学习 · 配置备份"
-        else -> "后量子 P2P 算力协同"
+        else -> "后量子 P2P 算力协同 · ${NetProtocolV2Ui.formatProtocolHeaderBadge(localProtoVersion)}"
     }
 
     private fun selectTab(index: Int, resetScroll: Boolean) {
@@ -1238,7 +1250,18 @@ class SettingsActivity : Activity() {
 
         // 2. Pair new PC & imehub account card
         val pairCard = ui.card()
-        pairCard.addView(ui.cardHeader("绑定新电脑与跨网穿透"))
+        pairCard.addView(
+            ui.cardHeader(
+                title = "绑定新电脑与跨网穿透",
+                trailingView = ui.badge(
+                    NetProtocolV2Ui.formatProtocolHeaderBadge(localProtoVersion),
+                    palette.infoBg,
+                    palette.infoFg,
+                    palette.infoBorder,
+                    mono = true,
+                ),
+            ),
+        )
 
         val pairBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         pairBtns.addView(
@@ -1320,7 +1343,7 @@ class SettingsActivity : Activity() {
         aboutCard.addView(topRow)
         aboutCard.addView(
             ui.label(
-                "Emoji 15.1 & CLDR 45 (Unicode) · pinyin-data (MIT) · 密码框物理断网",
+                "网络协议 ${NetProtocolV2Ui.formatProtocolVersionBadge(localProtoVersion)} · Emoji 15.1 & CLDR 45 (Unicode) · pinyin-data (MIT) · 密码框物理断网",
                 11.5f,
                 palette.inkMuted,
             ).apply { setLineSpacing(ui.dp(2f).toFloat(), 1f) },
@@ -2030,10 +2053,20 @@ class SettingsActivity : Activity() {
                             val existing = store.load()
                             val tmp = MobileImeSession(RunMode.LOCAL_ONLY)
                             try {
+                                runCatching {
+                                    tmp.setSyncWatermarksPath(
+                                        File(applicationContext.filesDir, CrdtV3SyncCommitHelper.SYNC_WATERMARKS_V2_FILE).absolutePath,
+                                    )
+                                }
                                 if (existing != null) tmp.loadUserDataBytes(existing)
                                 tmp.clearUserData()
                                 tmp.setLearningEnabled(learningOn)
-                                store.save(tmp.exportUserDataSnapshot().bytes)
+                                val snap = tmp.exportUserDataSnapshot()
+                                store.save(snap.bytes)
+                                tmp.markUserDataSaved(snap.seq)
+                                runCatching {
+                                    File(applicationContext.filesDir, CrdtV3SyncCommitHelper.SYNC_WATERMARKS_V2_FILE).delete()
+                                }
                             } finally {
                                 runCatching { tmp.close() }
                             }
@@ -2075,7 +2108,7 @@ class SettingsActivity : Activity() {
             }
         }.getOrNull().orEmpty()
         val input = ui.styledEditText(
-            hint = "cnime://pair?v=2&...",
+            hint = "cnime://pair?v=3&pv=2&...",
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
             mono = true,
         ).apply {
@@ -2088,14 +2121,14 @@ class SettingsActivity : Activity() {
         showSecureDialog(
             AlertDialog.Builder(this)
                 .setTitle("粘贴电脑配对链接")
-                .setMessage("在电脑设置「关于 → 配对新手机」点击「复制配对链接」后粘贴到此处：")
+                .setMessage("在电脑设置「关于 → 配对新手机」点击「复制配对链接」后粘贴到此处（当前协议 ${NetProtocolV2Ui.formatProtocolVersionBadge(localProtoVersion)}）：")
                 .setView(box)
                 .setPositiveButton("开始配对") { _, _ ->
                     val uri = input.text.toString().trim()
-                    if (uri.startsWith("cnime://pair?")) {
+                    if (uri.isEmpty()) {
+                        Toast.makeText(this, "请先粘贴配对链接", Toast.LENGTH_SHORT).show()
+                    } else if (validatePairingUriOrShowBlockedDialog(uri)) {
                         startPairingFlow(uri)
-                    } else {
-                        Toast.makeText(this, "无效的 cnime://pair 链接", Toast.LENGTH_SHORT).show()
                     }
                 }
                 .setNegativeButton("取消", null)
@@ -2103,7 +2136,85 @@ class SettingsActivity : Activity() {
         )
     }
 
+    /**
+     * Zero-packet pre-pairing QR/URI protocol version check (`inspectPairingQrVersion`).
+     * Blocks incompatible (`v1` / future `v3+`) and malformed URIs immediately with a clear
+     * Chinese upgrade dialog before allocating any socket or touching `connectPairingQr`.
+     */
+    private fun validatePairingUriOrShowBlockedDialog(uri: String): Boolean {
+        val status = inspectPairingQrVersion(uri)
+        val decision = NetProtocolV2Ui.evaluatePairingQrVersion(status)
+        if (decision.allowed) return true
+        showSecureDialog(
+            AlertDialog.Builder(this)
+                .setTitle(decision.title)
+                .setMessage(decision.message)
+                .setPositiveButton("知道了", null)
+                .create(),
+        )
+        return false
+    }
+
+    /**
+     * Loads the current v2 `DeviceCredentialsBlob`, or creates a fresh v2 identity ONLY when no
+     * blob exists yet (`current == null`) or the stored blob is explicitly confirmed to be a
+     * legacy `< localProtoVersion` record. Future `> localProtoVersion` blobs and transient/unknown
+     * failures are NEVER overwritten or deleted.
+     */
+    private fun loadOrRotateV2Credentials(): ByteArray =
+        credentialsStore.updateLocked { current, save ->
+            if (current == null) {
+                return@updateLocked generateDeviceCredentials().also { save(it) }
+            }
+            val check = runCatching { listTrustedPeers(current) }
+            if (check.isSuccess) {
+                return@updateLocked current.copyOf()
+            }
+            val err = check.exceptionOrNull()
+            if (NetProtocolV2Ui.shouldRotateCredentialsOnError(err?.message, localProtoVersion)) {
+                runCatching { File(applicationContext.filesDir, "p2p_peer_addr.txt").delete() }
+                return@updateLocked generateDeviceCredentials().also { save(it) }
+            }
+            throw err ?: IllegalStateException("无法读取本地设备凭据")
+        }
+
+    private fun resetLegacyV1Credentials() {
+        submitSafe(pairingExecutor) {
+            val res = runCatching {
+                val cleared = credentialsStore.clearIfLocked { current ->
+                    if (current == null) return@clearIfLocked false
+                    val check = runCatching { listTrustedPeers(current) }
+                    if (check.isSuccess) return@clearIfLocked false
+                    NetProtocolV2Ui.isLegacyCredentialsError(check.exceptionOrNull()?.message, localProtoVersion)
+                }
+                if (!cleared) return@runCatching false
+                runCatching { File(applicationContext.filesDir, "p2p_peer_addr.txt").delete() }
+                ImePrefs.activePeerSnapshot = null
+                ImePrefs.lastPeerFailReason = ""
+                ImePrefs.bumpP2pReloadSeq(applicationContext)
+                true
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                res.onSuccess { didClear ->
+                    refreshCollabSectionsAsync()
+                    val msg = if (didClear) {
+                        "已清理旧版凭据，请重新扫码配对或登录绑定 imehub 账号"
+                    } else {
+                        "当前未检测到可清理的旧版凭据"
+                    }
+                    Toast.makeText(this@SettingsActivity, msg, Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
+                    Toast.makeText(this@SettingsActivity, "清理旧版凭据失败：${err.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     private fun startPairingFlow(uri: String) {
+        // Defense in depth: zero-packet protocol check for both QR scan return and pasted links.
+        if (!validatePairingUriOrShowBlockedDialog(uri)) return
+
         val pairingCancelled = AtomicBoolean(false)
         activePairingCancelled?.set(true)
         activePairingCancelled = pairingCancelled
@@ -2112,7 +2223,7 @@ class SettingsActivity : Activity() {
         val connectingDlg = showSecureDialog(
             AlertDialog.Builder(this)
                 .setTitle("正在连接电脑")
-                .setMessage("正在执行 ML-KEM-1024 + ML-DSA-87 后量子握手…")
+                .setMessage("正在执行 ML-KEM-1024 + ML-DSA-87 后量子握手（协议 ${NetProtocolV2Ui.formatProtocolVersionBadge(localProtoVersion)}）…")
                 .setCancelable(false)
                 .setNegativeButton("取消") { _, _ -> pairingCancelled.set(true) }
                 .create(),
@@ -2120,13 +2231,7 @@ class SettingsActivity : Activity() {
 
         submitSafe(pairingExecutor) {
             val connectResult = runCatching {
-                val creds = credentialsStore.updateLocked { current, save ->
-                    if (current != null) {
-                        current.copyOf()
-                    } else {
-                        generateDeviceCredentials().also { save(it) }
-                    }
-                }
+                val creds = loadOrRotateV2Credentials()
                 try {
                     val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
                     connectPairingQr(uri, creds, deviceName)
@@ -2204,10 +2309,17 @@ class SettingsActivity : Activity() {
                                         Toast.makeText(this, "已成功配对：$peerDeviceName", Toast.LENGTH_LONG).show()
                                     }
                                     .onFailure { err ->
+                                        val classified = NetProtocolV2Ui.formatHubOrRelayErrorDialog(err.message, localProtoVersion)
                                         trackDialog(
                                             AlertDialog.Builder(this)
-                                                .setTitle("配对未完成")
-                                                .setMessage(err.message ?: "请检查电脑确认或重新扫码")
+                                                .setTitle(if (classified.stopRetrying) classified.title else "配对未完成")
+                                                .setMessage(
+                                                    if (classified.stopRetrying) {
+                                                        classified.message
+                                                    } else {
+                                                        err.message ?: "请检查电脑确认或重新扫码"
+                                                    },
+                                                )
                                                 .setPositiveButton("确定", null)
                                                 .show(),
                                         )
@@ -2216,19 +2328,30 @@ class SettingsActivity : Activity() {
                         }
                     }
                     .onFailure { err ->
-                        val detail = err.message?.takeIf { it.isNotBlank() }?.let { "$it\n\n" }.orEmpty()
-                        trackDialog(
-                            AlertDialog.Builder(this)
-                                .setTitle("连接失败")
-                                .setMessage(
-                                    "${detail}排查建议：\n" +
-                                        "1. 确认电脑设置「关于 / 手机协同」已开启监听；\n" +
-                                        "2. 确认手机与电脑处于同一局域网网段（跨网请先绑定 imehub 账号）；\n" +
-                                        "3. 若电脑刚升级版本，请确认 Windows 防火墙放行当前 MaNongImeHost。",
-                                )
-                                .setPositiveButton("确定", null)
-                                .show(),
-                        )
+                        val classified = NetProtocolV2Ui.formatHubOrRelayErrorDialog(err.message, localProtoVersion)
+                        if (classified.stopRetrying) {
+                            trackDialog(
+                                AlertDialog.Builder(this)
+                                    .setTitle(classified.title)
+                                    .setMessage(classified.message)
+                                    .setPositiveButton("确定", null)
+                                    .show(),
+                            )
+                        } else {
+                            val detail = err.message?.takeIf { it.isNotBlank() }?.let { "$it\n\n" }.orEmpty()
+                            trackDialog(
+                                AlertDialog.Builder(this)
+                                    .setTitle("连接失败")
+                                    .setMessage(
+                                        "${detail}排查建议：\n" +
+                                            "1. 确认电脑设置「关于 / 手机协同」已开启监听；\n" +
+                                            "2. 确认手机与电脑处于同一局域网网段（跨网请先绑定 imehub 账号）；\n" +
+                                            "3. 若电脑刚升级版本，请确认 Windows 防火墙放行当前 MaNongImeHost。",
+                                    )
+                                    .setPositiveButton("确定", null)
+                                    .show(),
+                            )
+                        }
                     }
             }
         }
@@ -2242,27 +2365,69 @@ class SettingsActivity : Activity() {
             val creds = runCatching { credentialsStore.load() }.getOrNull()
             val peers: List<TrustedPeerSummary>
             val hubLinked: Boolean
+            val legacyCredentialsVersion: Int?
+            val futureCredentialsVersion: Int?
             if (creds != null) {
                 try {
-                    peers = runCatching { listTrustedPeers(creds) }.getOrDefault(emptyList())
-                    hubLinked = runCatching { isHubAccountLinked(creds) }.getOrDefault(false)
+                    val peersRes = runCatching { listTrustedPeers(creds) }
+                    peers = peersRes.getOrDefault(emptyList())
+                    val credCls = peersRes.exceptionOrNull()?.let {
+                        NetProtocolV2Ui.classifyCredentialsError(it.message, localProtoVersion)
+                    }
+                    legacyCredentialsVersion = if (credCls?.status == NetProtocolV2Ui.CredentialsVersionStatus.LEGACY_TOO_OLD) {
+                        credCls.foundVersion ?: 1
+                    } else {
+                        null
+                    }
+                    futureCredentialsVersion = if (credCls?.status == NetProtocolV2Ui.CredentialsVersionStatus.FUTURE_TOO_NEW) {
+                        credCls.foundVersion ?: (localProtoVersion + 1)
+                    } else {
+                        null
+                    }
+                    hubLinked = if (legacyCredentialsVersion != null || futureCredentialsVersion != null) {
+                        false
+                    } else {
+                        runCatching { isHubAccountLinked(creds) }.getOrDefault(false)
+                    }
                 } finally {
                     creds.fill(0)
                 }
             } else {
                 peers = emptyList()
                 hubLinked = false
+                legacyCredentialsVersion = null
+                futureCredentialsVersion = null
             }
             val currentAddr = runCatching {
                 val peerFile = File(applicationContext.filesDir, "p2p_peer_addr.txt")
                 if (peerFile.isFile) peerFile.readText().trim() else ""
             }.getOrNull().orEmpty()
             val pendingLua = CnimeInputMethodService.peekPendingLuaFromActiveService()
-            val snapshot = CollabSnapshot(peers, currentAddr, hubLinked, pendingLua)
+            val lastFailReason = ImePrefs.lastPeerFailReason
+            val snapshot = CollabSnapshot(
+                peers = peers,
+                currentAddr = currentAddr,
+                hubLinked = hubLinked,
+                pendingLua = pendingLua,
+                legacyCredentialsVersion = legacyCredentialsVersion,
+                futureCredentialsVersion = futureCredentialsVersion,
+                lastFailReason = lastFailReason,
+            )
             runOnUiThread {
                 if (isFinishing || isDestroyed || collabRefreshSeq.get() != seq) return@runOnUiThread
-                renderPairedPeers(snapshot.peers, snapshot.currentAddr, snapshot.hubLinked)
-                renderHubAndLuaSection(snapshot.hubLinked, snapshot.pendingLua, snapshot.peers.isNotEmpty())
+                renderPairedPeers(
+                    peers = snapshot.peers,
+                    currentAddr = snapshot.currentAddr,
+                    hubLinked = snapshot.hubLinked,
+                    legacyCredentialsVersion = snapshot.legacyCredentialsVersion,
+                    futureCredentialsVersion = snapshot.futureCredentialsVersion,
+                )
+                renderHubAndLuaSection(
+                    hubLinked = snapshot.hubLinked,
+                    pendingLua = snapshot.pendingLua,
+                    hasAnyPeer = snapshot.peers.isNotEmpty(),
+                    lastFailReason = snapshot.lastFailReason,
+                )
             }
         }
     }
@@ -2281,11 +2446,80 @@ class SettingsActivity : Activity() {
         }
     }
 
-    private fun renderPairedPeers(peers: List<TrustedPeerSummary>, currentAddr: String, hubLinked: Boolean) {
+    private fun renderPairedPeers(
+        peers: List<TrustedPeerSummary>,
+        currentAddr: String,
+        hubLinked: Boolean,
+        legacyCredentialsVersion: Int?,
+        futureCredentialsVersion: Int?,
+    ) {
         if (!::peersContainer.isInitialized) return
         peersContainer.removeAllViews()
 
         val localOnly = ImePrefs.runModePref(this) == ImePrefs.RUN_MODE_LOCAL
+
+        if (futureCredentialsVersion != null) {
+            val futureCard = ui.card(
+                fill = palette.warnBg,
+                stroke = palette.warnBorder,
+            )
+            futureCard.addView(
+                ui.cardHeader(
+                    title = "检测到更新版本（v$futureCredentialsVersion）配对凭据",
+                    trailingView = ui.badge(
+                        "请升级手机端",
+                        palette.cardBg,
+                        palette.warnFg,
+                        palette.warnBorder,
+                    ),
+                ),
+            )
+            futureCard.addView(
+                ui.label(
+                    "当前手机端网络协议为 ${NetProtocolV2Ui.formatProtocolVersionBadge(localProtoVersion)}，检测到更高版本（v$futureCredentialsVersion）创建的本地设备凭据。为保护已有配对数据，未执行清理或覆盖；请将手机端码农输入法升级至最新版本。",
+                    12.5f,
+                    palette.inkSecondary,
+                ).apply { setLineSpacing(ui.dp(2f).toFloat(), 1f) },
+                ui.cardMarginParams(8f),
+            )
+            peersContainer.addView(futureCard)
+            return
+        }
+
+        if (legacyCredentialsVersion != null) {
+            val legacyCard = ui.card(
+                fill = palette.warnBg,
+                stroke = palette.warnBorder,
+            )
+            legacyCard.addView(
+                ui.cardHeader(
+                    title = "检测到旧版（v$legacyCredentialsVersion）配对凭据",
+                    trailingView = ui.badge(
+                        "需升级 ${NetProtocolV2Ui.formatProtocolVersionBadge(localProtoVersion)}",
+                        palette.cardBg,
+                        palette.warnFg,
+                        palette.warnBorder,
+                        mono = true,
+                    ),
+                ),
+            )
+            legacyCard.addView(
+                ui.label(
+                    "当前已升级至纯血 ${NetProtocolV2Ui.formatProtocolVersionBadge(localProtoVersion)} 网络协议，旧版（v$legacyCredentialsVersion）设备凭据与历史绑定已失效。请点击下方按钮重置旧凭据，然后重新扫码配对电脑或重新登录绑定 imehub 跨网账号。",
+                    12.5f,
+                    palette.inkSecondary,
+                ).apply { setLineSpacing(ui.dp(2f).toFloat(), 1f) },
+                ui.cardMarginParams(8f),
+            )
+            legacyCard.addView(
+                ui.pillButton("重置旧凭据并准备重新配对", ButtonStyle.PRIMARY, compact = true) {
+                    resetLegacyV1Credentials()
+                },
+                ui.cardMarginParams(10f),
+            )
+            peersContainer.addView(legacyCard)
+            return
+        }
 
         if (peers.isEmpty()) {
             val emptyCard = ui.card()
@@ -2347,9 +2581,17 @@ class SettingsActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
                 val leftCol = LinearLayout(this@SettingsActivity).apply {
                     orientation = LinearLayout.VERTICAL
-                    addView(ui.label(peer.deviceName, 16f, palette.ink, bold = true))
                     addView(
-                        ui.label("ML-KEM-1024 + ML-DSA-87 · ${peer.fingerprintShort}", 11f, palette.inkMuted, mono = true),
+                        ui.label(peer.deviceName, 16f, palette.ink, bold = true).apply {
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        },
+                    )
+                    addView(
+                        ui.label("ML-KEM-1024 + ML-DSA-87 · ${peer.fingerprintShort}", 11f, palette.inkMuted, mono = true).apply {
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        },
                         ui.cardMarginParams(2f),
                     )
                 }
@@ -2358,6 +2600,19 @@ class SettingsActivity : Activity() {
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                         marginEnd = ui.dp(8f)
                     },
+                )
+                addView(
+                    ui.badge(
+                        NetProtocolV2Ui.formatProtocolVersionBadge(localProtoVersion),
+                        palette.infoBg,
+                        palette.infoFg,
+                        palette.infoBorder,
+                        mono = true,
+                    ),
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginEnd = ui.dp(6f) },
                 )
                 val statusBadge = when {
                     localOnly -> ui.badge("仅本机已暂停", palette.sunkenBg, palette.inkMuted, palette.stroke)
@@ -2388,13 +2643,7 @@ class SettingsActivity : Activity() {
                 val modelText = if (activeLive.hasNeural) "${activeLive.inferBenchmarkMs} ms" else "基础模型"
                 val powerText = if (activeLive.onAcPower) "插电满血" else "电池节能"
                 val powerColor = if (activeLive.onAcPower) palette.okFg else palette.warnFg
-                val tierText = when (activeLive.channel) {
-                    "LAN" -> "Tier-1 LAN"
-                    "IPv6" -> "Tier-2 IPv6"
-                    "STUN" -> "Tier-3 STUN"
-                    "RELAY" -> "Tier-4 WSS"
-                    else -> activeLive.channel.ifEmpty { "QUIC" }
-                }
+                val tierText = PeerChannelLabels.settingsChannelTierLabel(activeLive.channel)
                 statsRow.addView(
                     metricBox("神经重排", modelText),
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = ui.dp(6f) },
@@ -2502,9 +2751,36 @@ class SettingsActivity : Activity() {
         )
     }
 
-    private fun renderHubAndLuaSection(hubLinked: Boolean, pendingLua: PendingLuaProposalFfi?, hasAnyPeer: Boolean) {
+    private fun renderHubAndLuaSection(
+        hubLinked: Boolean,
+        pendingLua: PendingLuaProposalFfi?,
+        hasAnyPeer: Boolean,
+        lastFailReason: String,
+    ) {
         if (!::hubContainer.isInitialized) return
         hubContainer.removeAllViews()
+
+        val localOnly = ImePrefs.runModePref(this) == ImePrefs.RUN_MODE_LOCAL
+        val failBanner = if (!localOnly && ImePrefs.activePeerSnapshot == null) {
+            NetProtocolV2Ui.describeFailReasonBanner(lastFailReason, localProtoVersion)
+        } else {
+            null
+        }
+        if (failBanner != null) {
+            hubContainer.addView(
+                ui.infoBanner(
+                    title = failBanner.title,
+                    body = failBanner.body,
+                    bg = palette.warnBg,
+                    border = palette.warnBorder,
+                    fg = palette.warnFg,
+                ),
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = ui.dp(10f) },
+            )
+        }
 
         val hubRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2645,13 +2921,7 @@ class SettingsActivity : Activity() {
 
         submitSafe(pairingExecutor) {
             val initResult = runCatching {
-                val creds = credentialsStore.updateLocked { current, save ->
-                    if (current != null) {
-                        current.copyOf()
-                    } else {
-                        generateDeviceCredentials().also { save(it) }
-                    }
-                }
+                val creds = loadOrRotateV2Credentials()
                 try {
                     val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
                     startHubLink(creds, deviceName)
@@ -2783,6 +3053,19 @@ class SettingsActivity : Activity() {
                                             }
                                         }
                                     }.onFailure { err ->
+                                        val classified = NetProtocolV2Ui.formatHubOrRelayErrorDialog(err.message, localProtoVersion)
+                                        if (classified.stopRetrying) {
+                                            cancelled.set(true)
+                                            dismissDialog(dlg)
+                                            trackDialog(
+                                                AlertDialog.Builder(this@SettingsActivity)
+                                                    .setTitle(classified.title)
+                                                    .setMessage(classified.message)
+                                                    .setPositiveButton("确定", null)
+                                                    .show(),
+                                            )
+                                            return@onFailure
+                                        }
                                         consecutiveFailures++
                                         if (consecutiveFailures >= HUB_POLL_MAX_CONSECUTIVE_FAILURES) {
                                             cancelled.set(true)
@@ -2802,10 +3085,17 @@ class SettingsActivity : Activity() {
                         mainHandler.postDelayed({ schedulePoll() }, 1_500L)
                     }
                     .onFailure { err ->
+                        val classified = NetProtocolV2Ui.formatHubOrRelayErrorDialog(err.message, localProtoVersion)
                         trackDialog(
                             AlertDialog.Builder(this)
-                                .setTitle("无法发起跨网绑定")
-                                .setMessage(err.message ?: "请检查网络连接后重试")
+                                .setTitle(if (classified.stopRetrying) classified.title else "无法发起跨网绑定")
+                                .setMessage(
+                                    if (classified.stopRetrying) {
+                                        classified.message
+                                    } else {
+                                        err.message ?: "请检查网络连接后重试"
+                                    },
+                                )
                                 .setPositiveButton("确定", null)
                                 .show(),
                         )
@@ -2836,13 +3126,38 @@ class SettingsActivity : Activity() {
                     val addr = if (peerFile.isFile) peerFile.readText().trim() else ""
                     val tmp = MobileImeSession(RunMode.SMART_COLLABORATIVE)
                     try {
+                        tmp.setSyncWatermarksPath(
+                            File(applicationContext.filesDir, CrdtV3SyncCommitHelper.SYNC_WATERMARKS_V2_FILE).absolutePath,
+                        )
                         if (existingUd != null) tmp.loadUserDataBytes(existingUd)
                         tmp.setLearningEnabled(learningOn)
+                        runCatching {
+                            val ifaces = LocalNetworkInterfaceCollector.collectFromConnectivityManager(applicationContext)
+                            tmp.updateLocalNetworkInterfaces(ifaces)
+                        }
                         tmp.configureP2pPeer(creds, addr)
-                        val changed = tmp.syncUserDataNow()
-                        syncedChannel = runCatching { tmp.activePeerInfo()?.channel }.getOrNull()
-                        if (changed || tmp.hasDirtyUserData()) {
-                            udStore.save(tmp.exportUserDataSnapshot().bytes)
+                        var persistedPostSync = false
+                        val changed = CrdtV3SyncCommitHelper.runWithCrashSafePersistence(
+                            hasDirty = { tmp.hasDirtyUserData() },
+                            exportSnapshot = {
+                                val snap = tmp.exportUserDataSnapshot()
+                                snap.seq to snap.bytes
+                            },
+                            saveEncryptedSnapshot = { bytes ->
+                                udStore.save(bytes)
+                                persistedPostSync = true
+                            },
+                            markSaved = { seq ->
+                                tmp.markUserDataSaved(seq)
+                            },
+                            runSync = {
+                                val res = tmp.syncUserDataNow()
+                                syncedChannel = runCatching { tmp.activePeerInfo()?.channel }.getOrNull()
+                                res
+                            },
+                            didSyncChange = { it },
+                        )
+                        if (persistedPostSync) {
                             ImePrefs.bumpUserDataReloadSeq(applicationContext)
                         }
                         tmp.sleepP2p()
@@ -2878,7 +3193,18 @@ class SettingsActivity : Activity() {
                     }
                     .onFailure { err ->
                         refreshCollabSectionsAsync()
-                        Toast.makeText(this, "跨端同步失败：${err.message}", Toast.LENGTH_LONG).show()
+                        val classified = NetProtocolV2Ui.formatHubOrRelayErrorDialog(err.message, localProtoVersion)
+                        if (classified.stopRetrying) {
+                            trackDialog(
+                                AlertDialog.Builder(this)
+                                    .setTitle(classified.title)
+                                    .setMessage(classified.message)
+                                    .setPositiveButton("确定", null)
+                                    .show(),
+                            )
+                        } else {
+                            Toast.makeText(this, "跨端同步失败：${err.message}", Toast.LENGTH_LONG).show()
+                        }
                     }
             }
         }

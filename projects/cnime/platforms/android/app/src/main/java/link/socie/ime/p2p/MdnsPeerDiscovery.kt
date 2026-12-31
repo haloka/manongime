@@ -11,16 +11,57 @@ import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
-import uniffi.ime_ffi.matchMdnsPeerTag
+import uniffi.ime_ffi.matchMdnsPeerTagV2
 
 /**
- * Bounded, on-demand NsdManager discovery for `_manongime._udp.` peers verified via rotating
- * 15-minute `tag16` HMAC tags (`matchMdnsPeerTag`). Zero persistent background battery draw.
+ * Bounded, on-demand NsdManager discovery for `_manongime._udp.` `v2` peers verified via TXT
+ * `v=3` & `pv=2` and rotating 15-minute `tag16` HMAC tags (`matchMdnsPeerTagV2`).
+ *
+ * Single incompatible broadcasts (e.g. legacy `v=2` or forged `pv=99`) are silently ignored with
+ * zero persisted state, preventing unauthenticated LAN DoS from poisoning peer state.
  */
 object MdnsPeerDiscovery {
     private const val TAG = "CnimeMdns"
     private const val SERVICE_TYPE = "_manongime._udp."
     private const val DEFAULT_TIMEOUT_MS = 2_500L
+
+    internal data class MdnsTxtFields(
+        val txtV: String?,
+        val txtPv: String?,
+        val tag16: String?,
+    )
+
+    internal fun extractMdnsTxtFields(attributes: Map<String, ByteArray?>?): MdnsTxtFields {
+        if (attributes.isNullOrEmpty()) return MdnsTxtFields(null, null, null)
+        fun readKey(target: String): String? {
+            val direct = attributes[target]
+            val bytes = direct ?: attributes.entries
+                .firstOrNull { it.key.equals(target, ignoreCase = true) }
+                ?.value
+            return bytes?.let { String(it, StandardCharsets.UTF_8) }
+        }
+        return MdnsTxtFields(
+            txtV = readKey("v"),
+            txtPv = readKey("pv"),
+            tag16 = readKey("tag16"),
+        )
+    }
+
+    /**
+     * Extracts TXT `v`, `pv`, and `tag16`, silently rejecting any broadcast that does not carry
+     * exact `v=3` and `pv=2` before invoking [matcher] (typically `matchMdnsPeerTagV2`).
+     */
+    internal fun matchResolvedMdnsAttributes(
+        attributes: Map<String, ByteArray?>?,
+        matcher: (txtV: String?, txtPv: String?, tag16: String) -> String?,
+    ): String? {
+        val fields = extractMdnsTxtFields(attributes)
+        val tag16 = fields.tag16?.takeIf { it.isNotEmpty() } ?: return null
+        if (!NetProtocolV2Ui.isCompatibleMdnsTxt(fields.txtV, fields.txtPv)) {
+            return null
+        }
+        return matcher(fields.txtV, fields.txtPv, tag16)
+    }
 
     class DiscoveryHandle internal constructor(private val cancelAction: () -> Unit) {
         fun cancel() = cancelAction()
@@ -88,20 +129,16 @@ object MdnsPeerDiscovery {
                         override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
                             synchronized(pending) { resolving = false }
                             if (done.get()) return
-                            val tagBytes = serviceInfo.attributes?.get("tag16")
-                            val tag16 = tagBytes?.let { String(it, StandardCharsets.UTF_8) }
-                            val tagMatched = if (tag16 != null) {
+                            val matchedPeerId = matchResolvedMdnsAttributes(serviceInfo.attributes) { txtV, txtPv, tag16 ->
                                 synchronized(credsLock) {
                                     if (done.get()) {
-                                        false
+                                        null
                                     } else {
-                                        matchMdnsPeerTag(credsCopy, tag16) != null
+                                        matchMdnsPeerTagV2(credsCopy, txtV, txtPv, tag16)
                                     }
                                 }
-                            } else {
-                                false
                             }
-                            if (tagMatched) {
+                            if (matchedPeerId != null) {
                                 @Suppress("DEPRECATION")
                                 val host = serviceInfo.host
                                 val usableHost = host != null &&

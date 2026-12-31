@@ -20,9 +20,11 @@ const EDIT_STYLE_MULTILINE_RO: u32 = 0x0004 | 0x0800 | 0x0040 | 0x0080; // ES_MU
 const EM_SETLIMITTEXT_MSG: u32 = 0x00C5;
 
 const QR_CLASS: PCWSTR = w!("MaNongIme.QrPairing.v1");
+const PASTE_URI_CLASS: PCWSTR = w!("MaNongIme.PastePairingUri.v1");
 const PHONES_CLASS: PCWSTR = w!("MaNongIme.PairedPhones.v1");
 const HUB_CLASS: PCWSTR = w!("MaNongIme.HubCenter.v1");
 const LUA_REVIEW_CLASS: PCWSTR = w!("MaNongIme.LuaReview.v1");
+const MIN_ZH_FONT_PX: i32 = 9;
 
 fn dialog_rect_for_parent(parent: HWND, logical_w: i32, logical_h: i32) -> (i32, i32, i32, i32, u32) {
     let dpi = crate::dpi_util::window_dpi(parent);
@@ -101,9 +103,10 @@ fn apply_dialog_dpi_rect(hwnd: HWND, lparam: LPARAM) {
 }
 
 fn pairing_font(height_px: i32, bold: bool) -> HFONT {
+    let clamped_px = height_px.max(MIN_ZH_FONT_PX);
     unsafe {
         CreateFontW(
-            -height_px,
+            -clamped_px,
             0,
             0,
             0,
@@ -122,9 +125,10 @@ fn pairing_font(height_px: i32, bold: bool) -> HFONT {
 }
 
 fn pairing_mono_font(height_px: i32) -> HFONT {
+    let clamped_px = height_px.max(MIN_ZH_FONT_PX);
     unsafe {
         CreateFontW(
-            -height_px,
+            -clamped_px,
             0,
             0,
             0,
@@ -168,9 +172,16 @@ const IDC_QR_REFRESH: u16 = 3002;
 const IDC_QR_CLOSE: u16 = 3003;
 const IDC_QR_ACCEPT: u16 = 3004;
 const IDC_QR_REJECT: u16 = 3005;
+const IDC_QR_CHECK_PASTE: u16 = 3006;
 const IDC_QR_STATUS_LBL: u16 = 3010;
 const IDC_QR_SAS_LBL: u16 = 3011;
 const IDT_QR_POLL: usize = 4001;
+
+const IDC_PASTE_HINT_LBL: u16 = 3401;
+const IDC_PASTE_EDIT: u16 = 3402;
+const IDC_PASTE_CHECK: u16 = 3403;
+const IDC_PASTE_FROM_CLIP: u16 = 3404;
+const IDC_PASTE_CLOSE: u16 = 3405;
 
 const IDC_PHONES_LIST: u16 = 3101;
 const IDC_PHONES_UNPAIR: u16 = 3102;
@@ -342,6 +353,248 @@ fn normalize_crlf(text: &str) -> String {
     out
 }
 
+pub(crate) fn local_net_protocol_badge() -> String {
+    format!("v{}", ime_p2p_quic::local_net_protocol_version())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PastedPairingUriInspection {
+    pub compatible: bool,
+    pub title: &'static str,
+    pub message: String,
+}
+
+/// Zero-packet pre-pairing QR/pasted URI inspection for Windows UI modals.
+/// Explicitly states which side needs upgrading on version mismatch and never echoes raw secrets.
+pub(crate) fn inspect_pasted_pairing_uri_for_ui(raw_uri: &str) -> PastedPairingUriInspection {
+    let trimmed = raw_uri.trim();
+    let local_pv = ime_p2p_quic::local_net_protocol_version();
+    if trimmed.is_empty() {
+        return PastedPairingUriInspection {
+            compatible: false,
+            title: "请输入配对链接",
+            message: format!(
+                "请先粘贴对端生成的 cnime://pair?v=3&pv={local_pv}&... 配对链接后再校验。"
+            ),
+        };
+    }
+    match ime_p2p_quic::inspect_pairing_qr_version(trimmed) {
+        ime_p2p_quic::PairingQrVersionCheck::CompatibleV2 => PastedPairingUriInspection {
+            compatible: true,
+            title: "配对链接协议兼容",
+            message: format!(
+                "配对链接校验通过（协议 v{local_pv} 兼容，零网络发包）。\r\n当前电脑端作为算力宿主，请使用最新版手机端码农输入法扫描电脑端二维码，或直接将本机复制的链接粘贴到手机端完成配对。"
+            ),
+        },
+        ime_p2p_quic::PairingQrVersionCheck::RemoteTooOld {
+            local_pv,
+            remote_pv,
+        } => PastedPairingUriInspection {
+            compatible: false,
+            title: "对端协议版本过旧",
+            message: match remote_pv {
+                Some(r) => format!(
+                    "对端二维码协议版本过旧（对端 v{r}，本机 v{local_pv}，已零发包拦截）。\r\n请先升级对端（手机/另一台设备）的码农输入法至最新版本后再重新生成二维码配对。"
+                ),
+                None => format!(
+                    "对端二维码协议版本过旧（本机 v{local_pv}，已零发包拦截）。\r\n请先升级对端码农输入法至最新版本后再重新配对。"
+                ),
+            },
+        },
+        ime_p2p_quic::PairingQrVersionCheck::LocalTooOld {
+            local_pv,
+            remote_pv,
+        } => PastedPairingUriInspection {
+            compatible: false,
+            title: "本机版本需要升级",
+            message: format!(
+                "本机协议版本过旧（本机 v{local_pv}，对端 v{remote_pv}，已零发包拦截）。\r\n请先将本机 Windows 码农输入法升级至最新版本后再进行配对。"
+            ),
+        },
+        ime_p2p_quic::PairingQrVersionCheck::Malformed { .. } => PastedPairingUriInspection {
+            compatible: false,
+            title: "配对链接无效",
+            message: format!(
+                "配对链接格式无效或已损坏（已零发包拦截）。\r\n请确认粘贴的是完整的 cnime://pair?v=3&pv={local_pv}&... 链接且未包含多余字符。"
+            ),
+        },
+    }
+}
+
+pub(crate) fn format_paired_phone_item_label(item: &Value) -> String {
+    let name = item["device_name"].as_str().unwrap_or("手机");
+    let plat = item["platform"].as_str().unwrap_or("Android");
+    let fp = item["fingerprint_short"].as_str().unwrap_or_default();
+    let pv = item["protocol_version"]
+        .as_u64()
+        .unwrap_or_else(|| u64::from(ime_p2p_quic::local_net_protocol_version()));
+    format!("{name}  [v{pv}] ({plat} · {fp})")
+}
+
+pub(crate) fn format_hub_peer_item_label(item: &Value) -> String {
+    let name = item["device_name"].as_str().unwrap_or("设备");
+    let plat = item["platform"].as_str().unwrap_or("");
+    let online = if item["online"].as_bool().unwrap_or(false) {
+        "在线"
+    } else {
+        "离线"
+    };
+    let endpoint = item["stun_ipv4"].as_str().unwrap_or("");
+    let pv = item["protocol_version"]
+        .as_u64()
+        .unwrap_or_else(|| u64::from(ime_p2p_quic::local_net_protocol_version()));
+    if endpoint.is_empty() {
+        format!("{name}  [v{pv}]（{plat} · {online}）")
+    } else {
+        format!("{name}  [v{pv}]（{plat} · {online} · {endpoint}）")
+    }
+}
+
+pub(crate) fn format_hub_status_summary(v: &Value) -> String {
+    let local_pv = ime_p2p_quic::local_net_protocol_version();
+    let linked = v["linked"].as_bool().unwrap_or(false);
+    let hub_url = v["hub_base_url"]
+        .as_str()
+        .unwrap_or("https://imehub.socie.link");
+    let dev_id = v["device_id_hex"].as_str().unwrap_or("");
+    let stun = v["stun_ipv4"].as_str().unwrap_or("未探测（仅局域网或离线）");
+    let nat_suffix = match v["nat_type"].as_str().unwrap_or("") {
+        "cone" => " · Cone",
+        "symmetric" => " · Symmetric",
+        "blocked" => " · 受限",
+        _ => "",
+    };
+    let node_suffix = v["relay_node_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|id| format!(" · 节点 {id}"))
+        .unwrap_or_default();
+    let online_peers = v["online_peers"].as_u64().unwrap_or(0);
+    let has_pending_lua = v.get("pending_lua").is_some_and(|x| !x.is_null());
+
+    if linked {
+        format!(
+            "账号已绑定（{hub_url}{node_suffix} · 协议 v{local_pv}）\r\n本机 ID：{dev_id}\r\nSTUN 映射：{stun}{nat_suffix}\r\n在线协同设备：{online_peers} 台{}",
+            if has_pending_lua {
+                "\r\n[待审核] 收到来自手机的 Lua 规则更新，请点击「审核 Lua 规则」确认。"
+            } else {
+                ""
+            }
+        )
+    } else {
+        format!(
+            "尚未绑定 imehub 跨网账号（{hub_url} · 本机协议 v{local_pv}）\r\n绑定后可通过 IPv6 直连或 QUIC 同端口 STUN 打洞在手机移动网络下协同输入，并跨端收敛个人词频。\r\n本机 ID：{dev_id}"
+        )
+    }
+}
+
+fn has_http_status_token(lower: &str, code: &str) -> bool {
+    let patterns = [
+        format!("http {code}"),
+        format!("http/1.1 {code}"),
+        format!("http/2 {code}"),
+        format!("rejected: {code}"),
+        format!("status {code}"),
+        format!("status={code}"),
+        format!("status: {code}"),
+    ];
+    patterns.iter().any(|p| lower.contains(p))
+}
+
+fn has_ws_close_token(lower: &str, code: &str) -> bool {
+    let patterns = [
+        format!("ws closed {code}"),
+        format!("closed ({code})"),
+        format!("closed {code}"),
+        format!("close {code}"),
+        format!("close={code}"),
+        format!("code={code}"),
+        format!("code {code}"),
+        format!("ws {code}"),
+    ];
+    patterns.iter().any(|p| lower.contains(p))
+}
+
+/// Maps Hub/Relay/credential errors (including HTTP 426/429/503, WS 4004/4008/4009, and
+/// Clean-Slate v2 legacy credential rejections) into readable Chinese UI messages.
+pub(crate) fn format_hub_ui_error_message(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "未知网络错误，请稍后重试。".to_owned();
+    }
+    if trimmed.contains("检测到旧版") || trimmed.contains("检测到更高版本") {
+        return trimmed.to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let local_pv = ime_p2p_quic::local_net_protocol_version();
+    if lower.contains("unsupported credentials version")
+        || lower.contains("unsupported trusted peer protocol_version")
+    {
+        return format!(
+            "检测到旧版或非 v{local_pv} 协同凭据（不执行旧版静默迁移），请清理旧版凭据后重新扫码配对或重新绑定 imehub 账号。"
+        );
+    }
+    if lower.contains("protocol_version_mismatch")
+        || has_ws_close_token(&lower, "4004")
+        || (has_http_status_token(&lower, "426") && !lower.contains("upgrade_required"))
+    {
+        return format!(
+            "云端或节点协议版本不兼容（HTTP 426 / WS 4004，本机协议 v{local_pv}）：已停止自动重连，请升级本机码农输入法或等待云端节点升级完成。"
+        );
+    }
+    if has_http_status_token(&lower, "426") && lower.contains("upgrade_required") {
+        return "网络代理拦截了协议升级请求（HTTP 426 upgrade_required），请检查系统代理或防火墙设置。"
+            .to_owned();
+    }
+    if lower.contains("daily_quota_exceeded")
+        || has_ws_close_token(&lower, "4008")
+        || has_http_status_token(&lower, "429")
+    {
+        return "当日中继流量配额已达上限（HTTP 429 / WS 4008），已暂停中继重试；局域网/IPv6/STUN 直连通道不受影响。"
+            .to_owned();
+    }
+    if lower.contains("monthly_fuse_tripped")
+        || lower.contains("quota_table_full")
+        || has_ws_close_token(&lower, "4009")
+        || (has_http_status_token(&lower, "503")
+            && (lower.contains("fuse") || lower.contains("quota")))
+    {
+        return "中继节点已触发月度流量熔断或容量上限（HTTP 503 / WS 4009），已暂停中继重试；局域网/IPv6/STUN 直连通道不受影响。"
+            .to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn read_clipboard_unicode_text(hwnd: HWND) -> Option<String> {
+    if unsafe { OpenClipboard(Some(hwnd)) }.is_err() {
+        return None;
+    }
+    let text = (|| -> Option<String> {
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT_ID) }.ok()?;
+        let size_bytes = unsafe { GlobalSize(HGLOBAL(handle.0)) };
+        let max_u16 = (size_bytes / 2).min(4096);
+        if max_u16 == 0 {
+            return None;
+        }
+        let ptr_src = unsafe { GlobalLock(HGLOBAL(handle.0)) } as *const u16;
+        if ptr_src.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        unsafe {
+            while len < max_u16 && *ptr_src.add(len) != 0 {
+                len += 1;
+            }
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr_src, len) };
+        let out = String::from_utf16_lossy(slice);
+        let _ = unsafe { GlobalUnlock(HGLOBAL(handle.0)) };
+        Some(out)
+    })();
+    let _ = unsafe { CloseClipboard() };
+    text
+}
+
 // ---------------------------------------------------------------------------
 // 1. QR LAN Pairing Dialog (re-entrancy safe: immutable GDI fields outside RefCell)
 // ---------------------------------------------------------------------------
@@ -472,17 +725,29 @@ impl QrDialog {
                 let addr = v["listen_addr"].as_str().unwrap_or_default();
                 let fp = v["fingerprint_short"].as_str().unwrap_or_default();
                 let secs = v["expires_in_secs"].as_u64().unwrap_or(120);
+                let check = inspect_pasted_pairing_uri_for_ui(&uri);
+                if !check.compatible {
+                    self.load_qr_matrix("");
+                    self.set_controls_for_phase(false);
+                    self.set_sas_text("");
+                    self.set_status_text(&check.message);
+                    return;
+                }
+                let pv_badge = local_net_protocol_badge();
                 self.load_qr_matrix(&uri);
                 self.set_controls_for_phase(false);
                 self.set_sas_text("");
                 self.set_status_text(&format!(
-                    "请用手机端「设置 → 扫码配对」扫描二维码（剩余 {secs} 秒）\n监听地址：{addr}\n电脑指纹：{fp}"
+                    "请用手机端「设置 → 扫码配对」扫描二维码（剩余 {secs} 秒 · 协议 {pv_badge}）\n监听地址：{addr}\n电脑指纹：{fp}"
                 ));
             }
             Err(err) => {
                 self.load_qr_matrix("");
                 self.set_controls_for_phase(false);
-                self.set_status_text(&format!("发起配对失败：{err}"));
+                self.set_status_text(&format!(
+                    "发起配对失败：{}",
+                    format_hub_ui_error_message(&err.to_string())
+                ));
             }
         }
     }
@@ -499,10 +764,11 @@ impl QrDialog {
                 let addr = v["listen_addr"].as_str().unwrap_or_default();
                 let fp = v["fingerprint_short"].as_str().unwrap_or_default();
                 let secs = v["expires_in_secs"].as_u64().unwrap_or(0);
+                let pv_badge = local_net_protocol_badge();
                 self.mut_state.borrow_mut().pending_request_id = None;
                 self.set_controls_for_phase(false);
                 self.set_status_text(&format!(
-                    "请用手机端「设置 → 扫码配对」扫描二维码（剩余 {secs} 秒）\n监听地址：{addr}\n电脑指纹：{fp}"
+                    "请用手机端「设置 → 扫码配对」扫描二维码（剩余 {secs} 秒 · 协议 {pv_badge}）\n监听地址：{addr}\n电脑指纹：{fp}"
                 ));
             }
             "confirm_sas" => {
@@ -578,7 +844,7 @@ pub(crate) fn show_qr_pairing_dialog(
     let instance = unsafe { GetModuleHandleW(None) }.map_err(io::Error::other)?;
     ensure_dialog_class(HINSTANCE(instance.0), QR_CLASS, Some(qr_dialog_proc))?;
 
-    let (x, y, w, h, dpi) = dialog_rect_for_parent(parent, 480, 600);
+    let (x, y, w, h, dpi) = dialog_rect_for_parent(parent, 500, 610);
 
     let bg_color = if dark { rgb(32, 32, 32) } else { rgb(249, 249, 248) };
     let bg_brush = unsafe { CreateSolidBrush(bg_color) };
@@ -613,12 +879,16 @@ pub(crate) fn show_qr_pairing_dialog(
         }),
     });
     let ptr_raw = Rc::into_raw(Rc::clone(&dlg));
+    let w_title = wide(&format!(
+        "配对新手机（后量子局域网握手 · 协议 {}）",
+        local_net_protocol_badge()
+    ));
 
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             QR_CLASS,
-            w!("配对新手机（后量子局域网握手）"),
+            PCWSTR(w_title.as_ptr()),
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN,
             x,
             y,
@@ -756,13 +1026,14 @@ fn qr_dialog_proc_inner(
                 h
             };
 
-            let sas_lbl = make_ctrl(w!("STATIC"), "", STATIC_STYLE_CENTER, 24, 286, 420, 38, IDC_QR_SAS_LBL, dlg.font_sas.get());
-            let status_lbl = make_ctrl(w!("STATIC"), "", STATIC_STYLE_LEFT, 24, 330, 420, 96, IDC_QR_STATUS_LBL, dlg.font_normal.get());
-            let accept_btn = make_ctrl(w!("BUTTON"), "确认配对", BS_PUSHBUTTON as u32, 110, 434, 115, 34, IDC_QR_ACCEPT, dlg.font_normal.get());
-            let reject_btn = make_ctrl(w!("BUTTON"), "拒绝", BS_PUSHBUTTON as u32, 245, 434, 115, 34, IDC_QR_REJECT, dlg.font_normal.get());
-            let copy_btn = make_ctrl(w!("BUTTON"), "复制配对链接", BS_PUSHBUTTON as u32, 24, 492, 146, 36, IDC_QR_COPY, dlg.font_normal.get());
-            let refresh_btn = make_ctrl(w!("BUTTON"), "刷新二维码", BS_PUSHBUTTON as u32, 184, 492, 130, 36, IDC_QR_REFRESH, dlg.font_normal.get());
-            let close_btn = make_ctrl(w!("BUTTON"), "关闭", BS_PUSHBUTTON as u32, 328, 492, 116, 36, IDC_QR_CLOSE, dlg.font_normal.get());
+            let sas_lbl = make_ctrl(w!("STATIC"), "", STATIC_STYLE_CENTER, 24, 286, 436, 38, IDC_QR_SAS_LBL, dlg.font_sas.get());
+            let status_lbl = make_ctrl(w!("STATIC"), "", STATIC_STYLE_LEFT, 24, 330, 436, 100, IDC_QR_STATUS_LBL, dlg.font_normal.get());
+            let accept_btn = make_ctrl(w!("BUTTON"), "确认配对", BS_PUSHBUTTON as u32, 118, 438, 115, 34, IDC_QR_ACCEPT, dlg.font_normal.get());
+            let reject_btn = make_ctrl(w!("BUTTON"), "拒绝", BS_PUSHBUTTON as u32, 251, 438, 115, 34, IDC_QR_REJECT, dlg.font_normal.get());
+            let copy_btn = make_ctrl(w!("BUTTON"), "复制配对链接", BS_PUSHBUTTON as u32, 20, 496, 116, 36, IDC_QR_COPY, dlg.font_normal.get());
+            let _paste_btn = make_ctrl(w!("BUTTON"), "校验粘贴链接", BS_PUSHBUTTON as u32, 144, 496, 116, 36, IDC_QR_CHECK_PASTE, dlg.font_normal.get());
+            let refresh_btn = make_ctrl(w!("BUTTON"), "刷新二维码", BS_PUSHBUTTON as u32, 268, 496, 104, 36, IDC_QR_REFRESH, dlg.font_normal.get());
+            let close_btn = make_ctrl(w!("BUTTON"), "关闭", BS_PUSHBUTTON as u32, 380, 496, 84, 36, IDC_QR_CLOSE, dlg.font_normal.get());
 
             {
                 let mut st = dlg.mut_state.borrow_mut();
@@ -811,9 +1082,9 @@ fn qr_dialog_proc_inner(
             };
             let dpi = dlg.dpi.get();
             let area = RECT {
-                left: scale(110, dpi),
+                left: scale(120, dpi),
                 top: scale(18, dpi),
-                right: scale(358, dpi),
+                right: scale(368, dpi),
                 bottom: scale(266, dpi),
             };
             unsafe {
@@ -860,13 +1131,14 @@ fn qr_dialog_proc_inner(
             let font_normal = replace_dialog_font(&dlg.font_normal, pairing_font(scale(14, new_dpi), false));
             let font_sas = replace_dialog_font(&dlg.font_sas, pairing_font(scale(26, new_dpi), true));
             apply_dialog_dpi_rect(hwnd, lparam);
-            move_dialog_child(hwnd, IDC_QR_SAS_LBL, 24, 286, 420, 38, new_dpi, font_sas);
-            move_dialog_child(hwnd, IDC_QR_STATUS_LBL, 24, 330, 420, 96, new_dpi, font_normal);
-            move_dialog_child(hwnd, IDC_QR_ACCEPT, 110, 434, 115, 34, new_dpi, font_normal);
-            move_dialog_child(hwnd, IDC_QR_REJECT, 245, 434, 115, 34, new_dpi, font_normal);
-            move_dialog_child(hwnd, IDC_QR_COPY, 24, 492, 146, 36, new_dpi, font_normal);
-            move_dialog_child(hwnd, IDC_QR_REFRESH, 184, 492, 130, 36, new_dpi, font_normal);
-            move_dialog_child(hwnd, IDC_QR_CLOSE, 328, 492, 116, 36, new_dpi, font_normal);
+            move_dialog_child(hwnd, IDC_QR_SAS_LBL, 24, 286, 436, 38, new_dpi, font_sas);
+            move_dialog_child(hwnd, IDC_QR_STATUS_LBL, 24, 330, 436, 100, new_dpi, font_normal);
+            move_dialog_child(hwnd, IDC_QR_ACCEPT, 118, 438, 115, 34, new_dpi, font_normal);
+            move_dialog_child(hwnd, IDC_QR_REJECT, 251, 438, 115, 34, new_dpi, font_normal);
+            move_dialog_child(hwnd, IDC_QR_COPY, 20, 496, 116, 36, new_dpi, font_normal);
+            move_dialog_child(hwnd, IDC_QR_CHECK_PASTE, 144, 496, 116, 36, new_dpi, font_normal);
+            move_dialog_child(hwnd, IDC_QR_REFRESH, 268, 496, 104, 36, new_dpi, font_normal);
+            move_dialog_child(hwnd, IDC_QR_CLOSE, 380, 496, 84, 36, new_dpi, font_normal);
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, true);
             }
@@ -892,6 +1164,9 @@ fn qr_dialog_proc_inner(
                                 Err(err) => dlg.set_status_text(&format!("复制失败：{err}")),
                             }
                         }
+                    }
+                    IDC_QR_CHECK_PASTE => {
+                        let _ = show_paste_pairing_uri_dialog(hwnd, dlg.dark);
                     }
                     IDC_QR_REFRESH => {
                         dlg.start_or_refresh_window();
@@ -932,6 +1207,383 @@ fn qr_dialog_proc_inner(
         }
         WM_CLOSE => {
             dlg.cleanup_on_close(hwnd);
+            if unsafe { IsWindow(Some(dlg.parent)) }.as_bool() {
+                unsafe {
+                    let _ = EnableWindow(dlg.parent, true);
+                }
+            }
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Zero-Packet Paste Pairing URI Pre-Check Dialog
+// ---------------------------------------------------------------------------
+
+struct PasteUriDialog {
+    hwnd: Cell<HWND>,
+    parent: HWND,
+    dpi: Cell<u32>,
+    dark: bool,
+    bg_brush: HBRUSH,
+    edit_bg_brush: HBRUSH,
+    font_ui: Cell<HFONT>,
+    font_mono: Cell<HFONT>,
+    edit_hwnd: Cell<HWND>,
+    attached: Cell<bool>,
+    closed: Cell<bool>,
+}
+
+impl Drop for PasteUriDialog {
+    fn drop(&mut self) {
+        if !self.bg_brush.0.is_null() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(self.bg_brush.0)) };
+        }
+        if !self.edit_bg_brush.0.is_null() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(self.edit_bg_brush.0)) };
+        }
+        let fu = self.font_ui.get();
+        if !fu.is_invalid() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(fu.0)) };
+        }
+        let fm = self.font_mono.get();
+        if !fm.is_invalid() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(fm.0)) };
+        }
+    }
+}
+
+pub(crate) fn show_paste_pairing_uri_dialog(parent: HWND, dark: bool) -> io::Result<()> {
+    let instance = unsafe { GetModuleHandleW(None) }.map_err(io::Error::other)?;
+    ensure_dialog_class(
+        HINSTANCE(instance.0),
+        PASTE_URI_CLASS,
+        Some(paste_uri_dialog_proc),
+    )?;
+
+    let (x, y, w, h, dpi) = dialog_rect_for_parent(parent, 490, 210);
+    let bg_color = if dark { rgb(32, 32, 32) } else { rgb(249, 249, 248) };
+    let edit_bg_color = if dark { rgb(24, 24, 24) } else { rgb(255, 255, 255) };
+    let bg_brush = unsafe { CreateSolidBrush(bg_color) };
+    let edit_bg_brush = unsafe { CreateSolidBrush(edit_bg_color) };
+    let font_ui = pairing_font(scale(14, dpi), false);
+    let font_mono = pairing_mono_font(scale(13, dpi));
+
+    let dlg = Rc::new(PasteUriDialog {
+        hwnd: Cell::new(HWND::default()),
+        parent,
+        dpi: Cell::new(dpi),
+        dark,
+        bg_brush,
+        edit_bg_brush,
+        font_ui: Cell::new(font_ui),
+        font_mono: Cell::new(font_mono),
+        edit_hwnd: Cell::new(HWND::default()),
+        attached: Cell::new(false),
+        closed: Cell::new(false),
+    });
+    let ptr_raw = Rc::into_raw(Rc::clone(&dlg));
+    let w_title = wide(&format!(
+        "校验配对链接协议版本（本机 {} · 零发包前置拦截）",
+        local_net_protocol_badge()
+    ));
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            PASTE_URI_CLASS,
+            PCWSTR(w_title.as_ptr()),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN,
+            x,
+            y,
+            w,
+            h,
+            Some(parent),
+            None,
+            Some(HINSTANCE(instance.0)),
+            Some(ptr_raw.cast()),
+        )
+    }
+    .map_err(|e| {
+        if !dlg.attached.get() {
+            unsafe { drop(Rc::from_raw(ptr_raw)) };
+        }
+        io::Error::other(e.to_string())
+    })?;
+
+    unsafe {
+        let _ = EnableWindow(parent, false);
+    }
+    let mut msg = MSG::default();
+    loop {
+        if dlg.closed.get() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            break;
+        }
+        let ok = unsafe { GetMessageW(&raw mut msg, None, 0, 0) };
+        if ok.0 <= 0 {
+            if ok.0 == 0 {
+                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+            }
+            break;
+        }
+        if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        dlg.closed.set(true);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    if unsafe { IsWindow(Some(parent)) }.as_bool() {
+        unsafe {
+            let _ = EnableWindow(parent, true);
+            let _ = SetForegroundWindow(parent);
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn paste_uri_dialog_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        paste_uri_dialog_proc_inner(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or(LRESULT(0))
+}
+
+fn paste_uri_dialog_proc_inner(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_NCCREATE {
+        let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        let ptr_raw = create.lpCreateParams as *const PasteUriDialog;
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr_raw as isize) };
+        let dlg = unsafe { &*ptr_raw };
+        dlg.attached.set(true);
+        dlg.hwnd.set(hwnd);
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+
+    let ptr_raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PasteUriDialog;
+    if ptr_raw.is_null() {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let dlg = unsafe {
+        Rc::increment_strong_count(ptr_raw);
+        Rc::from_raw(ptr_raw)
+    };
+
+    match message {
+        WM_CREATE => {
+            let dpi = dlg.dpi.get();
+            let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+            let w_hint = wide(&format!(
+                "请粘贴配对链接（cnime://pair?v=3&pv={}&...），将在不发送任何网络包的前提下校验双方协议版本：",
+                ime_p2p_quic::local_net_protocol_version()
+            ));
+            let hint = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    PCWSTR(w_hint.as_ptr()),
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | STATIC_STYLE_LEFT),
+                    scale(20, dpi),
+                    scale(16, dpi),
+                    scale(434, dpi),
+                    scale(40, dpi),
+                    Some(hwnd),
+                    Some(HMENU(IDC_PASTE_HINT_LBL as usize as *mut _)),
+                    Some(HINSTANCE(inst.0)),
+                    None,
+                )
+            }
+            .unwrap_or_default();
+            unsafe {
+                SendMessageW(
+                    hint,
+                    WM_SETFONT,
+                    Some(WPARAM(dlg.font_ui.get().0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+
+            let edit = unsafe {
+                CreateWindowExW(
+                    WS_EX_CLIENTEDGE,
+                    w!("EDIT"),
+                    w!(""),
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32),
+                    scale(20, dpi),
+                    scale(64, dpi),
+                    scale(434, dpi),
+                    scale(30, dpi),
+                    Some(hwnd),
+                    Some(HMENU(IDC_PASTE_EDIT as usize as *mut _)),
+                    Some(HINSTANCE(inst.0)),
+                    None,
+                )
+            }
+            .unwrap_or_default();
+            unsafe {
+                SendMessageW(
+                    edit,
+                    WM_SETFONT,
+                    Some(WPARAM(dlg.font_mono.get().0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+            dlg.edit_hwnd.set(edit);
+
+            for (id, title, x, w_dp) in [
+                (IDC_PASTE_CHECK, "立即校验", 20, 118),
+                (IDC_PASTE_FROM_CLIP, "从剪贴板粘贴", 148, 128),
+                (IDC_PASTE_CLOSE, "关闭", 364, 90),
+            ] {
+                let w_title = wide(title);
+                let btn = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        w!("BUTTON"),
+                        PCWSTR(w_title.as_ptr()),
+                        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
+                        scale(x, dpi),
+                        scale(114, dpi),
+                        scale(w_dp, dpi),
+                        scale(34, dpi),
+                        Some(hwnd),
+                        Some(HMENU(id as usize as *mut _)),
+                        Some(HINSTANCE(inst.0)),
+                        None,
+                    )
+                }
+                .unwrap_or_default();
+                unsafe {
+                    SendMessageW(
+                        btn,
+                        WM_SETFONT,
+                        Some(WPARAM(dlg.font_ui.get().0 as usize)),
+                        Some(LPARAM(1)),
+                    );
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_NCDESTROY => {
+            let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const PasteUriDialog;
+            if !ptr.is_null() {
+                unsafe { drop(Rc::from_raw(ptr)) };
+            }
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
+        WM_CTLCOLORSTATIC => {
+            let dc = HDC(wparam.0 as *mut _);
+            let txt = if dlg.dark { rgb(242, 242, 242) } else { rgb(28, 28, 28) };
+            let bg = if dlg.dark { rgb(32, 32, 32) } else { rgb(249, 249, 248) };
+            unsafe {
+                SetTextColor(dc, txt);
+                SetBkColor(dc, bg);
+            }
+            return LRESULT(dlg.bg_brush.0 as isize);
+        }
+        WM_CTLCOLOREDIT => {
+            let dc = HDC(wparam.0 as *mut _);
+            let txt = if dlg.dark { rgb(232, 232, 232) } else { rgb(24, 24, 24) };
+            let bg = if dlg.dark { rgb(24, 24, 24) } else { rgb(255, 255, 255) };
+            unsafe {
+                SetTextColor(dc, txt);
+                SetBkColor(dc, bg);
+            }
+            return LRESULT(dlg.edit_bg_brush.0 as isize);
+        }
+        WM_ERASEBKGND => {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &raw mut rc);
+                FillRect(HDC(wparam.0 as *mut _), &rc, dlg.bg_brush);
+            }
+            return LRESULT(1);
+        }
+        WM_DPICHANGED => {
+            let new_dpi = crate::dpi_util::wparam_dpi(wparam, hwnd);
+            dlg.dpi.set(new_dpi);
+            let font_ui = replace_dialog_font(&dlg.font_ui, pairing_font(scale(14, new_dpi), false));
+            let font_mono =
+                replace_dialog_font(&dlg.font_mono, pairing_mono_font(scale(13, new_dpi)));
+            apply_dialog_dpi_rect(hwnd, lparam);
+            move_dialog_child(hwnd, IDC_PASTE_HINT_LBL, 20, 16, 434, 40, new_dpi, font_ui);
+            move_dialog_child(hwnd, IDC_PASTE_EDIT, 20, 64, 434, 30, new_dpi, font_mono);
+            move_dialog_child(hwnd, IDC_PASTE_CHECK, 20, 114, 118, 34, new_dpi, font_ui);
+            move_dialog_child(hwnd, IDC_PASTE_FROM_CLIP, 148, 114, 128, 34, new_dpi, font_ui);
+            move_dialog_child(hwnd, IDC_PASTE_CLOSE, 364, 114, 90, 34, new_dpi, font_ui);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            return LRESULT(0);
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xffff) as u16;
+            let code = (wparam.0 >> 16) as u16;
+            if code == BN_CLICKED as u16 {
+                match id {
+                    IDC_PASTE_FROM_CLIP => {
+                        if let Some(clip) = read_clipboard_unicode_text(hwnd) {
+                            let w_clip = wide(clip.trim());
+                            unsafe {
+                                let _ = SetWindowTextW(dlg.edit_hwnd.get(), PCWSTR(w_clip.as_ptr()));
+                            }
+                        }
+                    }
+                    IDC_PASTE_CHECK => {
+                        let raw = control_text(dlg.edit_hwnd.get());
+                        let result = inspect_pasted_pairing_uri_for_ui(&raw);
+                        let w_msg = wide(&result.message);
+                        let w_title = wide(result.title);
+                        let icon = if result.compatible {
+                            MB_OK | MB_ICONINFORMATION
+                        } else {
+                            MB_OK | MB_ICONWARNING
+                        };
+                        unsafe {
+                            MessageBoxW(
+                                Some(hwnd),
+                                PCWSTR(w_msg.as_ptr()),
+                                PCWSTR(w_title.as_ptr()),
+                                icon,
+                            );
+                        }
+                    }
+                    IDC_PASTE_CLOSE => unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    },
+                    _ => {}
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            dlg.closed.set(true);
             if unsafe { IsWindow(Some(dlg.parent)) }.as_bool() {
                 unsafe {
                     let _ = EnableWindow(dlg.parent, true);
@@ -996,15 +1648,15 @@ impl PhonesDialog {
         match dispatch_action_json(&self.service, DataAction::ListPairedPhones) {
             Ok(Value::Array(arr)) if !arr.is_empty() => {
                 for item in arr {
-                    let name = item["device_name"].as_str().unwrap_or("手机");
-                    let plat = item["platform"].as_str().unwrap_or("Android");
-                    let fp = item["fingerprint_short"].as_str().unwrap_or_default();
-                    labels.push(format!("{name}  ({plat} · {fp})"));
+                    labels.push(format_paired_phone_item_label(&item));
                     new_items.push(item);
                 }
             }
-            _ => {
+            Ok(_) => {
                 labels.push("暂无已配对的手机".to_owned());
+            }
+            Err(err) => {
+                labels.push(format_hub_ui_error_message(&err.to_string()));
             }
         }
         self.mut_state.borrow_mut().items = new_items;
@@ -1055,11 +1707,15 @@ pub(crate) fn show_paired_phones_dialog(
         }),
     });
     let ptr_raw = Rc::into_raw(Rc::clone(&dlg));
+    let w_title = wide(&format!(
+        "已配对手机列表（协议 {}）",
+        local_net_protocol_badge()
+    ));
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             PHONES_CLASS,
-            w!("已配对手机列表"),
+            PCWSTR(w_title.as_ptr()),
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN,
             x,
             y,
@@ -1743,28 +2399,18 @@ impl Drop for HubDialog {
 
 impl HubDialog {
     fn refresh(&self) {
-        let Ok(v) = dispatch_action_json(&self.service, DataAction::HubAccountStatus) else {
-            return;
+        let v = match dispatch_action_json(&self.service, DataAction::HubAccountStatus) {
+            Ok(v) => v,
+            Err(err) => {
+                self.set_status_text(&format_hub_ui_error_message(&err.to_string()));
+                return;
+            }
         };
         let linked = v["linked"].as_bool().unwrap_or(false);
         let hub_url = v["hub_base_url"]
             .as_str()
             .unwrap_or("https://imehub.socie.link")
             .to_owned();
-        let dev_id = v["device_id_hex"].as_str().unwrap_or("");
-        let stun = v["stun_ipv4"].as_str().unwrap_or("未探测（仅局域网或离线）");
-        let nat_suffix = match v["nat_type"].as_str().unwrap_or("") {
-            "cone" => " · Cone",
-            "symmetric" => " · Symmetric",
-            "blocked" => " · 受限",
-            _ => "",
-        };
-        let node_suffix = v["relay_node_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(|id| format!(" · 节点 {id}"))
-            .unwrap_or_default();
-        let online_peers = v["online_peers"].as_u64().unwrap_or(0);
         let pending_lua = v.get("pending_lua").filter(|x| !x.is_null()).map(|p| {
             (
                 p["from_device_name"].as_str().unwrap_or("手机").to_owned(),
@@ -1774,25 +2420,7 @@ impl HubDialog {
         });
         let peer_lines: Vec<String> = v["peers"]
             .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|item| {
-                        let name = item["device_name"].as_str().unwrap_or("设备");
-                        let plat = item["platform"].as_str().unwrap_or("");
-                        let online = if item["online"].as_bool().unwrap_or(false) {
-                            "在线"
-                        } else {
-                            "离线"
-                        };
-                        let endpoint = item["stun_ipv4"].as_str().unwrap_or("");
-                        if endpoint.is_empty() {
-                            format!("{name}（{plat} · {online}）")
-                        } else {
-                            format!("{name}（{plat} · {online} · {endpoint}）")
-                        }
-                    })
-                    .collect()
-            })
+            .map(|arr| arr.iter().map(format_hub_peer_item_label).collect())
             .unwrap_or_default();
 
         let (list_hwnd, link_btn_hwnd, lua_btn_hwnd, is_polling, peers_changed) = {
@@ -1813,18 +2441,7 @@ impl HubDialog {
             )
         };
 
-        let status_text = if linked {
-            format!(
-                "账号已绑定（{hub_url}{node_suffix}）\r\n本机 ID：{dev_id}\r\nSTUN 映射：{stun}{nat_suffix}\r\n在线协同设备：{online_peers} 台{}",
-                if pending_lua.is_some() {
-                    "\r\n[待审核] 收到来自手机的 Lua 规则更新，请点击「审核 Lua 规则」确认。"
-                } else {
-                    ""
-                }
-            )
-        } else {
-            format!("尚未绑定 imehub 跨网账号（{hub_url}）\r\n绑定后可通过 IPv6 直连或 QUIC 同端口 STUN 打洞在手机移动网络下协同输入，并跨端收敛个人词频。\r\n本机 ID：{dev_id}")
-        };
+        let status_text = format_hub_status_summary(&v);
         if !is_polling {
             self.set_status_text(&status_text);
         }
@@ -1968,11 +2585,15 @@ pub(crate) fn show_hub_account_dialog(
         }),
     });
     let ptr_raw = Rc::into_raw(Rc::clone(&dlg));
+    let w_title = wide(&format!(
+        "多端协同中心（imehub.socie.link · 协议 {}）",
+        local_net_protocol_badge()
+    ));
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             HUB_CLASS,
-            w!("多端协同中心（imehub.socie.link）"),
+            PCWSTR(w_title.as_ptr()),
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN,
             x,
             y,
@@ -2283,9 +2904,11 @@ fn hub_dialog_proc_inner(
                             }
                         }
                         Some("error") => {
-                            let msg = v["message"].as_str().unwrap_or("未知网络错误").to_owned();
+                            let raw_msg = v["message"].as_str().unwrap_or("未知网络错误");
+                            let msg = format_hub_ui_error_message(raw_msg);
                             dlg.stop_link_polling(hwnd);
                             dlg.refresh();
+                            dlg.set_status_text(&msg);
                             if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
                                 show_error(hwnd, &format!("imehub 绑定失败：{msg}"));
                             }
@@ -2338,7 +2961,9 @@ fn hub_dialog_proc_inner(
                                     dlg.sync_poll_timer(hwnd);
                                 }
                                 Err(err) => {
-                                    show_error(hwnd, &format!("发起 imehub 绑定失败：{err}"));
+                                    let msg = format_hub_ui_error_message(&err.to_string());
+                                    dlg.set_status_text(&msg);
+                                    show_error(hwnd, &format!("发起 imehub 绑定失败：{msg}"));
                                 }
                             }
                         }

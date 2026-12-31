@@ -74,6 +74,7 @@ pub(crate) fn audit_window(
             else if matches!(action,DataAction::TypingStatsSummary) {return Ok("今日 1,284 字，有效用时 21 分钟；今日最高 96 字/分；历史最高 132 字/分".into());}
             // So does the 关于 page with the phone-collaboration status.
             else if matches!(action,DataAction::PhoneLinkStatus) {return Ok("手机协同：已关闭，本机不开任何网络端口。".into());}
+            else if matches!(action,DataAction::P2pCredentialsStatus) {return Ok("{\"needs_repairing\":false,\"status\":\"missing\",\"message\":\"\"}".into());}
             else if matches!(action,DataAction::PollPhonePairing) {return Ok("{\"state\":\"idle\"}".into());}
             else if matches!(action,DataAction::ListPairedPhones) {return Ok("[]".into());}
             else if matches!(action,DataAction::HubAccountStatus) {return Ok("{\"linked\":false,\"device_id_hex\":\"\",\"self_device_name\":\"PC\",\"hub_base_url\":\"https://imehub.socie.link\",\"stun_ipv4\":null,\"online_peers\":0,\"peers\":[],\"pending_lua\":null}".into());}

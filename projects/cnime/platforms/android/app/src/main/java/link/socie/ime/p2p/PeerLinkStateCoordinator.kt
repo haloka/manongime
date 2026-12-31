@@ -214,8 +214,15 @@ class PeerLinkStateCoordinator(
     /**
      * Completes an asynchronous wakeup dispatched via [Hooks.dispatchWakeupAsync].
      * Stale callbacks (superseded by a newer attempt, hide, or `SAFE-001` cutoff) are ignored.
+     * When [suppressAutoRetry] is `true` (e.g. terminal protocol mismatch `426`/`4004` or quota
+     * fuse `4008`/`4009`), transitions to [Phase.WAITING_RETRY] without arming automatic retries.
      */
-    fun onWakeupFinished(seq: Long, connected: Boolean, rustCooldownMs: Long) {
+    fun onWakeupFinished(
+        seq: Long,
+        connected: Boolean,
+        rustCooldownMs: Long,
+        suppressAutoRetry: Boolean = false,
+    ) {
         if (destroyed || seq != currentAttemptSeq) return
         cancelPendingRetry()
         if (!isPeerEligible()) {
@@ -234,6 +241,11 @@ class PeerLinkStateCoordinator(
         }
         consecutiveFailures += 1
         phase = Phase.WAITING_RETRY
+        if (suppressAutoRetry) {
+            nextRetryDelayMs = 0L
+            hooks.onStateChanged()
+            return
+        }
         val delayMs = computeNextRetryDelayMs(rustCooldownMs, consecutiveFailures)
         nextRetryDelayMs = delayMs
         if (hooks.isInputViewVisible()) {

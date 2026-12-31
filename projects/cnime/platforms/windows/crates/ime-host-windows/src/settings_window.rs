@@ -166,6 +166,10 @@ pub(crate) enum DataAction {
     Diagnostics,
     /// Read-only: whether the phone-collaboration listener runs, for the 关于 page.
     PhoneLinkStatus,
+    /// Read-only: Clean-Slate v2 DPAPI credentials status (detects legacy v1 needing reset).
+    P2pCredentialsStatus,
+    /// Explicitly deletes confirmed legacy (< v2) DPAPI credentials after user confirmation.
+    ResetLegacyP2pCredentials,
     StartPhonePairing,
     PollPhonePairing,
     RespondPhonePairing { request_id: u64, accept: bool },
@@ -218,9 +222,11 @@ impl SettingsService {
     }
     fn import(&self, mut value: Configuration) -> io::Result<()> {
         // Security invariant: importing an external configuration or backup must never
-        // silently enable LAN phone collaboration listening or cross-device clipboard sync.
+        // silently enable LAN phone collaboration listening, cross-device clipboard sync,
+        // or automatic router port mapping (PCP/NAT-PMP/UPnP).
         value.preferences.collaboration.listen = false;
         value.preferences.collaboration.clipboard_sync = false;
+        value.preferences.collaboration.port_mapping = false;
         let saved = {
             let mut store = self
                 .config
@@ -593,6 +599,7 @@ struct Model {
     observation_bytes: u64,
     typing_summary: String,
     phone_link_status: String,
+    p2p_legacy_credentials_notice: Option<String>,
 }
 impl Drop for Model {
     fn drop(&mut self) {
@@ -942,7 +949,7 @@ impl Model {
             SettingsTab::Appearance => 738 + 44 * custom,
             SettingsTab::General if self.advanced => 710,
             SettingsTab::Toolbar => 694,
-            SettingsTab::SyncAndBackup => 764,
+            SettingsTab::SyncAndBackup => 804,
             _ => 640,
         }
     }
@@ -1054,6 +1061,23 @@ impl Model {
             Some(handler) => handler(DataAction::PhoneLinkStatus)
                 .unwrap_or_else(|error| format!("手机协同：状态读取失败（{error}）")),
             None => "手机协同：设置预览不启动监听".to_owned(),
+        };
+        self.p2p_legacy_credentials_notice = match &self.service.actions {
+            Some(handler) => handler(DataAction::P2pCredentialsStatus)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| {
+                    if v["needs_repairing"].as_bool() == Some(true) {
+                        let msg = v["message"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("检测到旧版协同凭据，请点击「重置旧版凭据」后重新扫码配对或绑定 imehub 账号。");
+                        Some(msg.to_owned())
+                    } else {
+                        None
+                    }
+                }),
+            None => None,
         };
 
         let w = self.width;
@@ -1868,14 +1892,20 @@ impl Model {
                 }
             }
             SettingsTab::SyncAndBackup => {
-                self.card(rect(left, 80, right_edge, 324), 10, CardTone::Surface);
+                self.card(rect(left, 80, right_edge, 364), 10, CardTone::Surface);
                 self.label(
-                    "手机协同与跨端剪贴板",
+                    &format!(
+                        "手机协同与跨端剪贴板 · 网络协议 {}",
+                        local_net_protocol_badge()
+                    ),
                     rect(left + 18, 94, right_edge - 18, 118),
                     15,
                     true,
                 );
-                let phone_copy = self.phone_link_status.clone();
+                let phone_copy = self
+                    .p2p_legacy_credentials_notice
+                    .clone()
+                    .unwrap_or_else(|| self.phone_link_status.clone());
                 self.label_toned(
                     &phone_copy,
                     rect(left + 18, 120, right_edge - 18, 142),
@@ -1897,51 +1927,66 @@ impl Model {
                     192,
                     inner_w - 36,
                 );
+                self.toggle_row(
+                    "路由器自动端口映射（PCP/NAT-PMP/UPnP，默认关闭）",
+                    PHONE_PORT_MAPPING_KEY,
+                    left + 18,
+                    232,
+                    inner_w - 36,
+                );
                 self.sync_collaboration_controls();
+                let collab_hint = if self.p2p_legacy_credentials_notice.is_some() {
+                    "检测到旧版 v1 协同凭据与纯血 v2 不兼容；点击右侧「重置旧版凭据」清理后即可重新配对或绑定。"
+                } else {
+                    "配对二维码、已配对手机与跨网协同中心（含 Lua 同步审查）均在本机完成端到端握手。"
+                };
                 self.label_toned(
-                    "配对二维码、已配对手机与跨网协同中心（含 Lua 同步审查）均在本机完成端到端握手。",
-                    rect(left + 18, 232, right_edge - 18, 254),
+                    collab_hint,
+                    rect(left + 18, 272, right_edge - 18, 294),
                     12,
                     false,
                     LabelTone::Muted,
                 );
-                self.action("配对新手机", left + 18, 268, 144, 34, 21);
-                self.action("已配对手机", left + 176, 268, 144, 34, 22);
-                self.action("多端协同中心", left + 332, 268, 152, 34, 20);
+                self.action("配对新手机", left + 18, 308, 144, 34, 21);
+                self.action("已配对手机", left + 176, 308, 144, 34, 22);
+                self.action("多端协同中心", left + 332, 308, 152, 34, 20);
+                if self.p2p_legacy_credentials_notice.is_some() {
+                    self.action("重置旧版凭据", left + 496, 308, 132, 34, 30);
+                }
 
-                self.card(rect(left, 336, right_edge, 488), 10, CardTone::Surface);
+                self.card(rect(left, 376, right_edge, 528), 10, CardTone::Surface);
                 self.label(
                     "配置与自定义短语备份恢复",
-                    rect(left + 18, 350, right_edge - 18, 374),
+                    rect(left + 18, 390, right_edge - 18, 414),
                     15,
                     true,
                 );
                 self.label_toned(
                     "导出文件包含外观皮肤、按键偏好、应用状态记忆和自定义短语；恢复全部默认不会删除自定义短语与个人学习数据。",
-                    rect(left + 18, 380, right_edge - 18, 412),
+                    rect(left + 18, 420, right_edge - 18, 452),
                     12,
                     false,
                     LabelTone::Secondary,
                 );
-                self.action("导出配置文件…", left + 18, 428, 154, 36, 10);
-                self.action("导入配置文件…", left + 186, 428, 154, 36, 11);
-                self.action("恢复全部默认设置", right_edge - 188, 428, 168, 36, 12);
+                self.action("导出配置文件…", left + 18, 468, 154, 36, 10);
+                self.action("导入配置文件…", left + 186, 468, 154, 36, 11);
+                self.action("恢复全部默认设置", right_edge - 188, 468, 168, 36, 12);
 
-                self.card(rect(left, 500, right_edge, 738), 10, CardTone::Surface);
+                self.card(rect(left, 540, right_edge, 778), 10, CardTone::Surface);
                 self.label(
                     "当码农想要个输入法",
-                    rect(left + 84, 520, right_edge - 246, 548),
+                    rect(left + 84, 560, right_edge - 246, 588),
                     18,
                     true,
                 );
                 self.label_toned(
                     "本地中文拼音输入法 · GPL-3.0-only · 零云端上传",
-                    rect(left + 84, 550, right_edge - 246, 574),
+                    rect(left + 84, 590, right_edge - 246, 614),
                     13,
                     false,
                     LabelTone::Secondary,
                 );
-                let pill_rect = rect(right_edge - 220, 520, right_edge - 18, 546);
+                let pill_rect = rect(right_edge - 220, 560, right_edge - 18, 586);
                 self.card(pill_rect, 13, CardTone::OkBanner);
                 self.label_toned(
                     if self.service.actions.is_some() {
@@ -1961,24 +2006,24 @@ impl Model {
                 );
                 self.label_toned(
                     &format!("版本：{}", self.service.generation),
-                    rect(right_edge - 240, 552, right_edge - 18, 574),
+                    rect(right_edge - 240, 592, right_edge - 18, 614),
                     12,
                     false,
                     LabelTone::Muted,
                 );
-                self.action("打开配置目录", left + 18, 592, 140, 34, 13);
-                self.action("打开日志目录", left + 170, 592, 140, 34, 26);
-                self.action("导出诊断摘要", left + 320, 592, 140, 34, 14);
+                self.action("打开配置目录", left + 18, 632, 140, 34, 13);
+                self.action("打开日志目录", left + 170, 632, 140, 34, 26);
+                self.action("导出诊断摘要", left + 320, 632, 140, 34, 14);
                 self.toggle_row(
                     "启用本地故障诊断日志（默认关闭，不含输入内容）",
                     "preferences.privacy.diagnostic_log",
                     left + 18,
-                    642,
+                    682,
                     inner_w - 36,
                 );
                 self.label_toned(
                     "诊断日志与摘要仅记录皮肤、渲染与连接状态，不包含短语文字或实际输入内容。",
-                    rect(left + 18, 686, right_edge - 18, 712),
+                    rect(left + 18, 726, right_edge - 18, 752),
                     12,
                     false,
                     LabelTone::Muted,
@@ -2012,7 +2057,11 @@ impl Model {
     fn sync_collaboration_controls(&self) {
         let listen = self.config.preferences.collaboration.listen;
         for c in self.controls.iter().filter(|c| {
-            matches!(c.kind, BindingKind::Toggle(key) if key == PHONE_CLIPBOARD_KEY)
+            matches!(
+                c.kind,
+                BindingKind::Toggle(key)
+                    if key == PHONE_CLIPBOARD_KEY || key == PHONE_PORT_MAPPING_KEY
+            )
         }) {
             unsafe {
                 let _ = EnableWindow(c.hwnd, listen);
@@ -2240,6 +2289,7 @@ fn open_impl(service: Arc<SettingsService>, quit: bool, show: bool) -> windows::
         observation_bytes: 0,
         typing_summary: String::new(),
         phone_link_status: String::new(),
+        p2p_legacy_credentials_notice: None,
     };
     initial.publish_scene();
     let state = Rc::new(ModelCell {
@@ -3886,7 +3936,7 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
         draw_product_icon(
             dc,
             scale(SIDEBAR_W + 26 + CARD_PAD, state.dpi),
-            scale(520, state.dpi),
+            scale(560, state.dpi),
             scale(48, state.dpi),
         );
     }
@@ -4449,7 +4499,7 @@ fn draw_control_content(state: &PaintSnapshot, item: &DRAWITEMSTRUCT) {
                     && active_toolbar_form_preset(&state.config.preferences.toolbar)
                         == Some(*action_id));
             let is_primary = !disabled && (*action_id == 3 || *action_id == 10);
-            let is_danger = !disabled && (*action_id == 4 || *action_id == 12);
+            let is_danger = !disabled && (*action_id == 4 || *action_id == 12 || *action_id == 30);
             let is_soft = !disabled && (*action_id == 21 || active_preset);
             let (bg, bd, fg, label) = if is_primary {
                 (accent, accent, rgb(255, 255, 255), binding.label.clone())
@@ -4562,6 +4612,7 @@ fn choose_value(
 const SKIN_KEY: &str = "preferences.appearance.skin";
 const FONT_KEY: &str = "preferences.appearance.font";
 const PHONE_CLIPBOARD_KEY: &str = "preferences.collaboration.clipboard_sync";
+const PHONE_PORT_MAPPING_KEY: &str = "preferences.collaboration.port_mapping";
 
 /// Swatch labels: the five tiers by their lower bound in units per minute, then panel and border.
 const SPEED_SWATCHES: [&str; SPEED_COLORS] = ["0+", "40+", "80+", "120+", "180+", "底板", "边框"];
@@ -4788,6 +4839,29 @@ fn popup_choice(
     let _ = unsafe { DestroyMenu(menu) };
     Ok((choice >= 10000).then(|| choice - 10000))
 }
+fn maybe_offer_legacy_credentials_reset(
+    hwnd: HWND,
+    service: &SettingsService,
+) -> io::Result<bool> {
+    let Ok(v) = dispatch_action_json(service, DataAction::P2pCredentialsStatus) else {
+        return Ok(true);
+    };
+    if v["needs_repairing"].as_bool() != Some(true) {
+        return Ok(true);
+    }
+    if !confirm(
+        hwnd,
+        "检测到本机存在旧版（v1）协同凭据，与当前纯血 v2 协议不兼容且不执行静默迁移。\n\n是否立即清理旧版凭据文件（含备份）并继续？\n清理后可立即重新扫码配对或重新绑定 imehub 账号，本地词库与短语不受影响。",
+    ) {
+        return Ok(false);
+    }
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Ok(false);
+    }
+    dispatch_action_json(service, DataAction::ResetLegacyP2pCredentials)?;
+    Ok(true)
+}
+
 fn execute_command(owner: &Rc<ModelCell>, binding: Binding, notification: u16) -> io::Result<()> {
     let (hwnd, page, service, selected) = {
         let state = owner.borrow();
@@ -4896,6 +4970,9 @@ fn execute_command(owner: &Rc<ModelCell>, binding: Binding, notification: u16) -
                         }
                         return Ok(());
                     }
+                    if !maybe_offer_legacy_credentials_reset(hwnd, &service)? {
+                        return Ok(());
+                    }
                     let mut cfg = service.snapshot();
                     if !cfg.preferences.collaboration.listen {
                         if !confirm(hwnd, "当前未开启「手机协同」，是否立即开启以使用跨网协同中心？") {
@@ -4920,6 +4997,9 @@ fn execute_command(owner: &Rc<ModelCell>, binding: Binding, notification: u16) -
                 21 => {
                     if service.actions.is_none() {
                         confirm(hwnd, "设置预览模式不启动手机协同网络监听。请在正式运行输入法时打开「配对新手机」。");
+                        return Ok(());
+                    }
+                    if !maybe_offer_legacy_credentials_reset(hwnd, &service)? {
                         return Ok(());
                     }
                     let mut cfg = service.snapshot();
@@ -4948,6 +5028,9 @@ fn execute_command(owner: &Rc<ModelCell>, binding: Binding, notification: u16) -
                         confirm(hwnd, "设置预览模式不支持读取本机 DPAPI 配对记录。");
                         return Ok(());
                     }
+                    if !maybe_offer_legacy_credentials_reset(hwnd, &service)? {
+                        return Ok(());
+                    }
                     let dark = theme_dark(&service.snapshot());
                     show_paired_phones_dialog(hwnd, Arc::clone(&service), dark)?;
                     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
@@ -4957,6 +5040,12 @@ fn execute_command(owner: &Rc<ModelCell>, binding: Binding, notification: u16) -
                     state.config = service.snapshot();
                     state.layout();
                     return Ok(());
+                }
+                30 => {
+                    input.confirmed = confirm(
+                        hwnd,
+                        "检测到旧版（v1）协同凭据，与当前纯血 v2 协议不兼容。\n\n确定清理旧版凭据文件（含备份）吗？\n清理后可立即重新扫码配对或重新绑定 imehub 账号，本地词库与短语不受影响。",
+                    );
                 }
                 14 => input.path = file_dialog(hwnd, true, "txt"),
                 15 => {
@@ -4991,7 +5080,7 @@ fn command_with_input(
     let reflow = matches!(
         binding.kind,
         BindingKind::Action(
-            1 | 3 | 4 | 5 | 7 | 8 | 11 | 12 | 15 | 17 | 18 | 19 | 23 | 24 | 25 | 27 | 28 | 29
+            1 | 3 | 4 | 5 | 7 | 8 | 11 | 12 | 15 | 17 | 18 | 19 | 23 | 24 | 25 | 27 | 28 | 29 | 30
         ) | BindingKind::Skin(_)
     ) || matches!(
         &binding.kind,
@@ -5000,7 +5089,10 @@ fn command_with_input(
         // The 关于 page's status line under the switch shows the listener's new state.
         || matches!(
             &binding.kind,
-            BindingKind::Toggle(key) if *key == PHONE_LINK_KEY || *key == PHONE_CLIPBOARD_KEY
+            BindingKind::Toggle(key)
+                if *key == PHONE_LINK_KEY
+                    || *key == PHONE_CLIPBOARD_KEY
+                    || *key == PHONE_PORT_MAPPING_KEY
         );
     match binding.kind {
         BindingKind::Tab(page) if notification == BN_CLICKED as u16 => {
@@ -5015,7 +5107,9 @@ fn command_with_input(
             return Ok(());
         }
         BindingKind::Toggle(key) if notification == BN_CLICKED as u16 => {
-            if key == PHONE_CLIPBOARD_KEY && !state.config.preferences.collaboration.listen {
+            if (key == PHONE_CLIPBOARD_KEY || key == PHONE_PORT_MAPPING_KEY)
+                && !state.config.preferences.collaboration.listen
+            {
                 return Ok(());
             }
             state
@@ -5375,6 +5469,12 @@ fn action_command(state: &mut Model, action: u16, input: &CommandInput) -> io::R
             }
             state.service.save(config)?;
         }
+        30 => {
+            if input.confirmed {
+                dispatch_action_json(&state.service, DataAction::ResetLegacyP2pCredentials)?;
+                state.footer = "旧版协同凭据已清理，请重新扫码配对或绑定 imehub 账号".into();
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -5408,9 +5508,29 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 
     static SETTINGS_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+    static SETTINGS_WINDOW_TEST_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+
+    fn lock_settings_window_test() -> std::sync::MutexGuard<'static, ()> {
+        SETTINGS_WINDOW_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    struct DestroyWindowGuard(HWND);
+    impl Drop for DestroyWindowGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && unsafe { IsWindow(Some(self.0)) }.as_bool() {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn settings_window_wm_dpichanged_updates_minmax_and_controls_cleanly() {
+        let _window_guard = lock_settings_window_test();
         crate::dpi_util::enable_per_monitor_v2();
         let root = std::env::temp_dir().join(format!(
             "cnime-settings-dpi-test-{}-{}",
@@ -5428,6 +5548,7 @@ mod tests {
         });
         let faults_before = UI_FAULTS.load(Ordering::Relaxed);
         let hwnd = open_impl(Arc::clone(&service), false, false).expect("open hidden settings window");
+        let _destroy_guard = DestroyWindowGuard(hwnd);
         let owner = unsafe { model(hwnd) }.expect("model");
 
         // Page 0 is now 外观与皮肤 (with high_dpi_ui_scale); also verify SelectSettingsTab message.
@@ -5605,6 +5726,14 @@ mod tests {
                 .find(|b| matches!(b.kind, BindingKind::Toggle(key) if key == PHONE_CLIPBOARD_KEY))
                 .expect("clipboard_sync toggle binding")
                 .clone();
+            let port_map_binding = st
+                .controls
+                .iter()
+                .find(|b| {
+                    matches!(b.kind, BindingKind::Toggle(key) if key == PHONE_PORT_MAPPING_KEY)
+                })
+                .expect("port_mapping toggle binding")
+                .clone();
             let listen_binding = st
                 .controls
                 .iter()
@@ -5612,13 +5741,17 @@ mod tests {
                 .expect("listen toggle binding")
                 .clone();
 
-            // Initially listen == false -> clipboard_sync toggle must be disabled and ignore clicks.
+            // Initially listen == false -> clipboard_sync and port_mapping toggles must be disabled and ignore clicks.
             assert!(!service.snapshot().preferences.collaboration.listen);
+            assert!(!service.snapshot().preferences.collaboration.port_mapping);
             assert!(!unsafe { IsWindowEnabled(clip_binding.hwnd) }.as_bool());
+            assert!(!unsafe { IsWindowEnabled(port_map_binding.hwnd) }.as_bool());
             command(&mut st, clip_binding.clone(), BN_CLICKED as u16).unwrap();
+            command(&mut st, port_map_binding.clone(), BN_CLICKED as u16).unwrap();
             assert!(!service.snapshot().preferences.collaboration.clipboard_sync);
+            assert!(!service.snapshot().preferences.collaboration.port_mapping);
 
-            // Turning listen ON must immediately enable clipboard_sync toggle.
+            // Turning listen ON must immediately enable clipboard_sync and port_mapping toggles.
             command(&mut st, listen_binding.clone(), BN_CLICKED as u16).unwrap();
             assert!(service.snapshot().preferences.collaboration.listen);
             let clip_hwnd_on = st
@@ -5627,13 +5760,24 @@ mod tests {
                 .find(|b| matches!(b.kind, BindingKind::Toggle(key) if key == PHONE_CLIPBOARD_KEY))
                 .unwrap()
                 .hwnd;
+            let port_map_hwnd_on = st
+                .controls
+                .iter()
+                .find(|b| {
+                    matches!(b.kind, BindingKind::Toggle(key) if key == PHONE_PORT_MAPPING_KEY)
+                })
+                .unwrap()
+                .hwnd;
             assert!(unsafe { IsWindowEnabled(clip_hwnd_on) }.as_bool());
+            assert!(unsafe { IsWindowEnabled(port_map_hwnd_on) }.as_bool());
 
-            // While listen == true, clipboard_sync can be toggled ON.
+            // While listen == true, both clipboard_sync and port_mapping can be toggled ON.
             command(&mut st, clip_binding.clone(), BN_CLICKED as u16).unwrap();
             assert!(service.snapshot().preferences.collaboration.clipboard_sync);
+            command(&mut st, port_map_binding.clone(), BN_CLICKED as u16).unwrap();
+            assert!(service.snapshot().preferences.collaboration.port_mapping);
 
-            // Turning listen OFF must disable clipboard_sync toggle again.
+            // Turning listen OFF must disable clipboard_sync and port_mapping toggles again.
             command(&mut st, listen_binding, BN_CLICKED as u16).unwrap();
             assert!(!service.snapshot().preferences.collaboration.listen);
             let clip_hwnd_off = st
@@ -5642,12 +5786,23 @@ mod tests {
                 .find(|b| matches!(b.kind, BindingKind::Toggle(key) if key == PHONE_CLIPBOARD_KEY))
                 .unwrap()
                 .hwnd;
+            let port_map_hwnd_off = st
+                .controls
+                .iter()
+                .find(|b| {
+                    matches!(b.kind, BindingKind::Toggle(key) if key == PHONE_PORT_MAPPING_KEY)
+                })
+                .unwrap()
+                .hwnd;
             assert!(!unsafe { IsWindowEnabled(clip_hwnd_off) }.as_bool());
+            assert!(!unsafe { IsWindowEnabled(port_map_hwnd_off) }.as_bool());
 
-            // Importing a backup JSON with listen=true & clipboard_sync=true must force both to false.
+            // Importing a backup JSON with listen=true, clipboard_sync=true, and port_mapping=true
+            // must force all three switches to false and leave sub-toggles disabled.
             let mut imported_doc = Configuration::default();
             imported_doc.preferences.collaboration.listen = true;
             imported_doc.preferences.collaboration.clipboard_sync = true;
+            imported_doc.preferences.collaboration.port_mapping = true;
             let import_path = root.join("imported-collab-on.json");
             std::fs::write(
                 &import_path,
@@ -5674,13 +5829,23 @@ mod tests {
             let after_import = service.snapshot();
             assert!(!after_import.preferences.collaboration.listen);
             assert!(!after_import.preferences.collaboration.clipboard_sync);
+            assert!(!after_import.preferences.collaboration.port_mapping);
             let clip_hwnd_after_import = st
                 .controls
                 .iter()
                 .find(|b| matches!(b.kind, BindingKind::Toggle(key) if key == PHONE_CLIPBOARD_KEY))
                 .unwrap()
                 .hwnd;
+            let port_map_hwnd_after_import = st
+                .controls
+                .iter()
+                .find(|b| {
+                    matches!(b.kind, BindingKind::Toggle(key) if key == PHONE_PORT_MAPPING_KEY)
+                })
+                .unwrap()
+                .hwnd;
             assert!(!unsafe { IsWindowEnabled(clip_hwnd_after_import) }.as_bool());
+            assert!(!unsafe { IsWindowEnabled(port_map_hwnd_after_import) }.as_bool());
         }
 
         // Verify Appearance "恢复本页默认" (Action(15)) reflows and removes custom speed color swatches.
@@ -5783,9 +5948,7 @@ mod tests {
         assert!(service.snapshot().preferences.general.reconvert_shortcut);
         assert_eq!(UI_FAULTS.load(Ordering::Relaxed), faults_before);
 
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
+        drop(_destroy_guard);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5903,6 +6066,7 @@ mod tests {
         let mut external = Configuration::default();
         external.preferences.collaboration.listen = true;
         external.preferences.collaboration.clipboard_sync = true;
+        external.preferences.collaboration.port_mapping = true;
         external.preferences.appearance.page_size = 7;
 
         service.import(external).unwrap();
@@ -5910,7 +6074,217 @@ mod tests {
         assert_eq!(saved.preferences.appearance.page_size, 7);
         assert!(!saved.preferences.collaboration.listen);
         assert!(!saved.preferences.collaboration.clipboard_sync);
+        assert!(!saved.preferences.collaboration.port_mapping);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pairing_qr_precheck_and_protocol_badges_and_hub_errors_map_cleanly() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        assert_eq!(local_net_protocol_badge(), "v2");
+
+        let fp = URL_SAFE_NO_PAD.encode([0x11_u8; 48]);
+        let nonce = URL_SAFE_NO_PAD.encode([0x22_u8; 32]);
+
+        // 1. Compatible v=3&pv=2 URI -> zero-packet compatible.
+        let ok_uri = format!("cnime://pair?v=3&pv=2&fp={fp}&addr=192.168.1.20:41890&nonce={nonce}");
+        let ok_res = inspect_pasted_pairing_uri_for_ui(&ok_uri);
+        assert!(ok_res.compatible);
+        assert!(ok_res.message.contains("v2"));
+
+        // 2. Legacy v=2 QR -> must identify remote/phone side as needing upgrade.
+        let legacy_uri = format!("cnime://pair?v=2&fp={fp}&addr=192.168.1.20:41890&nonce={nonce}");
+        let old_res = inspect_pasted_pairing_uri_for_ui(&legacy_uri);
+        assert!(!old_res.compatible);
+        assert_eq!(old_res.title, "对端协议版本过旧");
+        assert!(
+            old_res.message.contains("对端")
+                && old_res.message.contains("v1")
+                && old_res.message.contains("v2")
+                && old_res.message.contains("升级"),
+            "unexpected legacy QR message: {}",
+            old_res.message
+        );
+
+        // 3. Future v=4&pv=3 QR -> must identify local Windows PC as needing upgrade.
+        let future_uri = format!(
+            "cnime://pair?v=4&pv=3&extra_field=1&fp={fp}&addr=192.168.1.20:41890&nonce={nonce}"
+        );
+        let future_res = inspect_pasted_pairing_uri_for_ui(&future_uri);
+        assert!(!future_res.compatible);
+        assert_eq!(future_res.title, "本机版本需要升级");
+        assert!(
+            future_res.message.contains("本机")
+                && future_res.message.contains("v2")
+                && future_res.message.contains("v3")
+                && future_res.message.contains("Windows"),
+            "unexpected future QR message: {}",
+            future_res.message
+        );
+
+        // 4. Malformed URI -> rejected without echoing raw URI/nonce.
+        let bad_res = inspect_pasted_pairing_uri_for_ui("cnime://pair?v=3&pv=2&evil=secret-token");
+        assert!(!bad_res.compatible);
+        assert!(!bad_res.message.contains("secret-token"));
+
+        // 5. Paired phone list & Hub peer list badges show [v2].
+        let phone_label = format_paired_phone_item_label(&json!({
+            "device_name": "Test-Phone",
+            "platform": "Android",
+            "fingerprint_short": "0123456789abcdef"
+        }));
+        assert!(phone_label.contains("[v2]"), "phone label missing v2 badge: {phone_label}");
+
+        let hub_peer_label = format_hub_peer_item_label(&json!({
+            "device_name": "Test-Phone",
+            "platform": "Android",
+            "online": true,
+            "stun_ipv4": "198.51.100.2:41890"
+        }));
+        assert!(
+            hub_peer_label.contains("[v2]") && hub_peer_label.contains("在线"),
+            "hub peer label missing v2 badge: {hub_peer_label}"
+        );
+
+        // 6. Hub status summary displays local protocol v2 in both linked and unlinked states.
+        let linked_summary = format_hub_status_summary(&json!({
+            "linked": true,
+            "hub_base_url": "https://imehub.socie.link",
+            "device_id_hex": "018f0000-1111-7222-8333-444455556666",
+            "online_peers": 1
+        }));
+        assert!(linked_summary.contains("协议 v2"));
+        let unlinked_summary = format_hub_status_summary(&json!({
+            "linked": false,
+            "hub_base_url": "https://imehub.socie.link",
+            "device_id_hex": ""
+        }));
+        assert!(unlinked_summary.contains("协议 v2"));
+
+        // 7. Hub/Relay error mapping covers 426 mismatch, 426 proxy, 429/4008, 503/4009, and v1 creds,
+        //    and MUST NOT false-match port numbers or arbitrary IDs (P2-2).
+        assert!(format_hub_ui_error_message("hub HTTP 426 (protocol_version_mismatch): require v2").contains("426"));
+        assert!(format_hub_ui_error_message("ws closed 4004").contains("协议版本不兼容"));
+        assert!(format_hub_ui_error_message("closed (4004): mismatch").contains("协议版本不兼容"));
+        assert!(format_hub_ui_error_message("hub HTTP 426 (upgrade_required): proxy").contains("代理"));
+        assert!(format_hub_ui_error_message("hub HTTP 429 (daily_quota_exceeded): limit").contains("配额"));
+        assert!(format_hub_ui_error_message("ws closed 4008").contains("4008"));
+        assert!(format_hub_ui_error_message("hub HTTP 503 (monthly_fuse_tripped): fuse").contains("熔断"));
+        assert!(format_hub_ui_error_message("ws closed 4009").contains("4009"));
+        assert!(format_hub_ui_error_message("unsupported credentials version 1").contains("重新扫码配对"));
+
+        for raw_non_status in [
+            "dial tcp 198.51.100.1:4004: i/o timeout",
+            "proxy connect failed on port :4008",
+            "request id=4009 connection reset by peer",
+            "bind local socket port 42600 refused",
+        ] {
+            assert_eq!(
+                format_hub_ui_error_message(raw_non_status),
+                raw_non_status,
+                "port/id string must not false-match status codes: {raw_non_status}"
+            );
+        }
+
+        // 8. Minimum Chinese rendering font size invariant (>= 9px at every standard Windows DPI).
+        for dpi in [96_u32, 120, 144, 192] {
+            assert!(scale(14, dpi).max(MIN_ZH_FONT_PX) >= 9);
+            assert!(scale(13, dpi).max(MIN_ZH_FONT_PX) >= 9);
+            assert!(scale(12, dpi).max(MIN_ZH_FONT_PX) >= 9);
+        }
+    }
+
+    #[test]
+    fn settings_window_shows_legacy_credentials_reset_button_and_dispatches_reset_on_confirm() {
+        use std::sync::atomic::AtomicBool;
+        let _window_guard = lock_settings_window_test();
+        crate::dpi_util::enable_per_monitor_v2();
+        let root = std::env::temp_dir().join(format!(
+            "cnime-settings-legacy-reset-{}-{}",
+            std::process::id(),
+            SETTINGS_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = InputConfigStore::open(root.join("input-config.json")).unwrap();
+        let is_legacy = Arc::new(AtomicBool::new(true));
+        let reset_called = Arc::new(AtomicBool::new(false));
+        let is_legacy_cb = Arc::clone(&is_legacy);
+        let reset_called_cb = Arc::clone(&reset_called);
+        let service = Arc::new(SettingsService {
+            config: Arc::new(Mutex::new(store)),
+            actions: Some(Arc::new(move |action| match action {
+                DataAction::P2pCredentialsStatus => {
+                    if is_legacy_cb.load(Ordering::Acquire) {
+                        Ok(r#"{"needs_repairing":true,"status":"legacy","message":"检测到旧版 v1 协同凭据，请清理后重配。"}"#.to_owned())
+                    } else {
+                        Ok(r#"{"needs_repairing":false,"status":"missing","message":""}"#.to_owned())
+                    }
+                }
+                DataAction::ResetLegacyP2pCredentials => {
+                    reset_called_cb.store(true, Ordering::Release);
+                    is_legacy_cb.store(false, Ordering::Release);
+                    Ok(r#"{"reset":true}"#.to_owned())
+                }
+                DataAction::PhoneLinkStatus => Ok("手机协同：已关闭".to_owned()),
+                DataAction::TypingStatsSummary => Ok("今日 0 字".to_owned()),
+                _ => Ok("{}".to_owned()),
+            })),
+            generation: "legacy-reset-test".into(),
+            directory: root.clone(),
+            on_change: None,
+        });
+
+        let hwnd = open_impl(Arc::clone(&service), false, false).expect("open hidden window");
+        let _destroy_guard = DestroyWindowGuard(hwnd);
+        let owner = unsafe { model(hwnd) }.expect("model");
+        {
+            let mut st = owner.borrow_mut();
+            st.page = SettingsTab::SyncAndBackup.index();
+            st.layout();
+            let reset_btn = st
+                .controls
+                .iter()
+                .find(|b| matches!(b.kind, BindingKind::Action(30)))
+                .expect("Action(30) reset legacy credentials button must appear when legacy v1 detected")
+                .clone();
+
+            // Unconfirmed click MUST NOT reset.
+            command_with_input(
+                &mut st,
+                reset_btn.clone(),
+                BN_CLICKED as u16,
+                &CommandInput {
+                    confirmed: false,
+                    ..CommandInput::default()
+                },
+            )
+            .unwrap();
+            assert!(!reset_called.load(Ordering::Acquire));
+
+            // Confirmed click MUST dispatch ResetLegacyP2pCredentials and hide Action(30) after reflow.
+            command_with_input(
+                &mut st,
+                reset_btn,
+                BN_CLICKED as u16,
+                &CommandInput {
+                    confirmed: true,
+                    ..CommandInput::default()
+                },
+            )
+            .unwrap();
+            assert!(reset_called.load(Ordering::Acquire));
+            assert!(
+                !st.controls
+                    .iter()
+                    .any(|b| matches!(b.kind, BindingKind::Action(30))),
+                "Action(30) must disappear after legacy credentials are cleared"
+            );
+        }
+
+        drop(_destroy_guard);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -329,6 +329,19 @@ object ImePrefs {
             }
         }
 
+    /** Transient in-process P2P failure slug (e.g. `protocol_version_mismatch`, never persisted, zero PII). */
+    @Volatile
+    var lastPeerFailReason: String = ""
+        set(value) {
+            val changed = field != value
+            field = value
+            if (changed) {
+                for (listener in activePeerListeners) {
+                    runCatching { listener() }
+                }
+            }
+        }
+
     fun addActivePeerListener(listener: () -> Unit) {
         activePeerListeners.add(listener)
     }

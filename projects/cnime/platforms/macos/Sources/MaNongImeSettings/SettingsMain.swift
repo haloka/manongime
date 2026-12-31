@@ -226,12 +226,14 @@ public struct PrivacyModel: Codable, Equatable {
 public struct CollaborationModel: Codable, Equatable {
     public var listen: Bool = false
     public var clipboard_sync: Bool = false
+    public var port_mapping: Bool = false
     public init() {}
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.listen = try c.decodeIfPresent(Bool.self, forKey: .listen) ?? false
         self.clipboard_sync = try c.decodeIfPresent(Bool.self, forKey: .clipboard_sync) ?? false
+        self.port_mapping = try c.decodeIfPresent(Bool.self, forKey: .port_mapping) ?? false
     }
 }
 
@@ -294,6 +296,21 @@ public struct PairedDeviceItem: Identifiable, Hashable, Sendable {
     public let deviceName: String
     public let platform: String
     public let fingerprintShort: String
+    public let protocolVersion: UInt16
+
+    public init(
+        id: String,
+        deviceName: String,
+        platform: String,
+        fingerprintShort: String,
+        protocolVersion: UInt16 = 2
+    ) {
+        self.id = id
+        self.deviceName = deviceName
+        self.platform = platform
+        self.fingerprintShort = fingerprintShort
+        self.protocolVersion = protocolVersion
+    }
 }
 
 @MainActor
@@ -307,8 +324,15 @@ public final class SettingsStore: ObservableObject {
     @Published public var speedTodayBestCpm: UInt32 = 0
     @Published public var speedAllTimeBestCpm: UInt32 = 0
     @Published public var serverOnline: Bool = false
+    @Published public var netProtocolVersion: UInt16 = localNetProtocolVersion()
     @Published public var p2pStatusLine: String = "未启用"
     @Published public var p2pDegraded: Bool = false
+    @Published public var credentialsNeedsRepairing: Bool = false
+    @Published public var credentialsLegacyVersion: UInt16? = nil
+    @Published public var credentialsRepairMessage: String = ""
+    @Published public var credentialsNeedsLocalUpgrade: Bool = false
+    @Published public var credentialsFutureVersion: UInt16? = nil
+    @Published public var credentialsUpgradeMessage: String = ""
     @Published public var pairedDevices: [PairedDeviceItem] = []
     @Published public var hubLinked: Bool = false
     @Published public var hubDeviceName: String = ""
@@ -469,19 +493,55 @@ public final class SettingsStore: ObservableObject {
     }
 
     private func applyP2pObject(_ p2p: [String: Any]) {
-        p2pStatusLine = (p2p["status_line"] as? String) ?? ""
+        if let pv = (p2p["net_protocol_version"] as? NSNumber)?.uint16Value, pv > 0 {
+            netProtocolVersion = pv
+        } else {
+            netProtocolVersion = localNetProtocolVersion()
+        }
+        let rawStatusLine = (p2p["status_line"] as? String) ?? ""
+        p2pStatusLine = ProtocolVersionFormatting.formatNetworkError(
+            rawStatusLine,
+            localPv: netProtocolVersion
+        )
         p2pDegraded = (p2p["degraded"] as? Bool) ?? false
+        if let credStatus = p2p["credentials_status"] as? [String: Any] {
+            let needsRepair = (credStatus["needs_repairing"] as? Bool) ?? false
+            let needsUpgrade = (credStatus["needs_local_upgrade"] as? Bool) ?? false
+            let foundVer = (credStatus["found_version"] as? NSNumber)?.uint16Value
+            let msg = (credStatus["message"] as? String) ?? ""
+            credentialsNeedsRepairing = needsRepair
+            credentialsLegacyVersion = needsRepair ? foundVer : nil
+            credentialsRepairMessage = needsRepair
+                ? (msg.isEmpty ? "检测到旧版网络协议凭据，需要清理旧凭据后重新配对（v\(netProtocolVersion)）。" : msg)
+                : ""
+            credentialsNeedsLocalUpgrade = needsUpgrade
+            credentialsFutureVersion = needsUpgrade ? foundVer : nil
+            credentialsUpgradeMessage = needsUpgrade
+                ? (msg.isEmpty ? "检测到更新版本的协同凭据，为避免数据丢失已阻止读取与清理，请升级本机 macOS 码农输入法。" : msg)
+                : ""
+        } else {
+            credentialsNeedsRepairing = false
+            credentialsLegacyVersion = nil
+            credentialsRepairMessage = ""
+            credentialsNeedsLocalUpgrade = false
+            credentialsFutureVersion = nil
+            credentialsUpgradeMessage = ""
+        }
         if let devs = p2p["devices"] as? [[String: Any]] {
             pairedDevices = devs.compactMap { d in
                 let id = (d["device_id_hex"] as? String) ?? ""
                 guard !id.isEmpty else { return nil }
+                let pv = (d["protocol_version"] as? NSNumber)?.uint16Value ?? netProtocolVersion
                 return PairedDeviceItem(
                     id: id,
                     deviceName: (d["device_name"] as? String) ?? "",
                     platform: (d["platform"] as? String) ?? "",
-                    fingerprintShort: (d["fingerprint_short"] as? String) ?? ""
+                    fingerprintShort: (d["fingerprint_short"] as? String) ?? "",
+                    protocolVersion: pv
                 )
             }
+        } else {
+            pairedDevices = []
         }
         if let hub = p2p["hub"] as? [String: Any] {
             hubLinked = (hub["linked"] as? Bool) ?? false

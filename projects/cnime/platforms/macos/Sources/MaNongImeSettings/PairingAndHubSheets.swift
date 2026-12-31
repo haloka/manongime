@@ -1,7 +1,118 @@
 import AppKit
+import CnimeMacosFfi
 import Foundation
 import MaNongImeShared
 import SwiftUI
+
+public struct PairingQrInspectionOutcome: Equatable, Sendable {
+    public let isCompatible: Bool
+    public let title: String
+    public let message: String
+    public let status: MacPairingQrVersionStatus
+
+    public init(
+        isCompatible: Bool,
+        title: String,
+        message: String,
+        status: MacPairingQrVersionStatus
+    ) {
+        self.isCompatible = isCompatible
+        self.title = title
+        self.message = message
+        self.status = status
+    }
+}
+
+public enum ProtocolVersionFormatting {
+    /// Zero-packet pre-pairing QR/URI check via UniFFI `inspectPairingQrVersion(uri:)`.
+    public static func inspectPairingUri(_ rawUri: String) -> PairingQrInspectionOutcome {
+        let trimmed = rawUri.trimmingCharacters(in: .whitespacesAndNewlines)
+        let status = inspectPairingQrVersion(uri: trimmed)
+        let localPv = localNetProtocolVersion()
+        switch status {
+        case .compatibleV2:
+            return PairingQrInspectionOutcome(
+                isCompatible: true,
+                title: "配对协议兼容（v\(localPv)）",
+                message: "已通过零发包前置校验：该配对二维码/链接与本端网络协议 v\(localPv) 完全兼容，可安全配对。",
+                status: status
+            )
+        case .remoteTooOld(let lp, let rp):
+            let remoteLabel = rp.map { "v\($0)" } ?? "v1"
+            return PairingQrInspectionOutcome(
+                isCompatible: false,
+                title: "对端协议版本过旧，需要升级对端",
+                message: "本端网络协议为 v\(lp)，对端配对链接为旧版 \(remoteLabel)。已零发包拦截，请先将对端码农输入法升级至最新版本（v\(lp)）后重新生成配对二维码。",
+                status: status
+            )
+        case .localTooOld(let lp, let rp):
+            return PairingQrInspectionOutcome(
+                isCompatible: false,
+                title: "本端协议版本过旧，需要升级本机",
+                message: "本端 macOS 码农输入法网络协议为 v\(lp)，对端要求更新的 v\(rp) 协议。已零发包拦截，请先升级本机 macOS 码农输入法后再配对。",
+                status: status
+            )
+        case .malformed:
+            return PairingQrInspectionOutcome(
+                isCompatible: false,
+                title: "配对链接格式无效",
+                message: "零发包前置校验未通过（未发送任何网络数据包）：配对二维码或链接格式无效，请重新扫描或复制完整的配对链接。",
+                status: status
+            )
+        }
+    }
+
+    /// Translates Cloud Hub HTTP 426 / 429 / 503, WS Close 4004 / 4008 / 4009, and Clean-Slate v2
+    /// legacy credential rejection errors into clear, actionable Chinese diagnostics.
+    public static func formatNetworkError(
+        _ raw: String,
+        localPv: UInt16 = localNetProtocolVersion()
+    ) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("protocol_version_mismatch")
+            || lower.contains("closed (4004)")
+            || lower.contains("ws 4004")
+            || lower.contains("code=4004")
+            || ((lower.contains("http 426") || lower.contains("rejected: 426"))
+                && !lower.contains("upgrade_required"))
+        {
+            return "网络协议版本不兼容（本端 v\(localPv)，云端返回 HTTP 426 / WS 4004）：已暂停对该节点的自动重连，请将码农输入法升级至最新版本后重试。"
+        }
+        if lower.contains("daily_quota_exceeded")
+            || lower.contains("closed (4008)")
+            || lower.contains("ws 4008")
+            || lower.contains("code=4008")
+            || lower.contains("http 429")
+            || lower.contains("rejected: 429")
+        {
+            return "今日云端中继流量已达单账号上限（HTTP 429 / WS 4008）：已按服务端提示暂停中继重试，次日 UTC 0 点自动恢复（局域网直连不受影响）。"
+        }
+        if lower.contains("monthly_fuse_tripped")
+            || lower.contains("quota_table_full")
+            || lower.contains("closed (4009)")
+            || lower.contains("ws 4009")
+            || lower.contains("code=4009")
+            || lower.contains("http 503")
+            || lower.contains("rejected: 503")
+        {
+            return "云端中继节点当前已触发流量保护熔断或服务繁忙（HTTP 503 / WS 4009）：已暂停中继重试，局域网直连与打洞不受影响。"
+        }
+        if lower.contains("local upgrade required")
+            || raw.contains("更新版本的网络协议凭据")
+            || raw.contains("更新版本的已配对设备凭据")
+        {
+            return "检测到更新版本的协同凭据：当前本机仅支持 v\(localPv) 协议。为避免数据丢失已阻止读取与清理，请升级本机 macOS 码农输入法。"
+        }
+        if lower.contains("re-pairing required")
+            || raw.contains("旧版网络协议凭据")
+            || lower.contains("unsupported credentials version")
+            || lower.contains("unsupported trusted peer protocol_version")
+        {
+            return "检测到旧版 v1 协同凭据：当前版本仅支持纯血 v\(localPv) 协议，请先点击「清理旧凭据并重新配对」后重新扫码或登录 imehub。"
+        }
+        return raw
+    }
+}
 
 public struct PairingQrSheet: View {
     @ObservedObject public var store: SettingsStore
@@ -10,6 +121,9 @@ public struct PairingQrSheet: View {
     @State private var qrImage: NSImage?
     @State private var pairingUri: String = ""
     @State private var listenAddr: String = ""
+    @State private var qrProtocolVersion: UInt16 = localNetProtocolVersion()
+    @State private var versionAlertOutcome: PairingQrInspectionOutcome?
+    @State private var showVersionAlert: Bool = false
     @State private var sasCode: String?
     @State private var sasDeviceName: String = ""
     @State private var sasRequestId: UInt64 = 0
@@ -26,8 +140,16 @@ public struct PairingQrSheet: View {
 
     public var body: some View {
         VStack(spacing: 14) {
-            Text("配对手机客户端")
-                .font(.headline)
+            HStack(spacing: 8) {
+                Text("配对手机客户端")
+                    .font(.headline)
+                Text("协议 v\(qrProtocolVersion)")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.accentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+            }
 
             if let code = sasCode {
                 VStack(spacing: 10) {
@@ -78,7 +200,15 @@ public struct PairingQrSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 340)
+        .frame(width: 360)
+        .alert(
+            versionAlertOutcome?.title ?? "配对协议校验提示",
+            isPresented: $showVersionAlert
+        ) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text(versionAlertOutcome?.message ?? "")
+        }
         .onAppear { startPairing() }
         .onDisappear {
             stopPolling()
@@ -90,6 +220,9 @@ public struct PairingQrSheet: View {
             }
             pairingUri = ""
             qrImage = nil
+            qrProtocolVersion = localNetProtocolVersion()
+            versionAlertOutcome = nil
+            showVersionAlert = false
             sasCode = nil
             sasDeviceName = ""
             sasRequestId = 0
@@ -113,7 +246,10 @@ public struct PairingQrSheet: View {
             }.value
             guard !Task.isCancelled else { return }
             if let errMsg {
-                phaseLabel = errMsg
+                phaseLabel = ProtocolVersionFormatting.formatNetworkError(
+                    errMsg,
+                    localPv: store.netProtocolVersion
+                )
                 return
             }
             guard let reply,
@@ -124,6 +260,14 @@ public struct PairingQrSheet: View {
             }
             pairingUri = (obj["uri"] as? String) ?? ""
             listenAddr = (obj["listen_addr"] as? String) ?? ""
+            qrProtocolVersion = (obj["protocol_version"] as? NSNumber)?.uint16Value ?? localNetProtocolVersion()
+            let precheck = ProtocolVersionFormatting.inspectPairingUri(pairingUri)
+            if !precheck.isCompatible {
+                versionAlertOutcome = precheck
+                showVersionAlert = true
+                phaseLabel = precheck.message
+                return
+            }
             if let b64 = obj["rgba_b64"] as? String,
                let raw = Data(base64Encoded: b64),
                let w = (obj["width"] as? NSNumber)?.uint32Value,
@@ -131,7 +275,7 @@ public struct PairingQrSheet: View {
                let cg = RgbaImageHelper.cgImage(width: w, height: h, rgba: raw) {
                 qrImage = NSImage(cgImage: cg, size: NSSize(width: Int(w), height: Int(h)))
             }
-            phaseLabel = "请使用手机端扫码，有效期 120 秒"
+            phaseLabel = "请使用手机端扫码（协议 v\(qrProtocolVersion)），有效期 120 秒"
 
             while !Task.isCancelled && !didComplete {
                 try? await Task.sleep(nanoseconds: 600_000_000)
@@ -174,7 +318,11 @@ public struct PairingQrSheet: View {
             isResponding = false
             if let errMsg {
                 sasCode = nil
-                phaseLabel = (accept ? "确认失败：" : "操作失败：") + errMsg
+                let friendly = ProtocolVersionFormatting.formatNetworkError(
+                    errMsg,
+                    localPv: store.netProtocolVersion
+                )
+                phaseLabel = (accept ? "确认失败：" : "操作失败：") + friendly
                 return
             }
             if accept {
@@ -215,7 +363,11 @@ public struct PairingQrSheet: View {
         case "burned":
             didComplete = true
             sasCode = nil
-            phaseLabel = (obj["reason"] as? String) ?? "配对窗口已关闭"
+            let rawReason = (obj["reason"] as? String) ?? "配对窗口已关闭"
+            phaseLabel = ProtocolVersionFormatting.formatNetworkError(
+                rawReason,
+                localPv: store.netProtocolVersion
+            )
             stopPolling()
         default:
             break
@@ -241,6 +393,98 @@ public struct PairingQrSheet: View {
             }
         }
         isPresented = false
+    }
+}
+
+public struct PairingUriCheckSheet: View {
+    @Binding public var isPresented: Bool
+    @State private var uriInput: String = ""
+    @State private var lastOutcome: PairingQrInspectionOutcome?
+    @State private var showAlert: Bool = false
+
+    private let localPv: UInt16 = localNetProtocolVersion()
+
+    public init(isPresented: Binding<Bool>) {
+        self._isPresented = isPresented
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Text("校验配对链接（零发包）")
+                    .font(.headline)
+                Text("本端协议 v\(localPv)")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.accentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+            }
+
+            Text("粘贴配对二维码内容（cnime://pair?...），将在不发送任何网络数据包的前提下校验双方网络协议版本是否兼容，并明确提示需要升级的一端。")
+                .font(.callout)
+                .foregroundColor(.secondary)
+
+            TextField("cnime://pair?v=3&pv=2&...", text: $uriInput)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12, design: .monospaced))
+
+            if let outcome = lastOutcome {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: outcome.isCompatible ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundColor(outcome.isCompatible ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(outcome.title)
+                            .font(.callout.weight(.semibold))
+                        Text(outcome.message)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background((outcome.isCompatible ? Color.green : Color.orange).opacity(0.12))
+                .cornerRadius(8)
+            }
+
+            HStack(spacing: 10) {
+                Button("从剪贴板粘贴") {
+                    if let text = NSPasteboard.general.string(forType: .string) {
+                        uriInput = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        runPrecheck()
+                    }
+                }
+                Button("零发包校验") {
+                    runPrecheck()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(uriInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Spacer()
+                Button("关闭") {
+                    isPresented = false
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 460)
+        .alert(lastOutcome?.title ?? "协议校验结果", isPresented: $showAlert) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text(lastOutcome?.message ?? "")
+        }
+        .onDisappear {
+            uriInput = ""
+            lastOutcome = nil
+            showAlert = false
+        }
+    }
+
+    @MainActor
+    private func runPrecheck() {
+        let outcome = ProtocolVersionFormatting.inspectPairingUri(uriInput)
+        lastOutcome = outcome
+        showAlert = true
     }
 }
 
@@ -333,13 +577,29 @@ public struct HubAccountSheet: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("imehub 账号互联")
-                .font(.headline)
+            HStack(spacing: 8) {
+                Text("imehub 账号互联")
+                    .font(.headline)
+                Text("协议 v\(store.netProtocolVersion)")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.accentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+            }
             Text(store.hubLinked ? "当前设备 (\(store.hubDeviceName)) 已绑定 imehub。" : "通过 Google 账号安全登录 imehub.socie.link，用于跨网络与已配对设备加密穿透和词频同步。")
                 .font(.callout)
                 .foregroundColor(.secondary)
 
-            if !store.hubLinked && !store.config.preferences.collaboration.listen {
+            if store.credentialsNeedsLocalUpgrade {
+                Text(store.credentialsUpgradeMessage)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+            } else if store.credentialsNeedsRepairing {
+                Text(store.credentialsRepairMessage)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+            } else if !store.hubLinked && !store.config.preferences.collaboration.listen {
                 Text("请先开启「允许已配对的手机连接」（局域网协同监听），再发起 imehub 登录。")
                     .font(.caption)
                     .foregroundColor(.orange)
@@ -382,11 +642,22 @@ public struct HubAccountSheet: View {
                         startHubLogin()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(isBusy || store.p2pDegraded || !store.config.preferences.collaboration.listen)
+                    .disabled(
+                        isBusy
+                            || store.p2pDegraded
+                            || store.credentialsNeedsRepairing
+                            || store.credentialsNeedsLocalUpgrade
+                            || !store.config.preferences.collaboration.listen
+                    )
                     Button("检查登录状态") {
                         pollHubOnceAsync()
                     }
-                    .disabled(isBusy || store.p2pDegraded)
+                    .disabled(
+                        isBusy
+                            || store.p2pDegraded
+                            || store.credentialsNeedsRepairing
+                            || store.credentialsNeedsLocalUpgrade
+                    )
                 }
                 Spacer()
                 Button("关闭") {
@@ -427,7 +698,7 @@ public struct HubAccountSheet: View {
             }
             isBusy = false
             if let errMsg {
-                statusText = "退出绑定失败：\(errMsg)"
+                statusText = "退出绑定失败：\(ProtocolVersionFormatting.formatNetworkError(errMsg, localPv: store.netProtocolVersion))"
             } else {
                 store.refreshP2pState()
                 cancelAllTasks()
@@ -440,6 +711,14 @@ public struct HubAccountSheet: View {
     private func startHubLogin() {
         guard !store.p2pDegraded else {
             statusText = "系统钥匙串不可用（安全降级模式），已禁用 imehub 登录。"
+            return
+        }
+        guard !store.credentialsNeedsLocalUpgrade else {
+            statusText = store.credentialsUpgradeMessage
+            return
+        }
+        guard !store.credentialsNeedsRepairing else {
+            statusText = store.credentialsRepairMessage
             return
         }
         guard store.config.preferences.collaboration.listen else {
@@ -463,7 +742,10 @@ public struct HubAccountSheet: View {
             }.value
             guard !Task.isCancelled else { return }
             if let startErr {
-                statusText = startErr
+                statusText = ProtocolVersionFormatting.formatNetworkError(
+                    startErr,
+                    localPv: store.netProtocolVersion
+                )
                 return
             }
             while !Task.isCancelled {
@@ -476,7 +758,10 @@ public struct HubAccountSheet: View {
                 }.value
                 guard !Task.isCancelled else { break }
                 if let errMsg {
-                    statusText = errMsg
+                    statusText = ProtocolVersionFormatting.formatNetworkError(
+                        errMsg,
+                        localPv: store.netProtocolVersion
+                    )
                     break
                 }
                 if let reply {
@@ -504,7 +789,10 @@ public struct HubAccountSheet: View {
             }.value
             guard !Task.isCancelled else { return }
             if let errMsg {
-                statusText = errMsg
+                statusText = ProtocolVersionFormatting.formatNetworkError(
+                    errMsg,
+                    localPv: store.netProtocolVersion
+                )
             } else if let reply {
                 let shouldContinue = handleHubPollReply(reply)
                 if !shouldContinue {
@@ -554,7 +842,11 @@ public struct HubAccountSheet: View {
             statusText = "授权码已过期，请重新发起登录"
             return false
         case "error":
-            statusText = (obj["message"] as? String) ?? "登录失败"
+            let rawMsg = (obj["message"] as? String) ?? "登录失败"
+            statusText = ProtocolVersionFormatting.formatNetworkError(
+                rawMsg,
+                localPv: store.netProtocolVersion
+            )
             return false
         case "idle":
             return false

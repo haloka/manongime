@@ -53,6 +53,7 @@ public final class MaNongImeController: IMKInputController {
         lastCaretRect = nil
         let client = activeClient(sender: sender)
         AppDelegate.shared?.activeController = self
+        let secureNow = AppDelegate.shared?.observeSecureEventInputNow() ?? IsSecureEventInputEnabled()
 
         if let s = ensureSession() {
             s.reloadConfig()
@@ -60,13 +61,18 @@ public final class MaNongImeController: IMKInputController {
                 ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
                 _ = s.activateApp(bundleId: frontID, systemDark: isSystemDarkAppearance())
             }
-            refreshLeftContext(client: client, session: s)
+            if secureNow {
+                s.updateContext(leftContext: "", rightContext: "")
+            } else {
+                refreshLeftContext(client: client, session: s)
+            }
         }
         AppDelegate.shared?.refreshStatusBar()
     }
 
     public override func deactivateServer(_ sender: Any!) {
         cancelNextWordTimer()
+        AppDelegate.shared?.observeSecureEventInputNow()
         commitComposition(sender)
         AppDelegate.shared?.flushTypingSpeedIfDue()
         lastShiftDown = false
@@ -106,8 +112,10 @@ public final class MaNongImeController: IMKInputController {
         guard let event = event else { return false }
         let client = activeClient(sender: sender)
 
-        // Pass keys untouched while macOS SecureEventInput (password/terminal secure prompt) is active.
-        if IsSecureEventInputEnabled() {
+        // Synchronously push macOS SecureEventInput state to the engine before handling any key,
+        // and pass keys untouched while password/terminal secure prompt is active.
+        let secureNow = AppDelegate.shared?.observeSecureEventInputNow() ?? IsSecureEventInputEnabled()
+        if secureNow {
             Log.input.debug("secure event input on: passing keys through")
             cancelNextWordTimer()
             if hasMarkedText {

@@ -6,6 +6,9 @@ pub mod lan_discovery;
 pub mod mdns;
 pub mod pairing;
 pub mod passport;
+pub mod path_orchestrator;
+pub mod protocol;
+pub mod relay_udp;
 pub mod relay_ws;
 pub mod selection;
 pub mod signal_ws;
@@ -14,12 +17,25 @@ pub mod stun_probe;
 pub mod transport;
 
 pub use crypto::{
-    CachedLanPeerAddrs, CryptoError, DEFAULT_HUB_BASE_URL, DEVICE_TOKEN_BYTES,
-    DeviceCredentialsBlob, MAX_CACHED_LAN_ADDRS_PER_PEER, MAX_REVOKED_ENTRIES, MDNS_SECRET_BYTES,
-    MLDSA87_PUBKEY_BYTES, MLDSA87_SEED_BYTES, MLDSA87_SIG_BYTES, MlDsa87Identity,
-    POP_DOMAIN_PREFIX, PlatformKind, PqcManifestPayload, PqcSignedManifest, SHA384_BYTES,
-    TrustedPeer, encode_hex, extract_mldsa87_pubkey_from_cert, generate_device_id,
-    generate_mdns_secret, sha384_bytes, verify_link_pop, verify_mldsa87,
+    CachedLanPeerAddrs, CryptoError, DEFAULT_HUB_BASE_URL, DEVICE_CREDENTIALS_VERSION,
+    DEVICE_TOKEN_BYTES, DeviceCredentialsBlob, MAX_CACHED_LAN_ADDRS_PER_PEER, MAX_REVOKED_ENTRIES,
+    MDNS_SECRET_BYTES, MLDSA87_PUBKEY_BYTES, MLDSA87_SEED_BYTES, MLDSA87_SIG_BYTES,
+    MlDsa87Identity, POP_DOMAIN_PREFIX, POP_MESSAGE_V2_BYTES, PlatformKind, PqcManifestPayload,
+    PqcSignedManifest, RevokedEd25519TombstoneWire, SHA384_BYTES, TrustedPeer, build_pop_message,
+    encode_hex, extract_mldsa87_pubkey_from_cert, generate_device_id, generate_mdns_secret,
+    sha384_bytes, verify_link_pop, verify_mldsa87,
+};
+pub use protocol::{
+    APP_ERR_HYBRID_SUBKEY_UNKNOWN, CAP_AA_DEDUP_V1, CAP_CNUR_V3, CAP_FEC_BURST_V1, CAP_HYB768,
+    CAP_MINISDR_IME_V1, CAPS_HELLO_ACK_KIND, CAPS_HELLO_KIND, CNIME_NET_PROTOCOL_VERSION,
+    CNIME_PROTO_HTTP_HEADER, CNIME_PROTO_HTTP_HEADER_VALUE, CNIME_PROTOCOL_MISMATCH_CODE,
+    CNIME_QR_PAIR_URI_VERSION, DirectFailReason, EXTENDED_CLIPBOARD_TOMBSTONE_CAPACITY,
+    IME_BURST_INNER_HEADER_BYTES, ImeBurstInnerHeaderV1, ImeCapsHelloWireV1,
+    ImeClipboardTombstoneGuard, ImeSubkeyBindWireV1, LOCAL_SDR_CAPABILITIES, MAX_RETRY_AFTER_SECS,
+    MAX_SDR_IME_BURST_CNIP_BYTES, NODE_PROTO_MISMATCH_COOLDOWN, RANK_BISTREAM_ACK_KIND,
+    RANK_BISTREAM_PUSH_KIND, RANK_BISTREAM_REQ_KIND, RelayTransportKind, SUBKEY_BIND_ACK_KIND,
+    SUBKEY_BIND_REQ_KIND, SdrWireMode, local_net_protocol_version, local_sdr_capabilities,
+    normalize_clipboard_for_tombstone, parse_retry_after_secs, sanitize_caps,
 };
 pub use hub::{
     AuthRejectKind, CloudOnlinePeer, CloudPeersSnapshot, HubClient, HubError, HubLinkPollResult,
@@ -37,47 +53,83 @@ pub use lan_discovery::{
     run_lan_discovery_responder, verify_lan_discovery_tag8,
 };
 pub use passport::{
-    ClientKeySet, ClientPublicKey, ClientSigningKey, DEFAULT_FALLBACK_RELAY_MAP_URL,
-    DEFAULT_STUN_PROBE_HOSTS, DOMAIN_PEER_DIRECTORY, DOMAIN_RELAY_MAP, DOMAIN_REVOCATION_PROOF,
-    EMBEDDED_CLIENT_PUBKEYS, EMBEDDED_RELAY_MAP_JSON, EnvelopeError, EnvelopeSignature,
-    LAN_DISCOVERY_KEY_BYTES, NatType, PeerDirectoryDeviceWire, PeerDirectoryWire, RelayMapNode,
-    RelayMapWire, RevocationProofKind, RevocationProofWire, SignedEnvelope, VerifiedPeerDirectory,
-    ApplyPeerDirOutcome, VerifiedPeerDirectoryDevice, VerifiedRelayMap, VerifiedRevocationProof,
+    ApplyPeerDirOutcome, CLOCK_SKEW_TOLERANCE_SECS, ClientKeySet, ClientPublicKey,
+    ClientSigningKey, DEFAULT_FALLBACK_RELAY_MAP_URL, DEFAULT_STUN_PROBE_HOSTS, DOMAIN_PASSPORT,
+    DOMAIN_PEER_DIRECTORY, DOMAIN_RELAY_MAP, DOMAIN_REVOCATION_PROOF, EMBEDDED_CLIENT_PUBKEYS,
+    EMBEDDED_RELAY_MAP_JSON, ENVELOPE_VERSION, EnvelopeError, EnvelopeSignature,
+    FilteredLocalIps, LAN_DISCOVERY_KEY_BYTES, LocalNicDescriptor, NatType,
+    PeerDirectoryDeviceWire, PeerDirectoryWire, RelayMapNode, RelayMapWire, RevocationProofKind,
+    RevocationProofWire, SignedEnvelope, VerifiedPeerDirectory, VerifiedPeerDirectoryDevice,
+    VerifiedRelayMap, VerifiedRevocationProof, VerifiedSdrRelayMapV3,
     apply_verified_peer_directory, apply_verified_relay_map, apply_verified_revocation_proof,
-    decode_strict_b64url, embedded_relay_map, encode_b64url, inspect_passport_expiry_unix,
-    is_dev_loopback_hub_url, is_valid_cached_lan_addr, load_active_relay_map,
-    parse_canonical_uuid, parse_rfc3339_unix_secs, sign_envelope, validate_ed25519_pubkey,
-    validate_kid, validate_relay_node_urls, verify_envelope, verify_peer_directory,
-    verify_relay_map, verify_revocation_proof,
+    apply_verified_sdr_relay_map_v3, decode_strict_b64url, embedded_relay_map, encode_b64url,
+    filter_and_rank_local_interfaces, inspect_passport_expiry_unix, is_cgnat_100_64_ipv4,
+    is_dev_loopback_hub_url, is_overlay_candidate_ip, is_tailscale_ipv6,
+    is_tun_vpn_interface_name, is_valid_cached_lan_addr, is_virtual_bridge_interface_name,
+    load_active_relay_map, load_cached_sdr_relay_map_v3, parse_canonical_uuid,
+    parse_rfc3339_unix_secs, sign_envelope, validate_ed25519_pubkey, validate_kid,
+    validate_relay_node_urls, verify_envelope, verify_peer_directory, verify_relay_map,
+    verify_revocation_proof,
+};
+pub use path_orchestrator::{
+    ActiveActiveDedupEngine, ActiveActiveOutcome, ActiveActivePacket, ActiveActiveSummary,
+    ClipboardTombstoneGuard, ConnId, DIRECT_REPROBE_INITIAL_MS, DIRECT_REPROBE_MAX_MS,
+    DRAIN_MAX_MS, HYSTERESIS_CONSECUTIVE_WINS, HYSTERESIS_LEAD_MS, HostPeerEpochAllocator,
+    IDLE_BACKGROUND_CLOSE_MS, ImePathOrchestrator, LifecycleMode, MAX_CONCURRENT_CANDIDATE_PROBES,
+    MonoMs, PathCandidate, PathInput, PathKind, PathOrchestrator, PathOutput, PathRedundancyMode,
+    SWITCH_COOLDOWN_MS, StrictDisconnectLifecyclePolicy, UDP_RELAY_BLOCK_FALLBACK_MS,
+};
+pub use relay_udp::{
+    CNUR_ACK_DOMAIN, CNUR_BIND_ACK_BYTES, CNUR_BIND_CHALLENGE_BYTES, CNUR_BIND_CONFIRM_BYTES,
+    CNUR_BIND_FLAG_PEER_BOUND, CNUR_BIND_REQ_BYTES, CNUR_BIND_RETRY_INTERVAL,
+    CNUR_BINDING_KEY_BYTES, CNUR_CONFIRM_DOMAIN, CNUR_COOKIE_BYTES, CNUR_COOKIE_DOMAIN,
+    CNUR_DATA_HEADER_BYTES, CNUR_DEFAULT_HANDSHAKE_TIMEOUT, CNUR_DEFAULT_IDLE_TIMEOUT,
+    CNUR_DEFAULT_KEEPALIVE_REBIND_INTERVAL, CNUR_MAC_BYTES, CNUR_MAGIC,
+    CNUR_MAX_DATA_PAYLOAD_BYTES, CNUR_MAX_WIRE_BYTES, CNUR_NONCE_BYTES,
+    CNUR_SESSION_TOKEN_BYTES, CNUR_SILENCE_REBIND_THRESHOLD, CNUR_TYPE_BIND_ACK,
+    CNUR_TYPE_BIND_CHALLENGE, CNUR_TYPE_BIND_CONFIRM, CNUR_TYPE_BIND_REQ, CNUR_TYPE_DATA,
+    CNUR_VERSION, CalleeRelayInviteDedupCache, CnurBindAck, CnurBindChallenge, CnurBindConfirm,
+    CnurBindReq, CnurBindingKey, CnurSessionCredentials, CnurSessionToken, CnurUdpRelayClient,
+    CnurV3BoundInfo, CnurV3ClientConfig, CnurV3Key, CnurV3ObfKey, CnurV3RelayClientHandle,
+    CnurV3RelayEvent, CnurV3SessionCredentials, CnurV3Token, CnurV3UdpRelayClient,
+    IME_FREE_WIRE_RATE_CAP_BPS, OsQuinnUdpIo, build_cnur_v3_credentials, compute_cnur_ack_mac,
+    compute_cnur_confirm_mac, compute_cnur_cookie24, compute_cnur_v3_initial_rtt,
+    decode_and_verify_bind_ack, decode_and_verify_bind_confirm, decode_bind_challenge,
+    decode_bind_req, decode_data_frame, encode_bind_ack, encode_bind_challenge,
+    encode_bind_confirm, encode_bind_req, encode_data_frame, resolve_udp_relay_addr,
+    spawn_cnur_v3_relay_client, spawn_udp_relay_bridge, spawn_udp_relay_bridge_with_roam,
 };
 pub use relay_ws::{
     MAX_RELAY_DATAGRAM_BYTES, PreparedRelayOpen, RELAY_IDLE_PING_INTERVAL, RELAY_PONG_TIMEOUT,
     RELAY_READY_TIMEOUT, RelayError, RelayWsConn, ReusableRelayTransport,
-    WS_CLOSE_PASSPORT_EXPIRED, WS_CLOSE_PASSPORT_SUPERSEDED, WS_CLOSE_POLICY_VIOLATION,
+    WS_CLOSE_DAILY_QUOTA_EXCEEDED, WS_CLOSE_MONTHLY_FUSE_TRIPPED, WS_CLOSE_PASSPORT_EXPIRED,
+    WS_CLOSE_PASSPORT_SUPERSEDED, WS_CLOSE_POLICY_VIOLATION, WS_CLOSE_PROTOCOL_MISMATCH,
     WS_CLOSE_SUPERSEDED, open_relay_async, open_relay_reusable_async,
+    open_relay_reusable_with_transport_async,
 };
 pub use signal_ws::{
     SIGNAL_CONNECT_TIMEOUT, SIGNAL_WS_PATH, SignalPresenceFrame, SignalServerEvent, SignalWsConn,
 };
 pub use stun_mux::{
-    CNHP_V2_ROTATION_SECS, DUAL_STUN_TOTAL_TIMEOUT_MS, DualStunResult, MAX_PRFLX_CANDIDATES,
-    MAX_RELAY_SLOTS_PER_SOCKET, MAX_RELAY_SLOT_RX_FRAMES, MAX_RELAY_SLOT_TX_FRAMES,
-    P2pStunMuxHandle, P2pStunMuxSocket, PUNCH_BURST_DELAYS_MS, PUNCH_PACKET_BYTES,
-    PUNCH_V2_PACKET_BYTES, PrflxWatchGuard, RelaySlotGuard, RelayStatsSnapshot, VIRTUAL_RELAY_PORT,
-    encode_punch_packet, encode_punch_packet_v2, is_valid_prflx_addr, is_virtual_relay_addr,
-    is_virtual_relay_ip, resolve_stun_addrs_v4_only, spawn_relay_bridge, verify_punch_packet_v2,
+    CNHP_V3_ROTATION_SECS, DUAL_STUN_TOTAL_TIMEOUT_MS, DualStunResult, LeasedPacketBuf,
+    MAX_PRFLX_CANDIDATES, MAX_RELAY_SLOT_RX_FRAMES, MAX_RELAY_SLOT_TX_FRAMES,
+    MAX_RELAY_SLOTS_PER_SOCKET, P2pStunMuxHandle, P2pStunMuxSocket, PUNCH_BURST_DELAYS_MS,
+    PUNCH_V3_PACKET_BYTES, PacketBufPool, PrflxWatchGuard, RelayMuxSlotRegistry, RelaySlotGuard,
+    RelayStatsSnapshot, SdrRelayMuxHandle, SdrRelayMuxSocket, VIRTUAL_RELAY_PORT,
+    encode_punch_packet_v3, is_valid_prflx_addr, is_virtual_relay_addr, is_virtual_relay_ip,
+    resolve_stun_addrs_v4_only, spawn_relay_bridge, verify_punch_packet_v3,
 };
 pub use mdns::{
-    MDNS_ROTATION_SECS, MDNS_SERVICE_TYPE, compute_mdns_tag16, compute_mdns_tag16_from_secret,
-    match_mdns_tag16,
+    MDNS_ROTATION_SECS, MDNS_SERVICE_TYPE, MDNS_TXT_PV_VALUE, MDNS_TXT_VERSION_VALUE,
+    compute_mdns_tag16_from_secret, is_compatible_mdns_txt, match_mdns_tag16,
 };
 pub use pairing::{
-    MAX_PAIRING_ENVELOPE_BYTES, PAIRING_NONCE_BYTES, PairAckV2, PairRequestV2, PairingError,
-    QrPairingTicket, compute_pair_ack_proof, compute_pair_request_proof, decode_mdns_secret_b64,
-    decode_proof_b64, derive_sas_code, encode_mdns_secret_b64, encode_proof_b64,
-    export_pairing_ekm, format_sas_grouped, read_envelope_frame, sanitize_device_name,
-    verify_pair_ack_proof, verify_pair_request_proof, write_envelope_frame,
-    write_envelope_frame_with_limit,
+    MAX_PAIRING_ENVELOPE_BYTES, PAIR_ACK_KIND, PAIR_REQUEST_KIND, PAIRING_NONCE_BYTES, PairAckV3,
+    PairRequestV3, PairingError, PairingQrVersionCheck, QrPairingTicket, compute_pair_ack_proof,
+    compute_pair_request_proof, decode_mdns_secret_b64, decode_proof_b64, derive_sas_code,
+    encode_mdns_secret_b64, encode_proof_b64, export_pairing_ekm, format_sas_grouped,
+    inspect_pairing_qr_version, read_envelope_frame, sanitize_device_name, verify_pair_ack_proof,
+    verify_pair_request_proof, write_envelope_frame, write_envelope_frame_with_limit,
 };
 pub use selection::{
     BATTERY_PENALTY_MS, COLLAB_TIER_THRESHOLD_MS, ComputePeerProbe, FAST_LAN_SHORTCIRCUIT_MS,
@@ -93,17 +145,29 @@ pub use quinn::ConnectionError as P2pConnectionError;
 pub use quinn::RecvStream as P2pRecvStream;
 pub use quinn::SendStream as P2pSendStream;
 pub use transport::{
-    AcceptedPeer, CLIPBOARD_ACK_KIND, CLIPBOARD_DISABLED_KIND, CLIPBOARD_EMPTY_KIND,
+    APP_HEADER_BYTES, AcceptedMultiProfilePeer, AcceptedPeer, AdaptiveFecController,
+    AppAlpnNamespace, CLIPBOARD_ACK_KIND, CLIPBOARD_DISABLED_KIND, CLIPBOARD_EMPTY_KIND,
     CLIPBOARD_LATEST_KIND, CLIPBOARD_RECENT_TTL, CLIPBOARD_SYNC_KIND, CNIME_P2P_ALPN,
-    ClipboardSyncAckV1, ClipboardSyncItemV1, ClipboardSyncLatestReqV1,
-    DEFAULT_CLIENT_KEEP_ALIVE, DEFAULT_RETRY_IN_FLIGHT_THRESHOLD, MAX_CLIPBOARD_ENVELOPE_BYTES,
-    MAX_CLIPBOARD_TEXT_BYTES,
-    MAX_DATAGRAM_FRAME_BYTES, MAX_PROBE_ENVELOPE_BYTES, MAX_QUARANTINED_CONNECTIONS,
-    MAX_SESSION_TICKET_AGE, PROBE_PING_KIND, PROBE_PONG_KIND, P2pClient, P2pServer, PairingWindow,
-    PeerAuth, ProbePingV1, ProbePongV1, QuarantinePermit, SECP384R1_MLKEM1024,
-    SECP384R1_MLKEM1024_GROUP, ServerTrustState, SyncEnvelope, TransportError, TrustPolicy,
-    extract_peer_mldsa87_pubkey, pqc_crypto_provider, probe_peer_rtt, recv_cnip_datagram,
-    recv_sync_json, send_cnip_datagram, send_sync_json,
+    CNIME_P2P_NEUTRAL_SNI, CNIME_QUIC_MTU_BYTES, ChannelKind, ClassicFastPolicy,
+    ClipboardSyncAckV1, ClipboardSyncItemV1, ClipboardSyncLatestReqV1, CryptoProfileId,
+    DEFAULT_CLIENT_KEEP_ALIVE, DEFAULT_RETRY_IN_FLIGHT_THRESHOLD, EPOCH_ANCHOR_HANDSHAKE_BYTES,
+    EpochAnchorChallengeV1, EpochAnchorResponseV1, FLAG_END_OF_FRAME, FLAG_FEC_ENABLED,
+    FecGroupAssembler, FecTier, MAX_CLIPBOARD_ENVELOPE_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
+    MAX_DATAGRAM_FRAME_BYTES, MAX_PATH_PROMOTE_ENVELOPE_BYTES, MAX_PROBE_ENVELOPE_BYTES,
+    MAX_QUARANTINED_CONNECTIONS, MAX_SESSION_TICKET_AGE, MultiProfileConnectError,
+    MultiProfileServerOptions, PATH_PROMOTE_ACK_KIND, PATH_PROMOTE_KIND, PROBE_PING_KIND,
+    PROBE_PONG_KIND, P2pClient, P2pMultiProfileServer, P2pServer, PairedPeerRecord, PairingWindow,
+    PathPromoteAckV2, PathPromoteV2, PeerAuth, PeerPublicKey, PeerSessionStorePool, ProbePingV1,
+    ProbePongV1, QUIC_ALPN_MISMATCH_ERROR_CODE, QuarantinePermit, SECP384R1_MLKEM1024,
+    SECP384R1_MLKEM1024_GROUP, SdrAppFrameHeaderV1, SdrControlBiStreamFrame, SdrEndpointRole,
+    SdrPeerConnectionTracker, SdrTransportProfile, ServerTrustState, SmallBurstFecSender,
+    SyncEnvelope, TransportError, TransportProfile, TrustPolicy, UnifiedTrustState,
+    decode_ime_burst_wire, encode_ime_burst_message, extract_peer_mldsa87_pubkey,
+    is_hybrid_subkey_rejection_error, is_quic_alpn_mismatch, pqc_crypto_provider, probe_peer_rtt,
+    read_sdr_control_frame, read_sdr_stream_preamble, recv_cnip_datagram, recv_sync_json,
+    send_cnip_datagram, send_path_promote_v2, send_sync_json, verify_connection_pqc_invariants,
+    verify_connection_pqc_invariants_for_target, write_sdr_control_envelope, write_sdr_control_raw,
+    write_sdr_epoch_challenge, write_sdr_epoch_response, write_sdr_stream_preamble,
 };
 
 #[cfg(test)]
@@ -269,7 +333,7 @@ mod tests {
             assert_eq!(frame.header.kind, MessageKind::RankRequest);
             assert_eq!(frame.payload, b"ping-cnip");
 
-            let reply = Frame::new(
+            let reply = Frame::new_p2p_v2(
                 MessageKind::RankResponse,
                 b"pong-cnip".to_vec(),
                 frame.header.session_nonce,
@@ -293,7 +357,7 @@ mod tests {
         let conn = client.connect(server_addr).await.expect("client connect");
         assert_eq!(*learned_server_pk.lock().unwrap(), Some(server_pk));
 
-        let req = Frame::new(MessageKind::RankRequest, b"ping-cnip".to_vec(), 1, 2, 3, 4)
+        let req = Frame::new_p2p_v2(MessageKind::RankRequest, b"ping-cnip".to_vec(), 1, 2, 3, 4)
             .expect("build req");
         send_cnip_datagram(&conn, &req).expect("send req");
         let resp = recv_cnip_datagram(&conn).await.expect("recv resp");
@@ -444,8 +508,9 @@ mod tests {
     #[test]
     fn mdns_rotating_tag_matches_adjacent_slots_and_rejects_expired_or_unknown() {
         let pc_id = MlDsa87Identity::generate().expect("pc id");
-        let other_id = MlDsa87Identity::generate().expect("other id");
         let pc_pk = pc_id.public_key_array();
+        let secret = generate_mdns_secret().expect("mdns secret");
+        let other_secret = generate_mdns_secret().expect("other secret");
         let peer = TrustedPeer {
             device_id: [0xAA; 16],
             device_name: "Office-PC".to_owned(),
@@ -453,15 +518,19 @@ mod tests {
             can_serve_compute: true,
             pubkey_sha384: sha384_bytes(&pc_pk).to_vec(),
             mldsa87_pubkey: pc_pk.to_vec(),
-            mdns_secret: None,
+            mdns_secret: Some(secret),
             hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         };
         let base_secs = 1_800_000_000_u64;
-        let tag_now = compute_mdns_tag16(&pc_pk, base_secs);
-        let tag_prev = compute_mdns_tag16(&pc_pk, base_secs - MDNS_ROTATION_SECS);
-        let tag_next = compute_mdns_tag16(&pc_pk, base_secs + MDNS_ROTATION_SECS);
-        let tag_old = compute_mdns_tag16(&pc_pk, base_secs - MDNS_ROTATION_SECS * 2);
-        let tag_other = compute_mdns_tag16(&other_id.public_key_array(), base_secs);
+        let tag_now = compute_mdns_tag16_from_secret(&secret, base_secs);
+        let tag_prev = compute_mdns_tag16_from_secret(&secret, base_secs - MDNS_ROTATION_SECS);
+        let tag_next = compute_mdns_tag16_from_secret(&secret, base_secs + MDNS_ROTATION_SECS);
+        let tag_old = compute_mdns_tag16_from_secret(&secret, base_secs - MDNS_ROTATION_SECS * 2);
+        let tag_other = compute_mdns_tag16_from_secret(&other_secret, base_secs);
 
         assert_eq!(tag_now.len(), 16);
         assert_ne!(tag_now, tag_prev);
@@ -603,7 +672,7 @@ mod tests {
             };
             let (_s, mut r) = bad.conn.accept_bi().await.unwrap();
             let env = read_envelope_frame(&mut r, MAX_PAIRING_ENVELOPE_BYTES).await.unwrap();
-            let req: PairRequestV2 = serde_json::from_str(&env.body).unwrap();
+            let req: PairRequestV3 = serde_json::from_str(&env.body).unwrap();
             let ekm = export_pairing_ekm(&bad.conn, &nonce).unwrap();
             let proof = decode_proof_b64(&req.proof_b64).unwrap();
             assert!(verify_pair_request_proof(&nonce, &ekm, &sha384_bytes(&bad.peer_pubkey), &pc_fp, &proof).is_err());
@@ -624,7 +693,8 @@ mod tests {
             };
             let (mut send, mut recv) = good.conn.accept_bi().await.unwrap();
             let env = read_envelope_frame(&mut recv, MAX_PAIRING_ENVELOPE_BYTES).await.unwrap();
-            let req: PairRequestV2 = serde_json::from_str(&env.body).unwrap();
+            let req: PairRequestV3 = serde_json::from_str(&env.body).unwrap();
+            assert_eq!(req.protocol_version, CNIME_NET_PROTOCOL_VERSION);
             let ekm = export_pairing_ekm(&good.conn, &n2).unwrap();
             let m_fp = sha384_bytes(&good.peer_pubkey);
             let proof = decode_proof_b64(&req.proof_b64).unwrap();
@@ -639,7 +709,8 @@ mod tests {
             }
             drop(perm2);
             let ack_proof = compute_pair_ack_proof(&n2, &ekm, &pc_fp, &m_fp);
-            let ack = PairAckV2 {
+            let ack = PairAckV3 {
+                protocol_version: CNIME_NET_PROTOCOL_VERSION,
                 accepted: true,
                 pc_device_id_hex: "00".repeat(16),
                 pc_device_name: "Win-PC".to_owned(),
@@ -651,8 +722,8 @@ mod tests {
             write_envelope_frame(
                 &mut send,
                 &SyncEnvelope {
-                    kind: "pair.ack.v2".to_owned(),
-                    revision: 2,
+                    kind: PAIR_ACK_KIND.to_owned(),
+                    revision: 3,
                     body: serde_json::to_string(&ack).unwrap(),
                 },
             )
@@ -711,7 +782,8 @@ mod tests {
         // Wrong proof triggers single-failure burn.
         let bad_conn = c1.connect(server_addr).await.expect("bad connect");
         let (mut bad_s, _bad_r) = bad_conn.open_bi().await.unwrap();
-        let bad_req = PairRequestV2 {
+        let bad_req = PairRequestV3 {
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
             device_id_hex: "11".repeat(16),
             device_name: "Rogue-Attempt".to_owned(),
             platform: PlatformKind::Android,
@@ -720,8 +792,8 @@ mod tests {
         write_envelope_frame(
             &mut bad_s,
             &SyncEnvelope {
-                kind: "pair.request.v2".to_owned(),
-                revision: 2,
+                kind: PAIR_REQUEST_KIND.to_owned(),
+                revision: 3,
                 body: serde_json::to_string(&bad_req).unwrap(),
             },
         )
@@ -744,7 +816,8 @@ mod tests {
         let client_sas = derive_sas_code(&ekm, &pc_fp, &m_fp);
         let proof = compute_pair_request_proof(&nonce_b, &ekm, &m_fp, &pc_fp);
         let (mut good_s, mut good_r) = good_conn.open_bi().await.unwrap();
-        let req = PairRequestV2 {
+        let req = PairRequestV3 {
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
             device_id_hex: "aa".repeat(16),
             device_name: "SH-51C".to_owned(),
             platform: PlatformKind::Android,
@@ -753,8 +826,8 @@ mod tests {
         write_envelope_frame(
             &mut good_s,
             &SyncEnvelope {
-                kind: "pair.request.v2".to_owned(),
-                revision: 2,
+                kind: PAIR_REQUEST_KIND.to_owned(),
+                revision: 3,
                 body: serde_json::to_string(&req).unwrap(),
             },
         )
@@ -763,7 +836,8 @@ mod tests {
         good_s.finish().unwrap();
 
         let ack_env = read_envelope_frame(&mut good_r, MAX_PAIRING_ENVELOPE_BYTES).await.unwrap();
-        let ack: PairAckV2 = serde_json::from_str(&ack_env.body).unwrap();
+        let ack: PairAckV3 = serde_json::from_str(&ack_env.body).unwrap();
+        assert_eq!(ack.protocol_version, CNIME_NET_PROTOCOL_VERSION);
         assert!(ack.accepted);
         let ack_proof = decode_proof_b64(&ack.ack_proof_b64).unwrap();
         verify_pair_ack_proof(&nonce_b, &ekm, &pc_fp, &m_fp, &ack_proof).unwrap();
@@ -815,8 +889,8 @@ mod tests {
             let reflected = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 88), peer.port()));
             let resp = encode_probe_response(reflected, tx_id);
             stun_sock.send_to(&resp, peer).await.unwrap();
-            // Also inject CNHP hole-punch packets directly at the QUIC client socket.
-            let punch = encode_punch_packet();
+            // Also inject CNHP v3 hole-punch packets directly at the QUIC client socket.
+            let punch = encode_punch_packet_v3(&[0x11; 32], &[0x22; 16], &[0x33; 16], 1_798_516_800);
             stun_sock.send_to(&punch, cli_port_addr).await.unwrap();
         });
 
@@ -824,7 +898,7 @@ mod tests {
             let conn = server.accept().await.unwrap().unwrap();
             let req = recv_cnip_datagram(&conn).await.unwrap();
             assert_eq!(req.payload, b"mux-ok");
-            let reply = Frame::new(
+            let reply = Frame::new_p2p_v2(
                 MessageKind::RankResponse,
                 b"mux-ack".to_vec(),
                 req.header.session_nonce,
@@ -846,7 +920,7 @@ mod tests {
         assert_eq!(observed.ip(), IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88)));
         assert_eq!(observed.port(), cli_port_addr.port());
 
-        let f = Frame::new(MessageKind::RankRequest, b"mux-ok".to_vec(), 9, 8, 7, 6).unwrap();
+        let f = Frame::new_p2p_v2(MessageKind::RankRequest, b"mux-ok".to_vec(), 9, 8, 7, 6).unwrap();
         send_cnip_datagram(&conn, &f).unwrap();
         let r = recv_cnip_datagram(&conn).await.unwrap();
         assert_eq!(r.payload, b"mux-ack");
@@ -933,7 +1007,8 @@ mod tests {
 
     fn make_test_passport(kid: &str, exp: i64) -> String {
         let payload = serde_json::json!({
-            "v": 1,
+            "v": 2,
+            "pv": 2,
             "kid": kid,
             "uid": "11111111-1111-7111-8111-111111111111",
             "did": "22222222-2222-7222-8222-222222222222",
@@ -946,7 +1021,7 @@ mod tests {
         });
         let raw = serde_json::to_vec(&payload).unwrap();
         format!(
-            "v1.{kid}.{}.{}",
+            "v2.{kid}.{}.{}",
             encode_b64url(&raw),
             encode_b64url(&[0x11_u8; 64])
         )
@@ -980,7 +1055,8 @@ mod tests {
         let peer_dir_env = sign_envelope(
             DOMAIN_PEER_DIRECTORY,
             &PeerDirectoryWire {
-                v: 1,
+                v: 2,
+                pv: CNIME_NET_PROTOCOL_VERSION,
                 uid: format_uuid(&uid),
                 user_epoch: 1,
                 dir_seq: 3,
@@ -995,6 +1071,7 @@ mod tests {
                         mldsa87_pubkey_b64: B64.encode(pc_id.public_key_bytes()),
                         pubkey_sha384_hex: encode_hex(&pc_id.fingerprint_sha384()),
                         passport_gen: 1,
+                        protocol_version: CNIME_NET_PROTOCOL_VERSION,
                     },
                     PeerDirectoryDeviceWire {
                         device_id: format_uuid(&phone_uuid),
@@ -1004,6 +1081,7 @@ mod tests {
                         mldsa87_pubkey_b64: B64.encode(phone_id.public_key_bytes()),
                         pubkey_sha384_hex: encode_hex(&phone_id.fingerprint_sha384()),
                         passport_gen: 1,
+                        protocol_version: CNIME_NET_PROTOCOL_VERSION,
                     },
                 ],
             },
@@ -1013,7 +1091,8 @@ mod tests {
         let relay_map_env = sign_envelope(
             DOMAIN_RELAY_MAP,
             &RelayMapWire {
-                v: 1,
+                v: 2,
+                pv: CNIME_NET_PROTOCOL_VERSION,
                 map_seq: 2,
                 generated_at: 1_798_400_000,
                 nodes: vec![RelayMapNode {
@@ -1022,7 +1101,9 @@ mod tests {
                     signal_base_url: base_url.clone(),
                     relay_ws_base_url: ws_base_url,
                     stun_addrs: vec!["127.0.0.1:3478".to_owned()],
+                    udp_relay_addr: "127.0.0.1:3478".to_owned(),
                     priority: 100,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
                 }],
             },
             &[&client_sk],
@@ -1092,11 +1173,13 @@ mod tests {
                         .to_string(),
                     )
                 } else if first_line.starts_with("GET /ping") {
+                    assert!(!text.to_ascii_lowercase().contains("x-cnime-proto:"));
                     (
                         "200 OK",
-                        r#"{"ok":true,"ready":true,"node_id":"jp-osaka-1"}"#.to_owned(),
+                        r#"{"ok":true,"ready":true,"node_id":"jp-osaka-1","protocol_version":2}"#.to_owned(),
                     )
                 } else if first_line.starts_with("GET /api/v1/ime/peers") {
+                    assert!(text.contains("X-CNIME-Proto: 2\r\n") || text.to_ascii_lowercase().contains("x-cnime-proto: 2\r\n"));
                     assert!(text.contains(&format!("Bearer {passport_srv}")));
                     assert!(!text.contains(&B64.encode(tok)));
                     (
@@ -1104,18 +1187,34 @@ mod tests {
                         serde_json::json!({
                             "self_device_id": format_uuid(&phone_uuid),
                             "node_id": "jp-osaka-1",
-                            "peers": [{
-                                "device_id": format_uuid(&pc_uuid),
-                                "lan_addrs": ["192.168.1.50:41890"],
-                                "ipv6_addrs": ["[2001:db8::1]:41890"],
-                                "stun_ipv4": "203.0.113.10:41890",
-                                "nat_type": "cone",
-                                "infer_benchmark_ms": 4,
-                                "on_ac_power": true,
-                                "relay_id": "jp-osaka-1",
-                                "signal_ready": true,
-                                "updated_at": "2026-12-28T00:00:00Z"
-                            }]
+                            "peers": [
+                                {
+                                    "device_id": format_uuid(&pc_uuid),
+                                    "protocol_version": 2,
+                                    "lan_addrs": ["192.168.1.50:41890"],
+                                    "ipv6_addrs": ["[2001:db8::1]:41890"],
+                                    "stun_ipv4": "203.0.113.10:41890",
+                                    "nat_type": "cone",
+                                    "infer_benchmark_ms": 4,
+                                    "on_ac_power": true,
+                                    "relay_id": "jp-osaka-1",
+                                    "signal_ready": true,
+                                    "updated_at": "2026-12-28T00:00:00Z"
+                                },
+                                {
+                                    "device_id": "99999999-9999-7999-8999-999999999999",
+                                    "protocol_version": 1,
+                                    "lan_addrs": ["192.168.1.99:41890"],
+                                    "ipv6_addrs": [],
+                                    "stun_ipv4": "",
+                                    "nat_type": "cone",
+                                    "infer_benchmark_ms": 4,
+                                    "on_ac_power": true,
+                                    "relay_id": "jp-osaka-1",
+                                    "signal_ready": true,
+                                    "updated_at": "2026-12-28T00:00:00Z"
+                                }
+                            ]
                         })
                         .to_string(),
                     )
@@ -1313,17 +1412,21 @@ mod tests {
             mldsa87_pubkey: pk.to_vec(),
             mdns_secret: Some(secret),
             hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         };
         let now = 1_800_000_000_u64;
         let secret_tag = compute_mdns_tag16_from_secret(&secret, now);
-        let legacy_tag = compute_mdns_tag16(&pk, now);
-        assert_ne!(secret_tag, legacy_tag);
         assert_eq!(
             match_mdns_tag16(&secret_tag, std::slice::from_ref(&peer), now),
             Some(&peer)
         );
-        // Peer with `mdns_secret` must NOT match publicly derivable legacy pubkey tag.
-        assert_eq!(match_mdns_tag16(&legacy_tag, &[peer], now), None);
+        // Peer without mdns_secret must NOT match anything (legacy cnime-mdns-v2 removed).
+        let mut peer_no_secret = peer.clone();
+        peer_no_secret.mdns_secret = None;
+        assert_eq!(match_mdns_tag16(&secret_tag, &[peer_no_secret], now), None);
 
         // Non-ASCII 6-byte string must not panic in format_sas_grouped.
         assert_eq!(format_sas_grouped("你好"), "你好");
@@ -1423,7 +1526,12 @@ mod tests {
         let e3 = node.get_peers(&pass).unwrap_err();
         assert_eq!(e3.auth_reject_kind(), Some(AuthRejectKind::AuthRevoked));
         match e3 {
-            HubError::Status { status, code, message } => {
+            HubError::Status {
+                status,
+                code,
+                message,
+                ..
+            } => {
                 assert_eq!(status, 401);
                 assert_eq!(code, "passport_revoked");
                 assert_eq!(message, "badtoken");
@@ -1437,7 +1545,7 @@ mod tests {
     fn credentials_revocation_lists_serde_default_debug_and_bounds() {
         let id = MlDsa87Identity::generate().unwrap();
         let mut blob = DeviceCredentialsBlob::new_unlinked([0xAA; 16], &id);
-        let raw_old = serde_json::json!({
+        let raw_old_v1 = serde_json::json!({
             "version": 1,
             "device_id": vec![1_u8; 16],
             "mldsa87_seed": id.seed().to_vec(),
@@ -1445,7 +1553,21 @@ mod tests {
             "hub_base_url": DEFAULT_HUB_BASE_URL,
             "trusted_peers": []
         });
-        let decoded: DeviceCredentialsBlob = serde_json::from_value(raw_old).unwrap();
+        // Clean-Slate v2: legacy version=1 credentials MUST fail closed in from_json_bytes!
+        let v1_bytes = serde_json::to_vec(&raw_old_v1).unwrap();
+        assert!(DeviceCredentialsBlob::from_json_bytes(&v1_bytes).is_err());
+
+        let raw_v2 = serde_json::json!({
+            "version": 2,
+            "device_id": vec![1_u8; 16],
+            "mldsa87_seed": id.seed().to_vec(),
+            "device_token": null,
+            "hub_base_url": DEFAULT_HUB_BASE_URL,
+            "trusted_peers": []
+        });
+        let decoded =
+            DeviceCredentialsBlob::from_json_bytes(&serde_json::to_vec(&raw_v2).unwrap()).unwrap();
+        assert_eq!(decoded.version, 2);
         assert!(decoded.revoked_pubkey_sha384.is_empty());
 
         for i in 0..(MAX_REVOKED_ENTRIES + 10) {
@@ -1537,10 +1659,13 @@ mod tests {
                 (
                     "200 OK",
                     serde_json::json!({
+                        "protocol_version": 2,
+                        "transport": "wss",
                         "session_id": sid,
                         "relay_id": "jp-osaka-1",
                         "ws_path": format!("{RELAY_WS_PATH_PREFIX}{sid}"),
                         "expires_at": "2026-12-22T03:10:00Z",
+                        "expires_in_s": 10,
                         "max_frame_bytes": 2048,
                         "pair_timeout_s": 10,
                         "idle_timeout_s": 60,
@@ -1551,6 +1676,8 @@ mod tests {
                 (
                     "200 OK",
                     serde_json::json!({
+                        "protocol_version": 2,
+                        "transport": "wss",
                         "session_id": "bad-id",
                         "relay_id": "jp-osaka-1",
                         "ws_path": "/api/v1/ime/relay?session=bad-id",
@@ -1564,6 +1691,8 @@ mod tests {
                 (
                     "200 OK",
                     serde_json::json!({
+                        "protocol_version": 2,
+                        "transport": "wss",
                         "session_id": sid,
                         "relay_id": "jp-osaka-1",
                         "ws_path": "https://evil.example.com/relay",
@@ -1577,6 +1706,8 @@ mod tests {
                 (
                     "200 OK",
                     serde_json::json!({
+                        "protocol_version": 2,
+                        "transport": "wss",
                         "session_id": sid,
                         "relay_id": "jp-osaka-1",
                         "ws_path": format!("{RELAY_WS_PATH_PREFIX}{sid}"),
@@ -1786,7 +1917,7 @@ mod tests {
             assert!(is_virtual_relay_addr(conn.remote_address()));
             let req = recv_cnip_datagram(&conn).await.unwrap();
             assert_eq!(req.payload, b"relay-pqc-ping");
-            let reply = Frame::new(
+            let reply = Frame::new_p2p_v2(
                 MessageKind::RankResponse,
                 b"relay-pqc-pong".to_vec(),
                 req.header.session_nonce,
@@ -1831,8 +1962,9 @@ mod tests {
 
         let conn = client.connect(cli_vaddr).await.expect("PQC QUIC over relay WS");
         assert!(is_virtual_relay_addr(conn.remote_address()));
-        let req = Frame::new(MessageKind::RankRequest, b"relay-pqc-ping".to_vec(), 1, 2, 3, 4)
-            .unwrap();
+        let req =
+            Frame::new_p2p_v2(MessageKind::RankRequest, b"relay-pqc-ping".to_vec(), 1, 2, 3, 4)
+                .unwrap();
         send_cnip_datagram(&conn, &req).unwrap();
         let resp = recv_cnip_datagram(&conn).await.unwrap();
         assert_eq!(resp.payload, b"relay-pqc-pong");
@@ -2034,7 +2166,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cnhp_v2_authenticates_prflx_drops_forged_and_enforces_4_candidate_cap() {
+    async fn cnhp_v3_authenticates_prflx_drops_forged_and_enforces_4_candidate_cap() {
         use tokio::net::UdpSocket as TokioUdp;
 
         let cli_id = MlDsa87Identity::generate().unwrap();
@@ -2058,18 +2190,18 @@ mod tests {
             .unwrap()
             .as_secs();
 
-        // 1. Forged CNHP v1, wrong-key CNHP v2, swapped-direction CNHP v2, tampered MAC -> ALL ignored!
+        // 1. Legacy 16B CNHP v1, wrong-key CNHP v3, swapped-direction CNHP v3, tampered MAC -> ALL ignored!
         let attacker = TokioUdp::bind("127.0.0.1:0").await.unwrap();
-        attacker.send_to(&encode_punch_packet(), cli_addr).await.unwrap();
+        attacker.send_to(b"CNHP\x01\x00\x00\x0012345678", cli_addr).await.unwrap();
         attacker
-            .send_to(&encode_punch_packet_v2(&wrong_key, &pc_id, &phone_id, now_secs), cli_addr)
+            .send_to(&encode_punch_packet_v3(&wrong_key, &pc_id, &phone_id, now_secs), cli_addr)
             .await
             .unwrap();
         attacker
-            .send_to(&encode_punch_packet_v2(&lan_key, &phone_id, &pc_id, now_secs), cli_addr)
+            .send_to(&encode_punch_packet_v3(&lan_key, &phone_id, &pc_id, now_secs), cli_addr)
             .await
             .unwrap();
-        let mut tampered = encode_punch_packet_v2(&lan_key, &pc_id, &phone_id, now_secs);
+        let mut tampered = encode_punch_packet_v3(&lan_key, &pc_id, &phone_id, now_secs);
         tampered[20] ^= 0x01;
         attacker.send_to(&tampered, cli_addr).await.unwrap();
         assert!(
@@ -2079,12 +2211,12 @@ mod tests {
             "forged or unauthenticated CNHP packets must NEVER emit prflx candidates"
         );
 
-        // 2. Five distinct legitimate sockets send authenticated CNHP v2 -> exactly 4 emitted!
+        // 2. Five distinct legitimate sockets send authenticated CNHP v3 -> exactly 4 emitted!
         let mut expected_addrs = Vec::new();
         for _ in 0..5 {
             let s = TokioUdp::bind("127.0.0.1:0").await.unwrap();
             expected_addrs.push(s.local_addr().unwrap());
-            let pkt = encode_punch_packet_v2(&lan_key, &pc_id, &phone_id, now_secs);
+            let pkt = encode_punch_packet_v3(&lan_key, &pc_id, &phone_id, now_secs);
             s.send_to(&pkt, cli_addr).await.unwrap();
         }
         let mut observed = Vec::new();
@@ -2115,5 +2247,271 @@ mod tests {
         assert!(is_valid_prflx_addr("203.0.113.1:41890".parse().unwrap(), false));
 
         client.close();
+    }
+
+    #[test]
+    fn golden_1_verify_link_pop_v2_exact_83_bytes() {
+        let link_id = parse_canonical_uuid("018f0000-1111-7222-8333-444455556666").unwrap();
+        let challenge = [0xA5_u8; SHA384_BYTES];
+        let msg = build_pop_message(&link_id, &challenge);
+        assert_eq!(msg.len(), 83);
+        assert_eq!(
+            encode_hex(&msg[0..19]),
+            "636e696d652d6c696e6b2d706f702d76320002"
+        );
+        assert_eq!(&msg[19..35], &link_id);
+        assert_eq!(&msg[35..83], &challenge);
+    }
+
+    #[test]
+    fn golden_2_3_4_6_passport_peer_dir_relay_map_and_revocation_proof_v2_vectors() {
+        use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as B64;
+
+        // Golden 2: Passport v2 deterministic seed [0x07; 32], kid="rk-test-v2".
+        let rk = ClientSigningKey::from_seed("rk-test-v2", [0x07_u8; 32]).unwrap();
+        let pk_hash = [0xAB_u8; SHA384_BYTES];
+        let passport_payload = serde_json::json!({
+            "v": 2,
+            "pv": 2,
+            "kid": "rk-test-v2",
+            "uid": "018f0000-1111-7222-8333-444455556666",
+            "did": "018f0000-aaaa-7bbb-8ccc-ddddeeeeffff",
+            "srv": true,
+            "pk": encode_b64url(&pk_hash),
+            "gen": 1,
+            "ue": 1,
+            "iat": 1_798_516_800_i64,
+            "exp": 1_799_726_400_i64,
+        });
+        let raw_passport = serde_json::to_vec(&passport_payload).unwrap();
+        let sig = rk.sign_domain(DOMAIN_PASSPORT, &raw_passport);
+        let tok = format!(
+            "v2.rk-test-v2.{}.{}",
+            encode_b64url(&raw_passport),
+            encode_b64url(&sig)
+        );
+        assert_eq!(inspect_passport_expiry_unix(&tok), Ok(1_799_726_400));
+        // Cross-check Ed25519 signature over `DOMAIN_PASSPORT || raw_passport`.
+        let mut to_verify = Vec::with_capacity(DOMAIN_PASSPORT.len() + raw_passport.len());
+        to_verify.extend_from_slice(DOMAIN_PASSPORT);
+        to_verify.extend_from_slice(&raw_passport);
+        UnparsedPublicKey::new(&ED25519, &rk.public_key().pubkey)
+            .verify(&to_verify, &sig)
+            .expect("Passport v2 Ed25519 signature must verify");
+        // Legacy v1 passport must fail with ProtocolVersionMismatch { local: 2, remote: 1 }.
+        let v1_tok = format!(
+            "v1.rk-test-v2.{}.{}",
+            encode_b64url(&raw_passport),
+            encode_b64url(&sig)
+        );
+        assert_eq!(
+            inspect_passport_expiry_unix(&v1_tok),
+            Err(EnvelopeError::ProtocolVersionMismatch {
+                local: 2,
+                remote: 1,
+            })
+        );
+
+        // Golden 3: PeerDirectory v2 & LE content_sha384 binds protocol_version.
+        let ck = ClientSigningKey::from_seed("ck-test-v2", [0x09_u8; 32]).unwrap();
+        let ks = ClientKeySet::new(vec![ck.public_key()]).unwrap();
+        let uid = parse_canonical_uuid("018f0000-1111-7222-8333-444455556666").unwrap();
+        let did = parse_canonical_uuid("018f0000-aaaa-7bbb-8ccc-ddddeeeeffff").unwrap();
+        let dev_id = MlDsa87Identity::from_seed([0x13_u8; 32]).unwrap();
+        let dir_v2 = PeerDirectoryWire {
+            v: 2,
+            pv: 2,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 1,
+            lan_discovery_key_b64: encode_b64url(&[0x55_u8; 32]),
+            issued_at: 1_798_516_800,
+            devices: vec![PeerDirectoryDeviceWire {
+                device_id: format_uuid(&did),
+                device_name: "Test-PC".to_owned(),
+                platform: "windows".to_owned(),
+                can_serve_compute: true,
+                mldsa87_pubkey_b64: B64.encode(dev_id.public_key_bytes()),
+                pubkey_sha384_hex: encode_hex(&dev_id.fingerprint_sha384()),
+                passport_gen: 1,
+                protocol_version: 2,
+            }],
+        };
+        let dir_env = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir_v2, &[&ck]).unwrap();
+        let vdir = verify_peer_directory(&dir_env, &ks, Some(uid)).unwrap();
+        assert_eq!(vdir.devices.len(), 1);
+        assert_eq!(vdir.devices[0].protocol_version, 2);
+        // Altering device protocol_version MUST change content_sha384 (anti-equivocation).
+        let mut dir_pv1 = dir_v2.clone();
+        dir_pv1.devices[0].protocol_version = 1;
+        let dir_pv1_env = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir_pv1, &[&ck]).unwrap();
+        let vdir_pv1 = verify_peer_directory(&dir_pv1_env, &ks, Some(uid)).unwrap();
+        assert_ne!(vdir.content_sha384, vdir_pv1.content_sha384);
+
+        // Golden 4: RelayMap v2 & LE content_sha384 binds udp_relay_addr + protocol_version.
+        let rm_wire = RelayMapWire {
+            v: 2,
+            pv: 2,
+            map_seq: 1,
+            generated_at: 1_798_516_800,
+            nodes: vec![RelayMapNode {
+                id: "jp-osaka-1".to_owned(),
+                region: "ap-osaka".to_owned(),
+                signal_base_url: "https://relay-jp1.socie.link".to_owned(),
+                relay_ws_base_url: "wss://relay-jp1.socie.link".to_owned(),
+                stun_addrs: vec![
+                    "relay-jp1.socie.link:3478".to_owned(),
+                    "v4.p.socie.link:3478".to_owned(),
+                ],
+                udp_relay_addr: "relay-jp1.socie.link:3478".to_owned(),
+                priority: 100,
+                protocol_version: 2,
+            }],
+        };
+        let rm_env = sign_envelope(DOMAIN_RELAY_MAP, &rm_wire, &[&ck]).unwrap();
+        let vrm = verify_relay_map(&rm_env, &ks, false).unwrap();
+        assert_eq!(
+            vrm.resolve_relay_udp_target("jp-osaka-1", "relay-jp1.socie.link:3478"),
+            Ok("relay-jp1.socie.link:3478")
+        );
+        assert!(
+            vrm.resolve_relay_udp_target("jp-osaka-1", "evil.example.com:3478")
+                .is_err()
+        );
+
+        // Golden 6: RevocationProof v2 exact deterministic JSON & domain bytes.
+        let rev_json = r#"{"v":2,"pv":2,"kind":"device_revoke","uid":"018f0000-1111-7222-8333-444455556666","did":"018f0000-aaaa-7bbb-8ccc-ddddeeeeffff","min_epoch":0,"revoked_at":1798516800,"expires_at":1801108800}"#;
+        let rev_wire = RevocationProofWire {
+            v: 2,
+            pv: 2,
+            kind: "device_revoke".to_owned(),
+            uid: "018f0000-1111-7222-8333-444455556666".to_owned(),
+            did: "018f0000-aaaa-7bbb-8ccc-ddddeeeeffff".to_owned(),
+            min_epoch: 0,
+            revoked_at: 1_798_516_800,
+            expires_at: 1_801_108_800,
+        };
+        assert_eq!(serde_json::to_string(&rev_wire).unwrap(), rev_json);
+        let rev_sig = ck.sign_domain(DOMAIN_REVOCATION_PROOF, rev_json.as_bytes());
+        let rev_env = SignedEnvelope {
+            v: 2,
+            payload_b64: encode_b64url(rev_json.as_bytes()),
+            sigs: vec![EnvelopeSignature {
+                kid: "ck-test-v2".to_owned(),
+                sig_b64: encode_b64url(&rev_sig),
+            }],
+        };
+        let verified_rev = verify_revocation_proof(&rev_env, &ks, Some(uid)).unwrap();
+        assert_eq!(
+            verified_rev.kind,
+            RevocationProofKind::DeviceRevoke { device_id: did }
+        );
+    }
+
+    #[tokio::test]
+    async fn quic_alpn_v1_vs_v2_mismatch_maps_to_protocol_version_mismatch_on_both_sides() {
+        let srv_id = MlDsa87Identity::generate().unwrap();
+        let cli_id = MlDsa87Identity::generate().unwrap();
+        let srv_pk = srv_id.public_key_array();
+        let cli_pk = cli_id.public_key_array();
+
+        let server = P2pServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &srv_id,
+            TrustPolicy::PinnedPubkeys(vec![cli_pk]),
+        )
+        .unwrap();
+        let srv_addr = server.local_addr().unwrap();
+
+        // Build a raw quinn client advertising legacy ALPN `b"cnime-p2p/1"` to trigger 0x0178.
+        let (cert, key) = cli_id.generate_self_signed_cert("cnime-client").unwrap();
+        #[derive(Debug)]
+        struct AcceptAnyServer;
+        impl rustls::client::danger::ServerCertVerifier for AcceptAnyServer {
+            fn verify_server_cert(
+                &self,
+                _: &rustls::pki_types::CertificateDer<'_>,
+                _: &[rustls::pki_types::CertificateDer<'_>],
+                _: &rustls::pki_types::ServerName<'_>,
+                _: &[u8],
+                _: rustls::pki_types::UnixTime,
+            ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &rustls::pki_types::CertificateDer<'_>,
+                _: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _: &[u8],
+                _: &rustls::pki_types::CertificateDer<'_>,
+                _: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                vec![rustls::SignatureScheme::ML_DSA_87]
+            }
+        }
+        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(pqc_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServer))
+            .with_client_auth_cert(vec![cert], (*key).clone_key())
+            .unwrap();
+        tls_cfg.alpn_protocols = vec![b"cnime-p2p/1".to_vec()];
+        let initial_suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .unwrap()
+            .quic_suite()
+            .unwrap();
+        let quic_tls =
+            quinn::crypto::rustls::QuicClientConfig::with_initial(Arc::new(tls_cfg), initial_suite)
+                .unwrap();
+        let mut legacy_ep =
+            quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        legacy_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_tls)));
+
+        let srv_task = tokio::spawn(async move {
+            let res = tokio::time::timeout(Duration::from_secs(3), server.accept_classified())
+                .await
+                .expect("server must report ALPN rejection");
+            server.close();
+            res
+        });
+
+        let cli_err = legacy_ep
+            .connect(srv_addr, "p2p.cnime.invalid")
+            .unwrap()
+            .await
+            .expect_err("ALPN v1 client must be rejected by v2 server");
+        assert!(
+            is_quic_alpn_mismatch(&cli_err),
+            "client ConnectionClosed(0x0178) must satisfy is_quic_alpn_mismatch: {cli_err:?}"
+        );
+        let srv_err = match srv_task.await.unwrap() {
+            Err(e) => e,
+            Ok(_) => panic!("server must map ALPN rejection to ProtocolVersionMismatch"),
+        };
+        assert!(
+            matches!(
+                srv_err,
+                TransportError::ProtocolVersionMismatch {
+                    local: 2,
+                    remote: None
+                }
+            ),
+            "expected ProtocolVersionMismatch {{ local: 2, remote: None }}, got {srv_err:?}"
+        );
+        let _ = srv_pk;
+        legacy_ep.close(0u32.into(), b"done");
     }
 }

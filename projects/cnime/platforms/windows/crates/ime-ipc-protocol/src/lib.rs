@@ -40,6 +40,11 @@ pub const MAX_CANDIDATES: usize = 64;
 pub const MAX_CANDIDATE_UTF8_BYTES: usize = 256;
 pub const PROTOCOL_MAJOR: u16 = 1;
 pub const PROTOCOL_MINOR: u16 = 13;
+/// P2P QUIC datagram `CNIP` wire version (strictly `(2, 0)` LE; isolated from Windows local Named Pipe `(1, 13)`).
+pub const P2P_QUIC_PROTOCOL_MAJOR: u16 = 2;
+pub const P2P_QUIC_PROTOCOL_MINOR: u16 = 0;
+pub const CANCEL_PAYLOAD_BYTES: usize = 4;
+pub const CANCEL_REASON_SUPERSEDED: u16 = 1;
 pub const CANDIDATE_SUBTITLE_PROTOCOL_MINOR: u16 = 13;
 pub const HOSTED_CANDIDATE_UI_PROTOCOL_MINOR: u16 = 12;
 pub const NEXT_WORD_PROTOCOL_MINOR: u16 = 11;
@@ -271,8 +276,30 @@ impl FrameHeader {
         })
     }
 
-    pub fn encode(&self) -> Result<[u8; HEADER_BYTES], ProtocolError> {
-        self.validate()?;
+    pub fn new_p2p_v2(
+        kind: MessageKind,
+        payload_len: usize,
+        session_nonce: u64,
+        request_id: u64,
+        context_id: u64,
+        generation: u64,
+    ) -> Result<Self, ProtocolError> {
+        validate_payload_len(payload_len)?;
+        Ok(Self {
+            protocol_major: P2P_QUIC_PROTOCOL_MAJOR,
+            protocol_minor: P2P_QUIC_PROTOCOL_MINOR,
+            kind,
+            flags: 0,
+            payload_len: u32::try_from(payload_len)
+                .map_err(|_| ProtocolError::PayloadTooLarge(payload_len))?,
+            session_nonce,
+            request_id,
+            context_id,
+            generation,
+        })
+    }
+
+    fn encode_unchecked_bytes(&self) -> [u8; HEADER_BYTES] {
         let mut output = [0_u8; HEADER_BYTES];
         output[0..4].copy_from_slice(&MAGIC);
         put_u16(&mut output, 4, self.protocol_major);
@@ -284,7 +311,17 @@ impl FrameHeader {
         put_u64(&mut output, 24, self.request_id);
         put_u64(&mut output, 32, self.context_id);
         put_u64(&mut output, 40, self.generation);
-        Ok(output)
+        output
+    }
+
+    pub fn encode(&self) -> Result<[u8; HEADER_BYTES], ProtocolError> {
+        self.validate()?;
+        Ok(self.encode_unchecked_bytes())
+    }
+
+    pub fn encode_p2p_v2(&self) -> Result<[u8; HEADER_BYTES], ProtocolError> {
+        self.validate_p2p_v2()?;
+        Ok(self.encode_unchecked_bytes())
     }
 
     pub fn decode(input: &[u8]) -> Result<Self, ProtocolError> {
@@ -322,11 +359,63 @@ impl FrameHeader {
         Ok(header)
     }
 
+    /// Strictly decodes a P2P QUIC `CNIP` v2 header locking `(major, minor) == (2, 0)` LE.
+    pub fn decode_p2p_v2(input: &[u8]) -> Result<Self, ProtocolError> {
+        if input.len() < HEADER_BYTES {
+            return Err(ProtocolError::TruncatedHeader(input.len()));
+        }
+        if input[0..4] != MAGIC {
+            return Err(ProtocolError::BadMagic);
+        }
+        let protocol_major = get_u16(input, 4);
+        let protocol_minor = get_u16(input, 6);
+        if protocol_major != P2P_QUIC_PROTOCOL_MAJOR {
+            return Err(ProtocolError::IncompatibleMajor(protocol_major));
+        }
+        if protocol_minor != P2P_QUIC_PROTOCOL_MINOR {
+            return Err(ProtocolError::UnsupportedMinor(protocol_minor));
+        }
+        let kind = MessageKind::try_from(get_u16(input, 8))?;
+        let flags = get_u16(input, 10);
+        if flags != 0 {
+            return Err(ProtocolError::UnknownFlags(flags));
+        }
+        let header = Self {
+            protocol_major,
+            protocol_minor,
+            kind,
+            flags,
+            payload_len: get_u32(input, 12),
+            session_nonce: get_u64(input, 16),
+            request_id: get_u64(input, 24),
+            context_id: get_u64(input, 32),
+            generation: get_u64(input, 40),
+        };
+        header.validate_p2p_v2()?;
+        Ok(header)
+    }
+
     fn validate(&self) -> Result<(), ProtocolError> {
         if self.protocol_major != PROTOCOL_MAJOR {
             return Err(ProtocolError::IncompatibleMajor(self.protocol_major));
         }
         if self.protocol_minor > PROTOCOL_MINOR {
+            return Err(ProtocolError::UnsupportedMinor(self.protocol_minor));
+        }
+        if self.flags != 0 {
+            return Err(ProtocolError::UnknownFlags(self.flags));
+        }
+        validate_payload_len(
+            usize::try_from(self.payload_len)
+                .map_err(|_| ProtocolError::PayloadTooLarge(usize::MAX))?,
+        )
+    }
+
+    fn validate_p2p_v2(&self) -> Result<(), ProtocolError> {
+        if self.protocol_major != P2P_QUIC_PROTOCOL_MAJOR {
+            return Err(ProtocolError::IncompatibleMajor(self.protocol_major));
+        }
+        if self.protocol_minor != P2P_QUIC_PROTOCOL_MINOR {
             return Err(ProtocolError::UnsupportedMinor(self.protocol_minor));
         }
         if self.flags != 0 {
@@ -386,6 +475,25 @@ impl Frame {
         Ok(Self { header, payload })
     }
 
+    pub fn new_p2p_v2(
+        kind: MessageKind,
+        payload: Vec<u8>,
+        session_nonce: u64,
+        request_id: u64,
+        context_id: u64,
+        generation: u64,
+    ) -> Result<Self, ProtocolError> {
+        let header = FrameHeader::new_p2p_v2(
+            kind,
+            payload.len(),
+            session_nonce,
+            request_id,
+            context_id,
+            generation,
+        )?;
+        Ok(Self { header, payload })
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
         if usize::try_from(self.header.payload_len).ok() != Some(self.payload.len()) {
             return Err(ProtocolError::PayloadLengthMismatch {
@@ -398,6 +506,62 @@ impl Frame {
         output.extend_from_slice(&header);
         output.extend_from_slice(&self.payload);
         Ok(output)
+    }
+
+    pub fn encode_p2p_v2(&self) -> Result<Vec<u8>, ProtocolError> {
+        if usize::try_from(self.header.payload_len).ok() != Some(self.payload.len()) {
+            return Err(ProtocolError::PayloadLengthMismatch {
+                declared: self.header.payload_len,
+                actual: self.payload.len(),
+            });
+        }
+        let header = self.header.encode_p2p_v2()?;
+        let mut output = Vec::with_capacity(HEADER_BYTES + self.payload.len());
+        output.extend_from_slice(&header);
+        output.extend_from_slice(&self.payload);
+        Ok(output)
+    }
+
+    pub fn decode_p2p_v2(input: &[u8]) -> Result<Self, ProtocolError> {
+        let header = FrameHeader::decode_p2p_v2(input)?;
+        let payload = input[HEADER_BYTES..].to_vec();
+        if usize::try_from(header.payload_len).ok() != Some(payload.len()) {
+            return Err(ProtocolError::PayloadLengthMismatch {
+                declared: header.payload_len,
+                actual: payload.len(),
+            });
+        }
+        Ok(Self { header, payload })
+    }
+}
+
+/// 4-byte Little-Endian payload for `MessageKind::Cancel` (`14`) on P2P QUIC datagrams.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CancelPayload {
+    pub canceled_request_kind: u16,
+    pub reason_code: u16,
+}
+
+impl CancelPayload {
+    #[must_use]
+    pub fn encode(&self) -> [u8; CANCEL_PAYLOAD_BYTES] {
+        let mut out = [0_u8; CANCEL_PAYLOAD_BYTES];
+        put_u16(&mut out, 0, self.canceled_request_kind);
+        put_u16(&mut out, 2, self.reason_code);
+        out
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self, ProtocolError> {
+        if input.len() != CANCEL_PAYLOAD_BYTES {
+            return Err(ProtocolError::PayloadLengthMismatch {
+                declared: CANCEL_PAYLOAD_BYTES as u32,
+                actual: input.len(),
+            });
+        }
+        Ok(Self {
+            canceled_request_kind: get_u16(input, 0),
+            reason_code: get_u16(input, 2),
+        })
     }
 }
 
@@ -3667,5 +3831,61 @@ mod tests {
         };
         let bytes = req.encode().expect("rmb slash decode request encodes");
         assert_eq!(DecodeRequestPayload::decode(&bytes), Ok(req));
+    }
+
+    #[test]
+    fn golden_5_p2p_v2_frame_header_and_cancel_payload_strict_isolation() {
+        let cancel = CancelPayload {
+            canceled_request_kind: MessageKind::RankRequest as u16,
+            reason_code: CANCEL_REASON_SUPERSEDED,
+        };
+        let cancel_bytes = cancel.encode();
+        assert_eq!(cancel_bytes, [10, 0, 1, 0]);
+        assert_eq!(CancelPayload::decode(&cancel_bytes), Ok(cancel));
+        assert!(CancelPayload::decode(&cancel_bytes[..3]).is_err());
+
+        let frame = Frame::new_p2p_v2(
+            MessageKind::Cancel,
+            cancel_bytes.to_vec(),
+            11,
+            22,
+            33,
+            44,
+        )
+        .expect("p2p v2 frame");
+        let encoded = frame.encode_p2p_v2().expect("encode p2p v2");
+        assert_eq!(
+            &encoded[0..8],
+            &[0x43, 0x4e, 0x49, 0x50, 0x02, 0x00, 0x00, 0x00]
+        );
+        let decoded = Frame::decode_p2p_v2(&encoded).expect("decode p2p v2");
+        assert_eq!(decoded, frame);
+
+        // Local Named Pipe (1, 13) frame fed into decode_p2p_v2 MUST fail with IncompatibleMajor(1).
+        let local_frame = Frame::new(MessageKind::RankRequest, vec![1, 2, 3], 1, 2, 3, 4)
+            .expect("local frame");
+        let local_bytes = local_frame.encode().expect("encode local");
+        assert_eq!(
+            FrameHeader::decode_p2p_v2(&local_bytes),
+            Err(ProtocolError::IncompatibleMajor(1))
+        );
+        assert_eq!(
+            Frame::decode_p2p_v2(&local_bytes),
+            Err(ProtocolError::IncompatibleMajor(1))
+        );
+
+        // P2P v2 (2, 0) frame fed into local Named Pipe decode MUST fail with IncompatibleMajor(2).
+        assert_eq!(
+            FrameHeader::decode(&encoded),
+            Err(ProtocolError::IncompatibleMajor(2))
+        );
+
+        // Non-zero minor (2, 1) MUST be rejected strictly by decode_p2p_v2.
+        let mut bad_minor = encoded.clone();
+        bad_minor[6] = 1;
+        assert_eq!(
+            FrameHeader::decode_p2p_v2(&bad_minor),
+            Err(ProtocolError::UnsupportedMinor(1))
+        );
     }
 }

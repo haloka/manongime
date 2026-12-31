@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -13,13 +13,13 @@ use ime_engine::{
     EngineRequest, EngineWeights, T9EngineRequest, rank_and_format, rank_t9_candidates,
 };
 use ime_ipc_protocol::{
-    Frame, FrameHeader, HEADER_BYTES, MAX_NEXT_WORD_CANDIDATE_CHARS, MAX_NEXT_WORD_CANDIDATES,
-    MAX_NEXT_WORD_CONTEXT_CHARS, MAX_NEXT_WORD_CONTEXT_UTF8_BYTES, MAX_NEXT_WORD_DEADLINE_MS,
-    MAX_NEXT_WORD_PREV_CHARS, MAX_RANK_CANDIDATE_CHARS, MAX_RANK_CANDIDATES,
-    MAX_RANK_CONTEXT_CHARS, MAX_RANK_CONTEXT_UTF8_BYTES, MAX_RANK_DEADLINE_MS,
-    MAX_RANK_PINYIN_BYTES, MAX_RANK_SYLLABLES, MessageKind, NextWordCandidatePayload,
-    NextWordRequestPayload, NextWordResponsePayload, RankCandidatePayload, RankRequestPayload,
-    RankResponsePayload,
+    CancelPayload, Frame, FrameHeader, HEADER_BYTES, MAX_NEXT_WORD_CANDIDATE_CHARS,
+    MAX_NEXT_WORD_CANDIDATES, MAX_NEXT_WORD_CONTEXT_CHARS, MAX_NEXT_WORD_CONTEXT_UTF8_BYTES,
+    MAX_NEXT_WORD_DEADLINE_MS, MAX_NEXT_WORD_PREV_CHARS, MAX_RANK_CANDIDATE_CHARS,
+    MAX_RANK_CANDIDATES, MAX_RANK_CONTEXT_CHARS, MAX_RANK_CONTEXT_UTF8_BYTES,
+    MAX_RANK_DEADLINE_MS, MAX_RANK_PINYIN_BYTES, MAX_RANK_SYLLABLES, MessageKind,
+    NextWordCandidatePayload, NextWordRequestPayload, NextWordResponsePayload,
+    RankCandidatePayload, RankRequestPayload, RankResponsePayload,
 };
 use ime_lexicon::hybrid_lm::{HybridLanguageModel, HybridLmBuildInput, encode_hybrid_lm};
 use ime_lexicon::{
@@ -37,30 +37,60 @@ use ime_p2p_quic::selection::{
     fuse_remote_candidates,
 };
 use ime_p2p_quic::{
-    ApplyPeerDirOutcome, CLIPBOARD_ACK_KIND, CLIPBOARD_DISABLED_KIND, CLIPBOARD_LATEST_KIND,
-    CLIPBOARD_SYNC_KIND, CachedLanPeerAddrs, ClientKeySet, ClipboardSyncItemV1,
-    ClipboardSyncLatestReqV1, CloudOnlinePeer, ComputePeerProbe, DEFAULT_FALLBACK_RELAY_MAP_URL,
-    DEFAULT_HUB_BASE_URL, DEFAULT_STUN_PROBE_HOSTS, DEVICE_TOKEN_BYTES, DUAL_STUN_TOTAL_TIMEOUT_MS,
-    DeviceCredentialsBlob, DualStunResult, HubClient, HubLinkPollResult, HubLinkSession,
-    LAN_DISCOVERY_KEY_BYTES, MAX_CLIPBOARD_ENVELOPE_BYTES,
-    MAX_CLIPBOARD_TEXT_BYTES,
+    AdaptiveFecController, AppAlpnNamespace, ApplyPeerDirOutcome, CAP_CNUR_V3, CAP_MINISDR_IME_V1,
+    CAPS_HELLO_ACK_KIND, CAPS_HELLO_KIND, CLIPBOARD_ACK_KIND, CLIPBOARD_DISABLED_KIND,
+    CLIPBOARD_LATEST_KIND, CLIPBOARD_SYNC_KIND, CLOCK_SKEW_TOLERANCE_SECS,
+    CNIME_NET_PROTOCOL_VERSION,
+    CNIME_PROTOCOL_MISMATCH_CODE, CNUR_DEFAULT_IDLE_TIMEOUT, CachedLanPeerAddrs, ChannelKind,
+    ClientKeySet, ClipboardSyncItemV1, ClipboardSyncLatestReqV1, CloudOnlinePeer,
+    CnurSessionCredentials, CnurUdpRelayClient, CnurV3ClientConfig, CnurV3RelayClientHandle,
+    ComputePeerProbe, CryptoProfileId, DEFAULT_FALLBACK_RELAY_MAP_URL, DEFAULT_HUB_BASE_URL,
+    DEFAULT_STUN_PROBE_HOSTS, DEVICE_CREDENTIALS_VERSION, DEVICE_TOKEN_BYTES, DRAIN_MAX_MS,
+    DUAL_STUN_TOTAL_TIMEOUT_MS, DeviceCredentialsBlob, DirectFailReason, DualStunResult,
+    EpochAnchorResponseV1, FecGroupAssembler, FilteredLocalIps, HubClient, HubError,
+    HubLinkPollResult, HubLinkSession, ImeBurstInnerHeaderV1, ImeCapsHelloWireV1,
+    ImeClipboardTombstoneGuard, ImeSubkeyBindWireV1, LAN_DISCOVERY_KEY_BYTES, LifecycleMode,
+    LocalNicDescriptor, MAX_CLIPBOARD_ENVELOPE_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
     MAX_DATAGRAM_FRAME_BYTES, MAX_PAIRING_ENVELOPE_BYTES, MAX_PRFLX_CANDIDATES,
-    MAX_PROBE_ENVELOPE_BYTES, MLDSA87_PUBKEY_BYTES, MLDSA87_SEED_BYTES, MlDsa87Identity, NatType,
-    P2pClient, P2pConnection, P2pRecvStream, P2pStunMuxHandle, PairAckV2, PairRequestV2,
-    PlatformKind, PreparedRelayOpen, QrPairingTicket, RELAY_READY_TIMEOUT, RelayError,
-    RelayNodeClient, RelayWsConn, SHA384_BYTES, ServerTrustState, SignedEnvelope, SyncEnvelope,
-    TransportError, TrustPolicy, TrustedPeer, VerifiedRelayMap, apply_verified_peer_directory,
-    apply_verified_relay_map, compute_pair_request_proof, decode_mdns_secret_b64, decode_proof_b64,
-    default_lan_probe_destinations, derive_sas_code, encode_hex, encode_proof_b64,
-    export_pairing_ekm, extract_peer_mldsa87_pubkey, fetch_signed_relay_map_url,
-    format_sas_grouped, format_uuid, generate_device_id, is_dev_loopback_hub_url,
-    is_virtual_relay_addr, is_virtual_relay_ip, load_active_relay_map, match_mdns_tag16,
-    open_relay_reusable_async, parse_uuid_bytes, probe_lan_peers, probe_peer_rtt,
-    read_envelope_frame, recv_cnip_datagram, resolve_stun_addrs_v4_only, sanitize_device_name,
-    select_best_compute_peer, send_cnip_datagram, sha384_bytes, spawn_relay_bridge,
-    verify_pair_ack_proof, write_envelope_frame, write_envelope_frame_with_limit,
+    MAX_PROBE_ENVELOPE_BYTES, MAX_RETRY_AFTER_SECS, MAX_SDR_IME_BURST_CNIP_BYTES,
+    MLDSA87_PUBKEY_BYTES, MLDSA87_SEED_BYTES, MlDsa87Identity, NODE_PROTO_MISMATCH_COOLDOWN,
+    NatType, PAIR_ACK_KIND, PAIR_REQUEST_KIND, P2pClient, P2pConnection, P2pRecvStream,
+    P2pStunMuxHandle, PairAckV3, PairRequestV3, PairedPeerRecord, PairingError,
+    PairingQrVersionCheck, PATH_PROMOTE_ACK_KIND, PATH_PROMOTE_KIND, PathCandidate, PathInput,
+    PathKind, PathOrchestrator, PathOutput, PathPromoteAckV2, PathPromoteV2, PathRedundancyMode,
+    PeerSessionStorePool,
+    PlatformKind, PreparedRelayOpen, PROBE_PING_KIND, PROBE_PONG_KIND, ProbePingV1, ProbePongV1,
+    QrPairingTicket, MAX_PATH_PROMOTE_ENVELOPE_BYTES, compute_cnur_v3_initial_rtt,
+    RANK_BISTREAM_ACK_KIND, RANK_BISTREAM_PUSH_KIND, RANK_BISTREAM_REQ_KIND, RELAY_READY_TIMEOUT,
+    RelayError, RelayNodeClient, RelayTransportKind, RelayWsConn, RevokedEd25519TombstoneWire,
+    SHA384_BYTES, SUBKEY_BIND_ACK_KIND, SUBKEY_BIND_REQ_KIND, SdrAppFrameHeaderV1,
+    SdrControlBiStreamFrame, SdrWireMode, ServerTrustState, SignedEnvelope,
+    SmallBurstFecSender, SyncEnvelope, TransportError, TransportProfile, TrustPolicy, TrustedPeer,
+    UDP_RELAY_BLOCK_FALLBACK_MS, VerifiedRelayMap, VerifiedSdrRelayMapV3,
+    apply_verified_peer_directory, apply_verified_relay_map, build_cnur_v3_credentials,
+    compute_pair_request_proof, decode_ime_burst_wire, decode_mdns_secret_b64, decode_proof_b64,
+    decode_strict_b64url, default_lan_probe_destinations, derive_sas_code, encode_b64url,
+    encode_hex, encode_ime_burst_message, encode_proof_b64, export_pairing_ekm,
+    extract_peer_mldsa87_pubkey, fetch_signed_relay_map_url, filter_and_rank_local_interfaces,
+    format_sas_grouped, format_uuid, generate_device_id,
+    inspect_pairing_qr_version as core_inspect_pairing_qr_version, is_cgnat_100_64_ipv4,
+    is_compatible_mdns_txt, is_dev_loopback_hub_url, is_hybrid_subkey_rejection_error,
+    is_overlay_candidate_ip, is_tailscale_ipv6, is_virtual_relay_addr, is_virtual_relay_ip,
+    load_active_relay_map, load_cached_sdr_relay_map_v3,
+    local_net_protocol_version as core_local_net_protocol_version, local_sdr_capabilities,
+    match_mdns_tag16, open_relay_reusable_async, open_relay_reusable_with_transport_async,
+    parse_uuid_bytes, probe_lan_peers, probe_peer_rtt, read_envelope_frame, read_sdr_control_frame,
+    read_sdr_stream_preamble, recv_cnip_datagram, resolve_stun_addrs_v4_only,
+    resolve_udp_relay_addr, sanitize_caps, sanitize_device_name, select_best_compute_peer,
+    send_cnip_datagram, send_path_promote_v2, sha384_bytes, spawn_cnur_v3_relay_client,
+    spawn_relay_bridge, spawn_udp_relay_bridge, verify_pair_ack_proof, write_envelope_frame,
+    write_envelope_frame_with_limit, write_sdr_control_envelope, write_sdr_epoch_response,
+    write_sdr_stream_preamble,
 };
-use ime_user_data::{LearningOutcome, TermOrigin, UserData};
+use ime_user_data::{
+    LearningOutcome, MAX_SYNC_CHUNKS_PER_ROUND, PeerSyncWatermarkV2,
+    SYNC_WATERMARKS_V2_FILENAME, SyncWatermarksV2, TermOrigin, UserData,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -162,6 +192,15 @@ pub struct NextWordCandidateFfi {
     pub text: String,
     pub from_personal: bool,
     pub from_pc: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LocalNetworkInterfaceFfi {
+    pub name: String,
+    /// Must be `true` ONLY when OS explicitly marks the interface as VPN/TUN
+    /// (e.g. Android `NetworkCapabilities.TRANSPORT_VPN`), enforcing strict `TUN AND` Overlay.
+    pub is_vpn_or_tun: bool,
+    pub ip_addrs: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -459,6 +498,17 @@ pub fn unlink_hub_account_if_token_sha384_matches(
     Ok(Some(updated))
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct BoundEd25519SubkeyDelta {
+    canonical_fp_sha384: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ed25519_pubkey: Option<[u8; 32]>,
+    #[serde(default)]
+    clear_ed25519_pubkey: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    peer_caps: Vec<String>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct HubCredentialsUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -491,6 +541,20 @@ struct HubCredentialsUpdate {
     authenticated_lan_addr: Option<([u8; 16], String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     authenticated_lan_addrs: Vec<([u8; 16], String)>,
+    /// Multi-peer Ed25519 subkey & capability updates (`190 §3.4`, `R2-P0-04`): Vec-accumulated
+    /// so sequential updates to distinct peers never overwrite each other before Kotlin drains.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bound_ed25519_subkeys: Vec<BoundEd25519SubkeyDelta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    revoked_ed25519_tombstones: Vec<RevokedEd25519TombstoneWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sdr_relay_map_v3: Option<sdr_wire::SdrRelayMapV3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sdr_relay_map_v3_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sdr_relay_map_v3_sha384: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sdr_relay_map_v3_hub_url: Option<String>,
 }
 
 impl HubCredentialsUpdate {
@@ -530,6 +594,50 @@ impl HubCredentialsUpdate {
                 self.relay_map_envelope = Some(env.clone());
                 self.relay_map_seq = Some(new_seq);
                 self.relay_map_sha384 = incoming.relay_map_sha384.clone();
+            }
+        }
+        if let (Some(v3_map), Some(new_v3_seq)) =
+            (&incoming.sdr_relay_map_v3, incoming.sdr_relay_map_v3_seq)
+        {
+            if self.sdr_relay_map_v3_seq.is_none_or(|cur| new_v3_seq >= cur) {
+                self.sdr_relay_map_v3 = Some(v3_map.clone());
+                self.sdr_relay_map_v3_seq = Some(new_v3_seq);
+                self.sdr_relay_map_v3_sha384 = incoming.sdr_relay_map_v3_sha384.clone();
+                self.sdr_relay_map_v3_hub_url = incoming.sdr_relay_map_v3_hub_url.clone();
+            }
+        }
+        for delta in &incoming.bound_ed25519_subkeys {
+            if let Some(existing) = self
+                .bound_ed25519_subkeys
+                .iter_mut()
+                .find(|d| d.canonical_fp_sha384 == delta.canonical_fp_sha384)
+            {
+                if delta.clear_ed25519_pubkey {
+                    existing.ed25519_pubkey = None;
+                    existing.clear_ed25519_pubkey = true;
+                } else if delta.ed25519_pubkey.is_some() {
+                    existing.ed25519_pubkey = delta.ed25519_pubkey;
+                    existing.clear_ed25519_pubkey = false;
+                }
+                if !delta.peer_caps.is_empty() {
+                    existing.peer_caps = delta.peer_caps.clone();
+                }
+            } else {
+                if self.bound_ed25519_subkeys.len() >= 32 {
+                    self.bound_ed25519_subkeys.remove(0);
+                }
+                self.bound_ed25519_subkeys.push(delta.clone());
+            }
+        }
+        for tomb in &incoming.revoked_ed25519_tombstones {
+            if !self.revoked_ed25519_tombstones.iter().any(|t| {
+                t.ed25519_pubkey == tomb.ed25519_pubkey
+                    && t.owner_pubkey_sha384 == tomb.owner_pubkey_sha384
+            }) {
+                if self.revoked_ed25519_tombstones.len() >= 64 {
+                    self.revoked_ed25519_tombstones.remove(0);
+                }
+                self.revoked_ed25519_tombstones.push(tomb.clone());
             }
         }
         let mut push_lan = |pair: ([u8; 16], String)| {
@@ -667,10 +775,45 @@ pub fn merge_hub_credentials_update(
                         }
                         let mut tp = p.clone();
                         tp.hub_only = true;
+                        // Preserve locally bound Ed25519 subkey / peer_caps / force_cnsa2_strict
+                        // across Hub directory refreshes (`190 §3.4`).
+                        if let Some(prev) = blob
+                            .trusted_peers
+                            .iter()
+                            .find(|old| old.pubkey_sha384 == tp.pubkey_sha384)
+                        {
+                            if tp.ed25519_pubkey.is_none() {
+                                tp.ed25519_pubkey = prev.ed25519_pubkey;
+                            }
+                            if tp.peer_caps.is_empty() {
+                                tp.peer_caps = prev.peer_caps.clone();
+                            }
+                            tp.force_cnsa2_strict =
+                                tp.force_cnsa2_strict || prev.force_cnsa2_strict;
+                        }
                         next_peers.push(tp);
                     }
                     if next_peers != blob.trusted_peers {
+                        // Record scoped Ed25519 tombstones for any `hub_only` peers evicted by
+                        // this `PeerDirectory` update (`190 §3.4`, `CA-P1-02`).
+                        let evicted_ed25519: Vec<([u8; 32], Vec<u8>)> = blob
+                            .trusted_peers
+                            .iter()
+                            .filter(|old| {
+                                old.hub_only
+                                    && !next_peers
+                                        .iter()
+                                        .any(|n| n.pubkey_sha384 == old.pubkey_sha384)
+                            })
+                            .filter_map(|old| {
+                                old.ed25519_pubkey
+                                    .map(|ed_pk| (ed_pk, old.pubkey_sha384.clone()))
+                            })
+                            .collect();
                         blob.trusted_peers = next_peers;
+                        for (ed_pk, owner_sha) in evicted_ed25519 {
+                            blob.record_revoked_ed25519_tombstone(ed_pk, &owner_sha);
+                        }
                         let valid_ids: HashSet<[u8; 16]> =
                             blob.trusted_peers.iter().map(|p| p.device_id).collect();
                         blob.cached_lan_addrs
@@ -704,6 +847,72 @@ pub fn merge_hub_credentials_update(
             blob.relay_map_envelope = Some(env.clone());
             blob.relay_map_seq = new_seq;
             blob.relay_map_sha384 = upd.relay_map_sha384.clone();
+            changed = true;
+        }
+    }
+
+    if let (Some(v3_map), Some(new_v3_seq)) = (&upd.sdr_relay_map_v3, upd.sdr_relay_map_v3_seq) {
+        let new_v3_seq_i64 = i64::try_from(new_v3_seq).unwrap_or(i64::MAX);
+        let same_hub = blob.sdr_relay_map_v3_hub_url == upd.sdr_relay_map_v3_hub_url;
+        if !same_hub
+            || new_v3_seq_i64 > blob.sdr_relay_map_v3_seq
+            || (blob.sdr_relay_map_v3.is_none() && new_v3_seq_i64 >= blob.sdr_relay_map_v3_seq)
+        {
+            blob.sdr_relay_map_v3 = Some(v3_map.clone());
+            blob.sdr_relay_map_v3_seq = new_v3_seq_i64;
+            blob.sdr_relay_map_v3_sha384 = upd.sdr_relay_map_v3_sha384.clone();
+            blob.sdr_relay_map_v3_hub_url = upd.sdr_relay_map_v3_hub_url.clone();
+            changed = true;
+        }
+    }
+
+    // Apply Ed25519 subkey & capability deltas OUTSIDE `if token_ok` so pure QR-paired peers
+    // (where `device_token == None`) persist in-band subkey bindings cleanly (`190 §3.4`, `R2-P0-04`).
+    for tomb in &upd.revoked_ed25519_tombstones {
+        if tomb.owner_pubkey_sha384.len() == SHA384_BYTES {
+            let before = blob.revoked_ed25519_tombstones.len();
+            blob.record_revoked_ed25519_tombstone(tomb.ed25519_pubkey, &tomb.owner_pubkey_sha384);
+            if blob.revoked_ed25519_tombstones.len() != before {
+                changed = true;
+            }
+        }
+    }
+    for delta in &upd.bound_ed25519_subkeys {
+        if delta.canonical_fp_sha384.len() != SHA384_BYTES {
+            continue;
+        }
+        let target_idx = blob.trusted_peers.iter().position(|p| {
+            p.pubkey_sha384 == delta.canonical_fp_sha384
+                && p.device_id != blob.device_id
+                && p.validate().is_ok()
+                && !blob.is_peer_revoked(&p.device_id, &p.pubkey_sha384)
+        });
+        let Some(idx) = target_idx else {
+            continue;
+        };
+        if delta.clear_ed25519_pubkey {
+            if blob.trusted_peers[idx].ed25519_pubkey.take().is_some() {
+                changed = true;
+            }
+        } else if let Some(ed_pk) = delta.ed25519_pubkey {
+            let tombstoned_by_other = blob.revoked_ed25519_tombstones.iter().any(|t| {
+                t.ed25519_pubkey == ed_pk
+                    && t.owner_pubkey_sha384 != delta.canonical_fp_sha384
+            });
+            let bound_by_other = blob.trusted_peers.iter().enumerate().any(|(i, p)| {
+                i != idx && p.ed25519_pubkey.is_some_and(|k| k == ed_pk)
+            });
+            if !tombstoned_by_other
+                && !bound_by_other
+                && blob.trusted_peers[idx].ed25519_pubkey != Some(ed_pk)
+            {
+                blob.trusted_peers[idx].ed25519_pubkey = Some(ed_pk);
+                changed = true;
+            }
+        }
+        let clean_caps = sanitize_caps(delta.peer_caps.clone());
+        if !clean_caps.is_empty() && blob.trusted_peers[idx].peer_caps != clean_caps {
+            blob.trusted_peers[idx].peer_caps = clean_caps;
             changed = true;
         }
     }
@@ -856,15 +1065,74 @@ pub fn remove_trusted_peer(
             } else {
                 p.pubkey_sha384.clone()
             };
-            removed_entries.push((p.device_id, sha));
+            removed_entries.push((p.device_id, sha, p.ed25519_pubkey));
         }
         !matches
     });
-    for (id, sha) in removed_entries {
+    for (id, sha, ed_pk_opt) in removed_entries {
         blob.record_revoked_peer(id, &sha);
+        if let Some(ed_pk) = ed_pk_opt {
+            blob.record_revoked_ed25519_tombstone(ed_pk, &sha);
+        }
     }
     blob.to_json_bytes()
         .map_err(|e| FfiError::Engine(e.to_string()))
+}
+
+/// Zero-packet pre-pairing QR/URI protocol version check outcome exposed via UniFFI.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPairingQrVersionStatus {
+    CompatibleV2,
+    RemoteTooOld { local_pv: u16, remote_pv: Option<u16> },
+    LocalTooOld { local_pv: u16, remote_pv: u16 },
+    Malformed { reason: String },
+}
+
+/// Returns the local binary's authoritative network protocol version (`2`).
+#[uniffi::export]
+pub fn local_net_protocol_version() -> u16 {
+    core_local_net_protocol_version()
+}
+
+/// Performs zero-packet two-stage version and closed-set validation on a pairing QR or pasted URI.
+#[uniffi::export]
+pub fn inspect_pairing_qr_version(uri: String) -> FfiPairingQrVersionStatus {
+    match core_inspect_pairing_qr_version(&uri) {
+        PairingQrVersionCheck::CompatibleV2 => FfiPairingQrVersionStatus::CompatibleV2,
+        PairingQrVersionCheck::RemoteTooOld {
+            local_pv,
+            remote_pv,
+        } => FfiPairingQrVersionStatus::RemoteTooOld {
+            local_pv,
+            remote_pv,
+        },
+        PairingQrVersionCheck::LocalTooOld {
+            local_pv,
+            remote_pv,
+        } => FfiPairingQrVersionStatus::LocalTooOld {
+            local_pv,
+            remote_pv,
+        },
+        PairingQrVersionCheck::Malformed { reason } => {
+            FfiPairingQrVersionStatus::Malformed { reason }
+        }
+    }
+}
+
+/// Validates mDNS TXT `v=3` & `pv=2` before matching `tag16` against v2 trusted peers.
+/// Incompatible broadcasts are silently ignored with zero state mutation.
+#[uniffi::export]
+pub fn match_mdns_peer_tag_v2(
+    mut credentials_json: Vec<u8>,
+    txt_v: Option<String>,
+    txt_pv: Option<String>,
+    tag16: String,
+) -> Option<String> {
+    if !is_compatible_mdns_txt(txt_v.as_deref(), txt_pv.as_deref()) {
+        credentials_json.zeroize();
+        return None;
+    }
+    match_mdns_peer_tag(credentials_json, tag16)
 }
 
 #[uniffi::export]
@@ -924,7 +1192,29 @@ pub fn connect_pairing_qr(
 ) -> Result<Arc<PairingPendingSession>, FfiError> {
     let clean_name =
         sanitize_device_name(&local_device_name).map_err(|e| FfiError::Engine(e.to_string()))?;
-    let ticket = QrPairingTicket::from_uri(&uri).map_err(|e| FfiError::Engine(e.to_string()))?;
+    let ticket = QrPairingTicket::from_uri(&uri).map_err(|e| match e {
+        PairingError::RemoteTooOld { local, remote } => {
+            local_credentials_json.zeroize();
+            match remote {
+                Some(r) => FfiError::Engine(format!(
+                    "电脑端码农输入法协议版本过旧（本机 v{local}，对端 v{r}），请先将电脑端升级至最新版本后重新生成二维码。"
+                )),
+                None => FfiError::Engine(format!(
+                    "电脑端码农输入法协议版本过旧（本机 v{local}），请先将电脑端升级至最新版本后重新生成二维码。"
+                )),
+            }
+        }
+        PairingError::LocalTooOld { local, remote } => {
+            local_credentials_json.zeroize();
+            FfiError::Engine(format!(
+                "当前手机端码农输入法协议版本过旧（本机 v{local}，对端 v{remote}），请先将手机端升级至最新版本后再扫码配对。"
+            ))
+        }
+        other => {
+            local_credentials_json.zeroize();
+            FfiError::Engine(other.to_string())
+        }
+    })?;
     let blob_res = DeviceCredentialsBlob::from_json_bytes(&local_credentials_json);
     local_credentials_json.zeroize();
     let blob = blob_res.map_err(|e| FfiError::Engine(format!("invalid credentials json: {e}")))?;
@@ -959,7 +1249,12 @@ pub fn connect_pairing_qr(
         let conn = tokio::time::timeout(Duration::from_secs(5), client.connect(ticket.addr))
             .await
             .map_err(|_| FfiError::Engine("连接电脑超时（5 秒），请确认双方处于同一局域网。".to_owned()))?
-            .map_err(|e| FfiError::Engine(format!("连接电脑失败：{e}")))?;
+            .map_err(|e| match e {
+                TransportError::ProtocolVersionMismatch { local, .. } => FfiError::Engine(format!(
+                    "双端网络协议版本不匹配（本机 v{local}），请确保手机端与电脑端均已升级到最新 v{local} 版本后重试。"
+                )),
+                other => FfiError::Engine(format!("连接电脑失败：{other}")),
+            })?;
         let pc_pubkey = learned_pk
             .lock()
             .ok()
@@ -971,7 +1266,8 @@ pub fn connect_pairing_qr(
         let sas_grouped = format_sas_grouped(&sas_raw);
         let proof =
             compute_pair_request_proof(&ticket.nonce, &ekm, &mobile_fp48, &ticket.fingerprint_sha384);
-        let req = PairRequestV2 {
+        let req = PairRequestV3 {
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
             device_id_hex: encode_hex(&blob.device_id),
             device_name: clean_name,
             platform: PlatformKind::Android,
@@ -985,8 +1281,8 @@ pub fn connect_pairing_qr(
         write_envelope_frame(
             &mut send,
             &SyncEnvelope {
-                kind: "pair.request.v2".to_owned(),
-                revision: 2,
+                kind: PAIR_REQUEST_KIND.to_owned(),
+                revision: 3,
                 body,
             },
         )
@@ -1073,13 +1369,25 @@ impl PairingPendingSession {
             if cancelled.load(Ordering::Acquire) {
                 return Err(FfiError::Engine("配对已取消".to_owned()));
             }
-            if env.kind != "pair.ack.v2" {
+            if env.kind != PAIR_ACK_KIND {
                 return Err(FfiError::Engine("收到未知的配对响应类型".to_owned()));
             }
-            let ack: PairAckV2 =
+            let ack: PairAckV3 =
                 serde_json::from_str(&env.body).map_err(|e| FfiError::Engine(e.to_string()))?;
             if !ack.accepted {
+                if ack.reason.as_deref() == Some(CNIME_PROTOCOL_MISMATCH_CODE) {
+                    return Err(FfiError::Engine(format!(
+                        "双端协议版本不匹配（本机 v{}，电脑端 v{}），请升级至最新版本后重试。",
+                        CNIME_NET_PROTOCOL_VERSION, ack.protocol_version
+                    )));
+                }
                 return Err(FfiError::Engine("电脑端拒绝或取消了配对请求".to_owned()));
+            }
+            if ack.protocol_version != CNIME_NET_PROTOCOL_VERSION {
+                return Err(FfiError::Engine(format!(
+                    "电脑端协议版本不兼容（本机 v{}，电脑端 v{}）。",
+                    CNIME_NET_PROTOCOL_VERSION, ack.protocol_version
+                )));
             }
             let ack_proof =
                 decode_proof_b64(&ack.ack_proof_b64).map_err(|e| FfiError::Engine(e.to_string()))?;
@@ -1110,6 +1418,10 @@ impl PairingPendingSession {
                 mldsa87_pubkey: inner.pc_pubkey.to_vec(),
                 mdns_secret,
                 hub_only: false,
+                protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                ed25519_pubkey: None,
+                peer_caps: Vec::new(),
+                force_cnsa2_strict: false,
             };
             inner.blob.unrevoke_peer(&pc_id, &inner.pc_fp48);
             inner
@@ -1158,12 +1470,32 @@ impl PairingPendingSession {
     }
 }
 
-#[derive(Default)]
 struct MobileUserDataState {
     data: UserData,
     local_node_id: Option<[u8; 8]>,
     dirty_seq: u64,
     saved_seq: u64,
+    snapshot_path: Option<PathBuf>,
+    watermarks_path: Option<PathBuf>,
+    watermarks: SyncWatermarksV2,
+    pending_watermark_commit: Option<(String, PeerSyncWatermarkV2, u64)>,
+}
+
+impl Default for MobileUserDataState {
+    fn default() -> Self {
+        let data = UserData::default();
+        let watermarks = SyncWatermarksV2::new(data.store_id_hex());
+        Self {
+            data,
+            local_node_id: None,
+            dirty_seq: 0,
+            saved_seq: 0,
+            snapshot_path: None,
+            watermarks_path: None,
+            watermarks,
+            pending_watermark_commit: None,
+        }
+    }
 }
 
 fn current_learning_time_bucket() -> u32 {
@@ -1744,7 +2076,13 @@ impl Stage1Assets {
 
 const MAX_SYNC_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 const SYNC_EXPORT_CHUNK_BYTES: usize = 1024 * 1024;
-const MAX_SYNC_CHUNKS_RECV: usize = 2_048;
+const MAX_SYNC_CHUNKS_RECV: usize = MAX_SYNC_CHUNKS_PER_ROUND;
+const MAX_SYNC_PAGINATION_ROUNDS: usize = 16;
+const SYNC_USERDATA_CHUNK_V3: &str = "sync.userdata.chunk.v3";
+const SYNC_USERDATA_DONE_V3: &str = "sync.userdata.done.v3";
+const SYNC_USERDATA_ACK_CHUNK_V3: &str = "sync.userdata.ack_chunk.v3";
+const SYNC_USERDATA_ACK_DONE_V3: &str = "sync.userdata.ack_done.v3";
+const SYNC_USERDATA_NEED_FULL_V3: &str = "sync.userdata.need_full.v3";
 const MAX_LUA_PROPOSAL_BYTES: usize = 64 * 1024;
 const P2P_COOLDOWN_BACKOFF_SECS: [u64; 4] = [5, 15, 30, 60];
 const HUB_PEERS_CACHE_SECS: u64 = 60;
@@ -1772,32 +2110,56 @@ const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const RELAY_WAIT_READY_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Serialize, Deserialize)]
-struct UserDataSyncChunkV2 {
-    since_bucket: u32,
+#[serde(deny_unknown_fields)]
+struct UserDataSyncChunkV3 {
     chunk_b64: String,
 }
 
 #[derive(Serialize, Deserialize)]
-struct UserDataSyncDoneV2 {
-    since_bucket: u32,
+#[serde(deny_unknown_fields)]
+struct UserDataSyncDoneV3 {
     chunk_count: u32,
+    since_seq: u64,
+    #[serde(default)]
+    expected_store_id_hex: Option<String>,
+    #[serde(default)]
+    expected_clear_epoch: Option<u64>,
+    #[serde(default)]
+    expected_clear_all_epoch: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct UserDataSyncAckChunkV2 {
+#[serde(deny_unknown_fields)]
+struct UserDataSyncAckChunkV3 {
     chunk_b64: String,
 }
 
 #[derive(Serialize, Deserialize)]
-struct UserDataSyncAckDoneV2 {
+#[serde(deny_unknown_fields)]
+struct UserDataSyncAckDoneV3 {
     changed: bool,
     chunk_count: u32,
+    store_id_hex: String,
+    clear_epoch: u64,
+    clear_all_epoch: u64,
+    batch_max_seq: u64,
+    has_more: bool,
 }
 
 #[derive(Serialize, Deserialize)]
-struct UserDataSyncResp {
-    changed: bool,
-    chunks_b64: Vec<String>,
+#[serde(deny_unknown_fields)]
+struct UserDataSyncNeedFullV3 {
+    store_id_hex: String,
+    clear_epoch: u64,
+    clear_all_epoch: u64,
+}
+
+enum CrdtSyncRoundReplyV3 {
+    Ack {
+        done: UserDataSyncAckDoneV3,
+        incoming_chunks_v2: Vec<Vec<u8>>,
+    },
+    NeedFull(UserDataSyncNeedFullV3),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1849,110 +2211,131 @@ async fn resolve_mobile_stun_addrs(
     resolve_stun_addrs_v4_only(&defaults).await
 }
 
-fn perform_crdt_sync_bi_stream(
+enum CrdtStreamAbort {
+    Timeout,
+    Cancelled,
+}
+
+fn perform_crdt_sync_bi_stream_v3(
     rt: &tokio::runtime::Runtime,
     conn: &P2pConnection,
+    wire_mode: SdrWireMode,
     chunks_b64: &[String],
-) -> Result<Result<(bool, Vec<Vec<u8>>), String>, ()> {
+    done_req: &UserDataSyncDoneV3,
+    cancel_rx: &mut tokio::sync::watch::Receiver<u64>,
+    start_cancel_gen: u64,
+    round_timeout: Duration,
+) -> Result<Result<CrdtSyncRoundReplyV3, String>, CrdtStreamAbort> {
     rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(15), async {
-            let (mut send, mut recv) = conn
-                .open_bi()
-                .await
-                .map_err(|e| format!("open sync stream: {e}"))?;
-            // Stream one CRDT chunk per envelope frame (<= 4 MiB) so arbitrarily large
-            // user data snapshots synchronize without hitting single-frame limits.
-            for chunk_b64 in chunks_b64 {
-                let body = serde_json::to_string(&UserDataSyncChunkV2 {
-                    since_bucket: 0,
-                    chunk_b64: chunk_b64.clone(),
-                })
-                .map_err(|e| format!("encode sync chunk: {e}"))?;
-                write_envelope_frame_with_limit(
+        tokio::select! {
+            biased;
+            _ = wait_cancel_gen(cancel_rx, start_cancel_gen) => Err(CrdtStreamAbort::Cancelled),
+            res = tokio::time::timeout(round_timeout, async {
+                let (mut send, mut recv) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| format!("open sync stream: {e}"))?;
+                let mut send_preamble_sent = false;
+                let mut recv_preamble_read = false;
+                // Stream one compressed `CNIMEUDZ` CRDT v3 chunk per envelope frame.
+                // Under `SdrNativeV1`, writes ONE 24B `0x04` preamble for the whole multi-turn stream.
+                for chunk_b64 in chunks_b64 {
+                    let body = serde_json::to_string(&UserDataSyncChunkV3 {
+                        chunk_b64: chunk_b64.clone(),
+                    })
+                    .map_err(|e| format!("encode sync chunk: {e}"))?;
+                    write_client_envelope(
+                        &mut send,
+                        wire_mode,
+                        ChannelKind::ControlBiStream,
+                        &mut send_preamble_sent,
+                        &SyncEnvelope {
+                            kind: SYNC_USERDATA_CHUNK_V3.to_owned(),
+                            revision: 3,
+                            body,
+                        },
+                        MAX_SYNC_ENVELOPE_BYTES,
+                    )
+                    .await
+                    .map_err(|e| format!("send sync chunk: {e}"))?;
+                }
+                let done_body = serde_json::to_string(done_req)
+                    .map_err(|e| format!("encode sync done: {e}"))?;
+                write_client_envelope(
                     &mut send,
+                    wire_mode,
+                    ChannelKind::ControlBiStream,
+                    &mut send_preamble_sent,
                     &SyncEnvelope {
-                        kind: "sync.userdata.chunk.v2".to_owned(),
-                        revision: 2,
-                        body,
+                        kind: SYNC_USERDATA_DONE_V3.to_owned(),
+                        revision: 3,
+                        body: done_body,
                     },
                     MAX_SYNC_ENVELOPE_BYTES,
                 )
                 .await
-                .map_err(|e| format!("send sync chunk: {e}"))?;
-            }
-            let done_body = serde_json::to_string(&UserDataSyncDoneV2 {
-                since_bucket: 0,
-                chunk_count: u32::try_from(chunks_b64.len()).unwrap_or(u32::MAX),
-            })
-            .map_err(|e| format!("encode sync done: {e}"))?;
-            write_envelope_frame_with_limit(
-                &mut send,
-                &SyncEnvelope {
-                    kind: "sync.userdata.done.v2".to_owned(),
-                    revision: 2,
-                    body: done_body,
-                },
-                MAX_SYNC_ENVELOPE_BYTES,
-            )
-            .await
-            .map_err(|e| format!("send sync done: {e}"))?;
-            send.finish()
-                .map_err(|e| format!("finish sync stream: {e}"))?;
+                .map_err(|e| format!("send sync done: {e}"))?;
+                send.finish()
+                    .map_err(|e| format!("finish sync stream: {e}"))?;
 
-            let mut incoming_raw: Vec<Vec<u8>> = Vec::new();
-            let mut total_incoming_bytes: usize = 0;
-            const MAX_INCOMING_SYNC_CHUNK_BYTES: usize = 2 * 1024 * 1024 + 64;
-            const MAX_INCOMING_SYNC_TOTAL_BYTES: usize = 32 * 1024 * 1024;
-            loop {
-                let env = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES)
+                let mut incoming_chunks_v2: Vec<Vec<u8>> = Vec::new();
+                let mut total_incoming_bytes: usize = 0;
+                const MAX_INCOMING_SYNC_CHUNK_BYTES: usize = 2 * 1024 * 1024 + 64;
+                const MAX_INCOMING_SYNC_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+                loop {
+                    let env = read_client_envelope(
+                        &mut recv,
+                        wire_mode,
+                        &mut recv_preamble_read,
+                        MAX_SYNC_ENVELOPE_BYTES,
+                    )
                     .await
                     .map_err(|e| format!("read sync ack: {e}"))?;
-                match env.kind.as_str() {
-                    "sync.userdata.ack_chunk.v2" => {
-                        if incoming_raw.len() >= MAX_SYNC_CHUNKS_RECV {
-                            return Err("too many incoming sync chunks".to_owned());
-                        }
-                        let item: UserDataSyncAckChunkV2 = serde_json::from_str(&env.body)
-                            .map_err(|e| format!("decode sync ack chunk: {e}"))?;
-                        let raw = BASE64_STD
-                            .decode(item.chunk_b64.trim())
-                            .map_err(|e| format!("decode ack chunk b64: {e}"))?;
-                        if raw.len() > MAX_INCOMING_SYNC_CHUNK_BYTES {
-                            return Err("incoming sync chunk exceeds limit".to_owned());
-                        }
-                        total_incoming_bytes = total_incoming_bytes.saturating_add(raw.len());
-                        if total_incoming_bytes > MAX_INCOMING_SYNC_TOTAL_BYTES {
-                            return Err("incoming sync stream exceeds total byte limit".to_owned());
-                        }
-                        incoming_raw.push(raw);
-                    }
-                    "sync.userdata.ack_done.v2" => {
-                        let done: UserDataSyncAckDoneV2 = serde_json::from_str(&env.body)
-                            .map_err(|e| format!("decode sync ack done: {e}"))?;
-                        if incoming_raw.len() != done.chunk_count as usize {
-                            return Err("incoming sync chunk count mismatch".to_owned());
-                        }
-                        return Ok((done.changed, incoming_raw));
-                    }
-                    "sync.userdata.ack.v1" => {
-                        let resp: UserDataSyncResp = serde_json::from_str(&env.body)
-                            .map_err(|e| format!("decode sync ack v1: {e}"))?;
-                        for b64 in &resp.chunks_b64 {
+                    match env.kind.as_str() {
+                        SYNC_USERDATA_ACK_CHUNK_V3 => {
+                            if incoming_chunks_v2.len() >= MAX_SYNC_CHUNKS_RECV {
+                                return Err("too many incoming sync chunks".to_owned());
+                            }
+                            let item: UserDataSyncAckChunkV3 = serde_json::from_str(&env.body)
+                                .map_err(|e| format!("decode sync ack chunk: {e}"))?;
                             let raw = BASE64_STD
-                                .decode(b64.trim())
-                                .map_err(|e| format!("decode chunk b64: {e}"))?;
-                            incoming_raw.push(raw);
+                                .decode(item.chunk_b64.trim())
+                                .map_err(|e| format!("decode ack chunk b64: {e}"))?;
+                            if raw.len() > MAX_INCOMING_SYNC_CHUNK_BYTES {
+                                return Err("incoming sync chunk exceeds limit".to_owned());
+                            }
+                            total_incoming_bytes = total_incoming_bytes.saturating_add(raw.len());
+                            if total_incoming_bytes > MAX_INCOMING_SYNC_TOTAL_BYTES {
+                                return Err("incoming sync stream exceeds total byte limit".to_owned());
+                            }
+                            incoming_chunks_v2.push(raw);
                         }
-                        return Ok((resp.changed, incoming_raw));
-                    }
-                    other => {
-                        return Err(format!("unexpected user data sync response: {other}"));
+                        SYNC_USERDATA_ACK_DONE_V3 => {
+                            let done: UserDataSyncAckDoneV3 = serde_json::from_str(&env.body)
+                                .map_err(|e| format!("decode sync ack done: {e}"))?;
+                            if incoming_chunks_v2.len() != done.chunk_count as usize {
+                                return Err("incoming sync chunk count mismatch".to_owned());
+                            }
+                            return Ok(CrdtSyncRoundReplyV3::Ack {
+                                done,
+                                incoming_chunks_v2,
+                            });
+                        }
+                        SYNC_USERDATA_NEED_FULL_V3 => {
+                            if !incoming_chunks_v2.is_empty() {
+                                return Err("unexpected need_full after ack chunks".to_owned());
+                            }
+                            let nf: UserDataSyncNeedFullV3 = serde_json::from_str(&env.body)
+                                .map_err(|e| format!("decode sync need_full: {e}"))?;
+                            return Ok(CrdtSyncRoundReplyV3::NeedFull(nf));
+                        }
+                        other => {
+                            return Err(format!("unexpected user data sync response: {other}"));
+                        }
                     }
                 }
-            }
-        })
-        .await
-        .map_err(|_| ())
+            }) => res.map_err(|_| CrdtStreamAbort::Timeout),
+        }
     })
 }
 
@@ -1974,10 +2357,21 @@ const MAX_INCOMING_CLIPBOARD_QUEUE: usize = 16;
 const MAX_DATAGRAM_WAITERS: usize = 16;
 static MOBILE_CLIP_ITEM_SEQ: AtomicU64 = AtomicU64::new(1);
 static DATAGRAM_WAITER_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_REMOTE_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
-type DatagramWaiterKey = (u8, u64);
-type DatagramWaiterMap =
-    Arc<Mutex<HashMap<DatagramWaiterKey, (u64, tokio::sync::oneshot::Sender<Frame>)>>>;
+enum DatagramWaitResult {
+    Frame(Frame),
+    Cancelled,
+}
+
+struct DatagramWaiterEntry {
+    expected_resp_kind: MessageKind,
+    expected_req_kind: MessageKind,
+    waiter_seq: u64,
+    tx: tokio::sync::oneshot::Sender<DatagramWaitResult>,
+}
+
+type DatagramWaiterMap = Arc<Mutex<HashMap<u64, DatagramWaiterEntry>>>;
 struct PreparedRemoteRankRequest {
     bytes: Vec<u8>,
     sent_base_scores: HashMap<usize, f32>,
@@ -2001,28 +2395,397 @@ enum DatagramOutcome {
     NotSentOrCancelled,
 }
 
+const CNUR_V3_STAGE1A_BIND_TIMEOUT_MS: u64 = 800;
+const CNUR_V3_STAGE1B_PEER_TIMEOUT_MS: u64 = 1_200;
+const CNUR_V3_BACKOFF_TTL: Duration = Duration::from_secs(10 * 60);
+const UDP_RELAY_BLOCKED_TTL: Duration = Duration::from_secs(5 * 60);
+const CRDT_BACKGROUND_GUARD_MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// Leaf-locked sensitive cutoff state (`190 §5.1`, `RT190-R2-02`):
+/// NEVER acquires `MobileImeSession::p2p`; guarantees lock-free instant teardown of every
+/// active/mid-dial QUIC connection, virtual relay slot, and relay pump without ever calling
+/// `Endpoint::close()`, keeping the UDP sockets immediately reusable on sensitive exit.
+#[derive(Default)]
+struct SensitiveCutoffInner {
+    epoch: u64,
+    sealed: bool,
+    next_reg_id: u64,
+    active_conns: HashMap<u64, P2pConnection>,
+    relay_muxes: Vec<P2pStunMuxHandle>,
+    relay_aborts: HashMap<u64, tokio::task::AbortHandle>,
+}
+
+#[derive(Clone, Default)]
+struct SensitiveCutoffHandle {
+    inner: Arc<Mutex<SensitiveCutoffInner>>,
+}
+
+struct CutoffConnGuard {
+    id: u64,
+    handle: SensitiveCutoffHandle,
+}
+
+impl Drop for CutoffConnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.handle.inner.lock() {
+            g.active_conns.remove(&self.id);
+        }
+    }
+}
+
+impl SensitiveCutoffHandle {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn current_epoch(&self) -> u64 {
+        self.inner.lock().map(|g| g.epoch).unwrap_or(0)
+    }
+
+    fn ensure_unsealed(&self, start_epoch: u64) -> Result<(), ()> {
+        let Ok(g) = self.inner.lock() else {
+            return Err(());
+        };
+        if g.sealed || g.epoch != start_epoch {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn replace_relay_muxes(&self, muxes: Vec<P2pStunMuxHandle>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.relay_muxes = muxes;
+        }
+    }
+
+    /// Registers a newly established QUIC connection atomically against `(start_epoch, sealed)`.
+    /// If `enter_sensitive()` fired while `connect_with().await` was in flight, closes `conn`
+    /// immediately with neutral `b"idle"` and returns `Err(())`.
+    fn register_connection(
+        &self,
+        start_epoch: u64,
+        conn: &P2pConnection,
+    ) -> Result<CutoffConnGuard, ()> {
+        let Ok(mut g) = self.inner.lock() else {
+            conn.close(0u32.into(), b"idle");
+            return Err(());
+        };
+        if g.sealed || g.epoch != start_epoch {
+            drop(g);
+            conn.close(0u32.into(), b"idle");
+            return Err(());
+        }
+        g.next_reg_id = g.next_reg_id.wrapping_add(1).max(1);
+        let id = g.next_reg_id;
+        g.active_conns.insert(id, conn.clone());
+        Ok(CutoffConnGuard {
+            id,
+            handle: self.clone(),
+        })
+    }
+
+    fn register_relay_abort(
+        &self,
+        start_epoch: u64,
+        abort: tokio::task::AbortHandle,
+    ) -> Option<u64> {
+        let Ok(mut g) = self.inner.lock() else {
+            abort.abort();
+            return None;
+        };
+        if g.sealed || g.epoch != start_epoch {
+            drop(g);
+            abort.abort();
+            return None;
+        }
+        g.next_reg_id = g.next_reg_id.wrapping_add(1).max(1);
+        let id = g.next_reg_id;
+        g.relay_aborts.insert(id, abort);
+        Some(id)
+    }
+
+    fn unregister_relay_abort(&self, id: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.relay_aborts.remove(&id);
+        }
+    }
+
+    /// Instant leaf-locked sensitive cutoff (`SAFE-001`): NEVER calls `Endpoint::close()`.
+    fn enter_sensitive(&self) -> u64 {
+        let (epoch, conns, muxes, aborts) = {
+            let Ok(mut g) = self.inner.lock() else {
+                return 0;
+            };
+            g.epoch = g.epoch.wrapping_add(1);
+            g.sealed = true;
+            let conns: Vec<P2pConnection> = g.active_conns.drain().map(|(_, c)| c).collect();
+            let muxes = g.relay_muxes.clone();
+            let aborts: Vec<tokio::task::AbortHandle> =
+                g.relay_aborts.drain().map(|(_, a)| a).collect();
+            (g.epoch, conns, muxes, aborts)
+        };
+        for conn in conns {
+            conn.close(0u32.into(), b"idle");
+        }
+        for mux in muxes {
+            mux.close_all_relay_slots();
+        }
+        for a in aborts {
+            a.abort();
+        }
+        epoch
+    }
+
+    fn exit_sensitive(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.sealed = false;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RankBiStreamPayloadV1 {
+    frame_b64: String,
+}
+
+struct PeerSdrClientSession {
+    fec_sender: SmallBurstFecSender,
+    adaptive_fec: AdaptiveFecController,
+    fec_assembler: FecGroupAssembler,
+    boot_epoch_id: u32,
+    session_origin: Instant,
+}
+
+impl PeerSdrClientSession {
+    fn new() -> Self {
+        Self {
+            fec_sender: SmallBurstFecSender::new(0),
+            adaptive_fec: AdaptiveFecController::default(),
+            fec_assembler: FecGroupAssembler::new(0),
+            boot_epoch_id: 0,
+            session_origin: Instant::now(),
+        }
+    }
+
+    fn purge_volatile(&mut self) {
+        self.fec_sender = SmallBurstFecSender::new(0);
+        self.fec_assembler.clear();
+        self.boot_epoch_id = 0;
+    }
+}
+
+fn select_dial_profile(
+    peer_ed25519: Option<[u8; 32]>,
+    peer_caps: &[String],
+    force_cnsa2_strict: bool,
+) -> (CryptoProfileId, AppAlpnNamespace) {
+    let supports_sdr = peer_caps.iter().any(|c| c == CAP_MINISDR_IME_V1);
+    if peer_ed25519.is_some() && !force_cnsa2_strict && supports_sdr {
+        (
+            CryptoProfileId::HybridBalanced,
+            AppAlpnNamespace::MiniSdrImeSyncV1,
+        )
+    } else if supports_sdr {
+        (
+            CryptoProfileId::Cnsa2Strict,
+            AppAlpnNamespace::MiniSdrImeSyncV1,
+        )
+    } else {
+        (
+            CryptoProfileId::Cnsa2Strict,
+            AppAlpnNamespace::CnimeCompatV2,
+        )
+    }
+}
+
+type ActivePeerTelemetrySlot = Arc<Mutex<Option<(usize, ActivePeerInfoFfi, usize)>>>;
+type TrustedPeerMeta = ([u8; SHA384_BYTES], [u8; 16], String);
+type TrustedPeerMetaList = Arc<Vec<TrustedPeerMeta>>;
+type CloudNodePeersEntry = (String, String, i32, Vec<CloudOnlinePeer>);
+type MultinodePeersResult = (bool, bool, Vec<CloudNodePeersEntry>);
+type PassportRefreshOutcome =
+    Result<ime_p2p_quic::PassportRefreshResult, ime_p2p_quic::HubError>;
+
+async fn write_client_envelope(
+    send: &mut quinn::SendStream,
+    wire_mode: SdrWireMode,
+    channel: ChannelKind,
+    preamble_sent: &mut bool,
+    env: &SyncEnvelope,
+    max_bytes: usize,
+) -> Result<(), String> {
+    match wire_mode {
+        SdrWireMode::LegacyCnimeV2 => write_envelope_frame_with_limit(send, env, max_bytes)
+            .await
+            .map_err(|e| e.to_string()),
+        SdrWireMode::SdrNativeV1 => {
+            if !*preamble_sent {
+                write_sdr_stream_preamble(send, channel, 1)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                *preamble_sent = true;
+            }
+            write_sdr_control_envelope(send, env, max_bytes)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+async fn read_client_envelope(
+    recv: &mut P2pRecvStream,
+    wire_mode: SdrWireMode,
+    preamble_read: &mut bool,
+    max_bytes: usize,
+) -> Result<SyncEnvelope, String> {
+    match wire_mode {
+        SdrWireMode::LegacyCnimeV2 => read_envelope_frame(recv, max_bytes)
+            .await
+            .map_err(|e| e.to_string()),
+        SdrWireMode::SdrNativeV1 => {
+            if !*preamble_read {
+                read_sdr_stream_preamble(recv)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                *preamble_read = true;
+            }
+            match read_sdr_control_frame(recv, max_bytes)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                SdrControlBiStreamFrame::Envelope(env) => Ok(env),
+                _ => Err("unexpected non-envelope frame on SDR control stream".to_owned()),
+            }
+        }
+    }
+}
+
+fn deliver_cnip_frame_to_waiters(waiters: &DatagramWaiterMap, frame: Frame) {
+    let req_id = frame.header.request_id;
+    if frame.header.kind == MessageKind::Cancel {
+        let Ok(cancel) = CancelPayload::decode(&frame.payload) else {
+            return;
+        };
+        let entry = waiters.lock().ok().and_then(|mut map| {
+            if map
+                .get(&req_id)
+                .is_some_and(|e| e.expected_req_kind as u16 == cancel.canceled_request_kind)
+            {
+                map.remove(&req_id)
+            } else {
+                None
+            }
+        });
+        if let Some(e) = entry {
+            let _ = e.tx.send(DatagramWaitResult::Cancelled);
+        }
+        return;
+    }
+    let entry = waiters.lock().ok().and_then(|mut map| {
+        if map
+            .get(&req_id)
+            .is_some_and(|e| e.expected_resp_kind == frame.header.kind)
+        {
+            map.remove(&req_id)
+        } else {
+            None
+        }
+    });
+    if let Some(e) = entry {
+        let _ = e.tx.send(DatagramWaitResult::Frame(frame));
+    }
+}
+
+/// RAII counter tracking active `spawn_datagram_rx_router` tasks sharing one `DatagramWaiterMap`
+/// (`R2-P0-02`): only clears `waiters` when the LAST active router exits (`prev == 1`), so closing
+/// one leg in `ActiveActiveDuplicate` never kills in-flight waiters served by the surviving leg.
+struct RxRouterCounterGuard {
+    active_routers: Arc<AtomicUsize>,
+    waiters: DatagramWaiterMap,
+}
+
+impl Drop for RxRouterCounterGuard {
+    fn drop(&mut self) {
+        if self.active_routers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Ok(mut map) = self.waiters.lock() {
+                map.clear();
+            }
+        }
+    }
+}
+
 fn spawn_datagram_rx_router(
     runtime: &tokio::runtime::Runtime,
     conn: P2pConnection,
+    wire_mode: SdrWireMode,
     waiters: DatagramWaiterMap,
+    active_routers: Arc<AtomicUsize>,
+    sdr_session: Arc<Mutex<PeerSdrClientSession>>,
+    subkey_confirmed: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
+    active_routers.fetch_add(1, Ordering::AcqRel);
+    // Construct guard OUTSIDE `async move` so even aborting before first poll decrements cleanly!
+    let router_guard = RxRouterCounterGuard {
+        active_routers,
+        waiters: Arc::clone(&waiters),
+    };
     runtime.spawn(async move {
-        loop {
-            match recv_cnip_datagram(&conn).await {
-                Ok(frame) => {
-                    let key = (frame.header.kind as u8, frame.header.generation);
-                    let entry = waiters.lock().ok().and_then(|mut map| map.remove(&key));
-                    if let Some((_, tx)) = entry {
-                        let _ = tx.send(frame);
+        let _router_guard = router_guard;
+        match wire_mode {
+            SdrWireMode::LegacyCnimeV2 => loop {
+                match recv_cnip_datagram(&conn).await {
+                    Ok(frame) => {
+                        subkey_confirmed.store(true, Ordering::Release);
+                        deliver_cnip_frame_to_waiters(&waiters, frame);
                     }
+                    Err(_) => break,
                 }
-                Err(_) => {
-                    if let Ok(mut map) = waiters.lock() {
-                        map.clear();
+            },
+            SdrWireMode::SdrNativeV1 => loop {
+                match conn.read_datagram().await {
+                    Ok(raw) => {
+                        let Ok(hdr) = SdrAppFrameHeaderV1::decode(&raw) else {
+                            continue;
+                        };
+                        match hdr.channel_kind {
+                            ChannelKind::ImeBurstDatagram => {
+                                if let Ok(mut sess) = sdr_session.lock() {
+                                    let now_us =
+                                        u64::try_from(sess.session_origin.elapsed().as_micros())
+                                            .unwrap_or(u64::MAX);
+                                    let _ = sess.fec_assembler.on_packet(&raw, now_us, 0);
+                                }
+                                if let Ok((_, _, frame)) = decode_ime_burst_wire(&raw) {
+                                    subkey_confirmed.store(true, Ordering::Release);
+                                    deliver_cnip_frame_to_waiters(&waiters, frame);
+                                }
+                            }
+                            ChannelKind::FecParity => {
+                                let recovered = if let Ok(mut sess) = sdr_session.lock() {
+                                    let now_us =
+                                        u64::try_from(sess.session_origin.elapsed().as_micros())
+                                            .unwrap_or(u64::MAX);
+                                    sess.fec_assembler
+                                        .on_packet(&raw, now_us, 0)
+                                        .map(|(pkts, _)| pkts)
+                                        .unwrap_or_default()
+                                } else {
+                                    Vec::new()
+                                };
+                                for pkt in recovered {
+                                    if let Ok((_, _, frame)) = decode_ime_burst_wire(&pkt) {
+                                        subkey_confirmed.store(true, Ordering::Release);
+                                        deliver_cnip_frame_to_waiters(&waiters, frame);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
-                    break;
+                    Err(_) => break,
                 }
-            }
+            },
         }
     })
 }
@@ -2061,120 +2824,226 @@ struct CandidateRow {
     syllable_spans: Vec<T9SyllableSpan>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_incoming_bi_listener(
     runtime: &tokio::runtime::Runtime,
     conn: P2pConnection,
+    wire_mode: SdrWireMode,
     pending_lua: Arc<Mutex<Option<PendingLuaProposalFfi>>>,
     clipboard_sync_enabled: Arc<AtomicBool>,
     incoming_clipboard: Arc<Mutex<Vec<ClipboardSyncItemFfi>>>,
+    waiters: DatagramWaiterMap,
+    sdr_session: Arc<Mutex<PeerSdrClientSession>>,
+    subkey_confirmed: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     runtime.spawn(async move {
         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-            let Ok(Ok(mut env)) = tokio::time::timeout(
-                Duration::from_secs(15),
-                read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES),
-            )
-            .await
-            else {
+            let (preamble_channel, frame_res) = match wire_mode {
+                SdrWireMode::LegacyCnimeV2 => {
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(SdrControlBiStreamFrame::Envelope);
+                    (ChannelKind::ControlBiStream, res)
+                }
+                SdrWireMode::SdrNativeV1 => {
+                    let hdr_opt = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        read_sdr_stream_preamble(&mut recv),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    let Some(hdr) = hdr_opt else {
+                        continue;
+                    };
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        read_sdr_control_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    (hdr.channel_kind, res)
+                }
+            };
+            let Some(frame) = frame_res else {
                 continue;
             };
-            match env.kind.as_str() {
-                "sync.lua.propose.v1" => {
-                    let parsed = serde_json::from_str::<LuaProposeReq>(&env.body).ok();
-                    let valid_req = match parsed {
-                        Some(r)
-                            if !r.script.trim().is_empty()
-                                && r.script.len() <= MAX_LUA_PROPOSAL_BYTES =>
-                        {
-                            let script_check = r.script.clone();
-                            let ok = tokio::task::spawn_blocking(move || {
-                                validate_lua_proposal(&script_check).is_ok()
-                            })
-                            .await
-                            .unwrap_or(false);
-                            ok.then_some(r)
+            let mut send_preamble_sent = false;
+            match frame {
+                SdrControlBiStreamFrame::EpochChallenge(ch) => {
+                    subkey_confirmed.store(true, Ordering::Release);
+                    let reply_us = if let Ok(mut sess) = sdr_session.lock() {
+                        if ch.boot_epoch_id > sess.boot_epoch_id {
+                            sess.boot_epoch_id = ch.boot_epoch_id;
                         }
-                        _ => None,
-                    };
-                    let resp_env = if let Some(req) = valid_req {
-                        let from_name = sanitize_device_name(&req.from_device_name)
-                            .unwrap_or_else(|_| "电脑".to_owned());
-                        let sha384_hex = encode_hex(&sha384_bytes(req.script.as_bytes()));
-                        if let Ok(mut slot) = pending_lua.lock() {
-                            *slot = Some(PendingLuaProposalFfi {
-                                from_device_name: from_name,
-                                sha384_hex,
-                                script: req.script,
-                            });
-                        }
-                        SyncEnvelope {
-                            kind: "sync.lua.queued.v1".to_owned(),
-                            revision: 1,
-                            body: r#"{"queued":true}"#.to_owned(),
-                        }
+                        u64::try_from(sess.session_origin.elapsed().as_micros())
+                            .unwrap_or(u64::MAX)
                     } else {
-                        SyncEnvelope {
-                            kind: "sync.error.v1".to_owned(),
-                            revision: 1,
-                            body: r#"{"error":"invalid_lua_script"}"#.to_owned(),
-                        }
+                        0
                     };
-                    if write_envelope_frame(&mut send, &resp_env).await.is_ok() {
-                        let _ = send.finish();
-                    }
-                }
-                CLIPBOARD_SYNC_KIND => {
-                    let resp_env = if !clipboard_sync_enabled.load(Ordering::Acquire) {
-                        env.body.zeroize();
-                        SyncEnvelope {
-                            kind: CLIPBOARD_DISABLED_KIND.to_owned(),
-                            revision: 1,
-                            body: r#"{"accepted":false}"#.to_owned(),
-                        }
-                    } else if let Some(mut item) = serde_json::from_str::<ClipboardSyncItemV1>(&env.body)
-                        .ok()
-                        .filter(|i| i.validate().is_ok())
-                    {
-                        env.body.zeroize();
-                        let origin_name = sanitize_device_name(&item.origin_device_name)
-                            .unwrap_or_else(|_| "PC".to_owned());
-                        let ffi_item = ClipboardSyncItemFfi {
-                            item_id: std::mem::take(&mut item.item_id),
-                            origin_device_id_hex: std::mem::take(&mut item.origin_device_id_hex),
-                            origin_device_name: origin_name,
-                            created_unix_ms: item.created_unix_ms,
-                            sha384_hex: std::mem::take(&mut item.sha384_hex),
-                            text: std::mem::take(&mut item.text),
-                        };
-                        if let Ok(mut queue) = incoming_clipboard.lock() {
-                            queue.retain(|q| !q.sha384_hex.eq_ignore_ascii_case(&ffi_item.sha384_hex));
-                            queue.push(ffi_item);
-                            if queue.len() > MAX_INCOMING_CLIPBOARD_QUEUE {
-                                let overflow = queue.len() - MAX_INCOMING_CLIPBOARD_QUEUE;
-                                queue.drain(0..overflow);
-                            }
-                        }
-                        SyncEnvelope {
-                            kind: CLIPBOARD_ACK_KIND.to_owned(),
-                            revision: 1,
-                            body: r#"{"accepted":true}"#.to_owned(),
-                        }
-                    } else {
-                        env.body.zeroize();
-                        SyncEnvelope {
-                            kind: "sync.error.v1".to_owned(),
-                            revision: 1,
-                            body: r#"{"error":"invalid_clipboard_item"}"#.to_owned(),
-                        }
+                    let resp = EpochAnchorResponseV1 {
+                        boot_epoch_id: ch.boot_epoch_id,
+                        challenge_nonce: ch.challenge_nonce,
+                        t_ctrl_reply_us: reply_us,
                     };
-                    if write_envelope_frame_with_limit(&mut send, &resp_env, MAX_PROBE_ENVELOPE_BYTES)
+                    if write_sdr_stream_preamble(&mut send, ChannelKind::ControlBiStream, 1)
                         .await
                         .is_ok()
+                        && write_sdr_epoch_response(&mut send, &resp).await.is_ok()
                     {
                         let _ = send.finish();
                     }
                 }
-                _ => {}
+                SdrControlBiStreamFrame::EpochResponse(_) => {}
+                SdrControlBiStreamFrame::Envelope(mut env) => match env.kind.as_str() {
+                    RANK_BISTREAM_PUSH_KIND => {
+                        subkey_confirmed.store(true, Ordering::Release);
+                        if let Ok(payload) = serde_json::from_str::<RankBiStreamPayloadV1>(&env.body)
+                        {
+                            if let Ok(raw) = decode_strict_b64url(&payload.frame_b64) {
+                                if raw.len() >= HEADER_BYTES {
+                                    if let Ok(hdr) = FrameHeader::decode_p2p_v2(&raw[..HEADER_BYTES])
+                                    {
+                                        let body_slice = &raw[HEADER_BYTES..];
+                                        if usize::try_from(hdr.payload_len).ok()
+                                            == Some(body_slice.len())
+                                        {
+                                            deliver_cnip_frame_to_waiters(
+                                                &waiters,
+                                                Frame {
+                                                    header: hdr,
+                                                    payload: body_slice.to_vec(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "sync.lua.propose.v1" => {
+                        let parsed = serde_json::from_str::<LuaProposeReq>(&env.body).ok();
+                        let valid_req = match parsed {
+                            Some(r)
+                                if !r.script.trim().is_empty()
+                                    && r.script.len() <= MAX_LUA_PROPOSAL_BYTES =>
+                            {
+                                let script_check = r.script.clone();
+                                let ok = tokio::task::spawn_blocking(move || {
+                                    validate_lua_proposal(&script_check).is_ok()
+                                })
+                                .await
+                                .unwrap_or(false);
+                                ok.then_some(r)
+                            }
+                            _ => None,
+                        };
+                        let resp_env = if let Some(req) = valid_req {
+                            let from_name = sanitize_device_name(&req.from_device_name)
+                                .unwrap_or_else(|_| "电脑".to_owned());
+                            let sha384_hex = encode_hex(&sha384_bytes(req.script.as_bytes()));
+                            if let Ok(mut slot) = pending_lua.lock() {
+                                *slot = Some(PendingLuaProposalFfi {
+                                    from_device_name: from_name,
+                                    sha384_hex,
+                                    script: req.script,
+                                });
+                            }
+                            SyncEnvelope {
+                                kind: "sync.lua.queued.v1".to_owned(),
+                                revision: 1,
+                                body: r#"{"queued":true}"#.to_owned(),
+                            }
+                        } else {
+                            SyncEnvelope {
+                                kind: "sync.error.v1".to_owned(),
+                                revision: 1,
+                                body: r#"{"error":"invalid_lua_script"}"#.to_owned(),
+                            }
+                        };
+                        if write_client_envelope(
+                            &mut send,
+                            wire_mode,
+                            preamble_channel,
+                            &mut send_preamble_sent,
+                            &resp_env,
+                            MAX_SYNC_ENVELOPE_BYTES,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            let _ = send.finish();
+                        }
+                    }
+                    CLIPBOARD_SYNC_KIND => {
+                        let resp_env = if !clipboard_sync_enabled.load(Ordering::Acquire) {
+                            env.body.zeroize();
+                            SyncEnvelope {
+                                kind: CLIPBOARD_DISABLED_KIND.to_owned(),
+                                revision: 1,
+                                body: r#"{"accepted":false}"#.to_owned(),
+                            }
+                        } else if let Some(mut item) =
+                            serde_json::from_str::<ClipboardSyncItemV1>(&env.body)
+                                .ok()
+                                .filter(|i| i.validate().is_ok())
+                        {
+                            env.body.zeroize();
+                            let origin_name = sanitize_device_name(&item.origin_device_name)
+                                .unwrap_or_else(|_| "PC".to_owned());
+                            let ffi_item = ClipboardSyncItemFfi {
+                                item_id: std::mem::take(&mut item.item_id),
+                                origin_device_id_hex: std::mem::take(&mut item.origin_device_id_hex),
+                                origin_device_name: origin_name,
+                                created_unix_ms: item.created_unix_ms,
+                                sha384_hex: std::mem::take(&mut item.sha384_hex),
+                                text: std::mem::take(&mut item.text),
+                            };
+                            if let Ok(mut queue) = incoming_clipboard.lock() {
+                                queue.retain(|q| {
+                                    !q.sha384_hex.eq_ignore_ascii_case(&ffi_item.sha384_hex)
+                                });
+                                queue.push(ffi_item);
+                                if queue.len() > MAX_INCOMING_CLIPBOARD_QUEUE {
+                                    let overflow = queue.len() - MAX_INCOMING_CLIPBOARD_QUEUE;
+                                    queue.drain(0..overflow);
+                                }
+                            }
+                            SyncEnvelope {
+                                kind: CLIPBOARD_ACK_KIND.to_owned(),
+                                revision: 1,
+                                body: r#"{"accepted":true}"#.to_owned(),
+                            }
+                        } else {
+                            env.body.zeroize();
+                            SyncEnvelope {
+                                kind: "sync.error.v1".to_owned(),
+                                revision: 1,
+                                body: r#"{"error":"invalid_clipboard_item"}"#.to_owned(),
+                            }
+                        };
+                        if write_client_envelope(
+                            &mut send,
+                            wire_mode,
+                            preamble_channel,
+                            &mut send_preamble_sent,
+                            &resp_env,
+                            MAX_PROBE_ENVELOPE_BYTES,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            let _ = send.finish();
+                        }
+                    }
+                    _ => {}
+                },
             }
         }
     })
@@ -2197,9 +3066,83 @@ fn is_punch_candidate_ip_allowed(ip: IpAddr) -> bool {
     }
 }
 
-fn collect_local_punch_addrs(v4_port: u16, v6_port: Option<u16>) -> (Vec<String>, Vec<String>) {
+#[derive(Clone, Debug, Default)]
+struct LocalNicSnapshot {
+    reported: bool,
+    filtered: FilteredLocalIps,
+}
+
+fn filter_dial_target_by_local_nic(target: &mut DialTarget, nic: &LocalNicSnapshot) {
+    if !nic.reported {
+        return;
+    }
+    let has_tun_v4 = !nic.filtered.overlay_v4.is_empty();
+    let has_tun_v6 = !nic.filtered.overlay_v6.is_empty();
+    if !has_tun_v4 {
+        target.lan_addrs.retain(|addr| match addr.ip() {
+            IpAddr::V4(v4) => !is_cgnat_100_64_ipv4(v4),
+            IpAddr::V6(_) => true,
+        });
+    }
+    if !has_tun_v6 {
+        target.lan_addrs.retain(|addr| match addr.ip() {
+            IpAddr::V6(v6) => !is_tailscale_ipv6(v6),
+            IpAddr::V4(_) => true,
+        });
+        target.ipv6_addrs.retain(|addr| match addr.ip() {
+            IpAddr::V6(v6) => !is_tailscale_ipv6(v6),
+            IpAddr::V4(_) => true,
+        });
+    }
+}
+
+fn is_confirmed_overlay_channel(
+    remote_ip: IpAddr,
+    local_has_tun_v4: bool,
+    local_has_tun_v6: bool,
+) -> bool {
+    match remote_ip {
+        IpAddr::V4(v4) => local_has_tun_v4 && is_cgnat_100_64_ipv4(v4),
+        IpAddr::V6(v6) => local_has_tun_v6 && is_tailscale_ipv6(v6),
+    }
+}
+
+fn collect_local_punch_addrs(
+    v4_port: u16,
+    v6_port: Option<u16>,
+    local_nic: &LocalNicSnapshot,
+) -> (Vec<String>, Vec<String>) {
     let mut lan = Vec::new();
     let mut ipv6 = Vec::new();
+    if local_nic.reported {
+        if v4_port != 0 {
+            for &ip in local_nic
+                .filtered
+                .lan_v4
+                .iter()
+                .chain(local_nic.filtered.overlay_v4.iter())
+            {
+                let addr = SocketAddr::new(IpAddr::V4(ip), v4_port).to_string();
+                if !lan.contains(&addr) {
+                    lan.push(addr);
+                }
+            }
+        }
+        if let Some(port) = v6_port.filter(|&p| p != 0) {
+            for &ip in local_nic
+                .filtered
+                .global_v6
+                .iter()
+                .chain(local_nic.filtered.overlay_v6.iter())
+            {
+                let addr = SocketAddr::new(IpAddr::V6(ip), port).to_string();
+                if !ipv6.contains(&addr) {
+                    ipv6.push(addr);
+                }
+            }
+        }
+        return (lan, ipv6);
+    }
     if v4_port != 0 {
         if let Ok(sock) = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))) {
             if sock
@@ -2234,11 +3177,146 @@ fn collect_local_punch_addrs(v4_port: u16, v6_port: Option<u16>) -> (Vec<String>
     (lan, ipv6)
 }
 
+struct DrainingConnResources {
+    conn: P2pConnection,
+    cutoff_guard: Option<CutoffConnGuard>,
+    relay: Option<ActiveRelayResources>,
+    listener_task: Option<tokio::task::JoinHandle<()>>,
+    datagram_rx_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl DrainingConnResources {
+    fn close_now(mut self, reason: &[u8]) {
+        if let Some(t) = self.listener_task.take() {
+            t.abort();
+        }
+        if let Some(t) = self.datagram_rx_task.take() {
+            t.abort();
+        }
+        self.conn.close(0u32.into(), reason);
+        self.cutoff_guard.take();
+        if let Some(mut r) = self.relay.take() {
+            r.shutdown();
+        }
+    }
+}
+
+struct DrainingConnHandle {
+    conn_id: u64,
+    resources: Arc<Mutex<Option<DrainingConnResources>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DrainingConnHandle {
+    fn force_close(self, reason: &[u8]) {
+        self.task.abort();
+        if let Ok(mut guard) = self.resources.lock() {
+            if let Some(res) = guard.take() {
+                res.close_now(reason);
+            }
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.task.is_finished()
+            && self
+                .resources
+                .lock()
+                .map(|g| g.is_none())
+                .unwrap_or(true)
+    }
+}
+
+struct SignalBoolOnDrop(tokio::sync::watch::Sender<bool>);
+impl Drop for SignalBoolOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+struct AbortCnurV3OnDrop(Option<CnurV3RelayClientHandle>);
+impl Drop for AbortCnurV3OnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+/// RAII guard owning a CNUR v3 client handle, cutoff watcher task, cutoff abort registration, and
+/// virtual relay mux slot across `wait_bound` / `wait_peer_bound` `.await` points (`R4-P0-01`).
+/// Aborting or dropping the enclosing task/future unconditionally stops the CNUR v3 UDP pump,
+/// aborts and unregisters the watcher, and closes the virtual relay slot.
+struct CnurV3SetupGuard {
+    v3_handle: Option<CnurV3RelayClientHandle>,
+    v3_watcher: Option<tokio::task::JoinHandle<()>>,
+    watcher_abort: Option<(SensitiveCutoffHandle, u64)>,
+    mux_slot: Option<(P2pStunMuxHandle, SocketAddr)>,
+}
+
+impl CnurV3SetupGuard {
+    fn new(
+        v3_handle: CnurV3RelayClientHandle,
+        mux: P2pStunMuxHandle,
+        virtual_addr: SocketAddr,
+    ) -> Self {
+        Self {
+            v3_handle: Some(v3_handle),
+            v3_watcher: None,
+            watcher_abort: None,
+            mux_slot: Some((mux, virtual_addr)),
+        }
+    }
+
+    fn attach_watcher(
+        &mut self,
+        watcher: tokio::task::JoinHandle<()>,
+        cutoff: SensitiveCutoffHandle,
+        abort_id: u64,
+    ) {
+        self.v3_watcher = Some(watcher);
+        self.watcher_abort = Some((cutoff, abort_id));
+    }
+
+    fn stop_watcher(&mut self) {
+        if let Some(w) = self.v3_watcher.take() {
+            w.abort();
+        }
+        if let Some((cutoff, id)) = self.watcher_abort.take() {
+            cutoff.unregister_relay_abort(id);
+        }
+    }
+
+    fn into_active_parts(
+        mut self,
+    ) -> Option<(CnurV3RelayClientHandle, P2pStunMuxHandle, SocketAddr)> {
+        self.stop_watcher();
+        let handle = self.v3_handle.take()?;
+        let (mux, virtual_addr) = self.mux_slot.take()?;
+        Some((handle, mux, virtual_addr))
+    }
+}
+
+impl Drop for CnurV3SetupGuard {
+    fn drop(&mut self) {
+        self.stop_watcher();
+        if let Some(h) = self.v3_handle.take() {
+            h.abort();
+        }
+        if let Some((mux, vaddr)) = self.mux_slot.take() {
+            mux.close_relay_slot_for_addr(vaddr);
+        }
+    }
+}
+
 struct ActiveRelayResources {
     cancel_tx: tokio::sync::watch::Sender<bool>,
-    bridge_handle: tokio::task::JoinHandle<Result<(), RelayError>>,
+    bridge_handle: Option<tokio::task::JoinHandle<Result<(), RelayError>>>,
+    cnur_v3_owner: Option<tokio::task::JoinHandle<()>>,
     mux: P2pStunMuxHandle,
     virtual_addr: SocketAddr,
+    cutoff_abort_id: Option<(SensitiveCutoffHandle, u64)>,
+    hard_expire_in_ms: u64,
     closed: bool,
 }
 
@@ -2250,7 +3328,15 @@ impl ActiveRelayResources {
         self.closed = true;
         let _ = self.cancel_tx.send(true);
         self.mux.close_relay_slot_for_addr(self.virtual_addr);
-        self.bridge_handle.abort();
+        if let Some(h) = self.bridge_handle.take() {
+            h.abort();
+        }
+        if let Some(v3) = self.cnur_v3_owner.take() {
+            v3.abort();
+        }
+        if let Some((cutoff, id)) = self.cutoff_abort_id.take() {
+            cutoff.unregister_relay_abort(id);
+        }
     }
 }
 
@@ -2318,62 +3404,423 @@ struct DialTarget {
     stun_v4: Option<([u8; 16], SocketAddr)>,
     fallback_infer_ms: u32,
     fallback_on_ac: bool,
+    has_cloud_telemetry: bool,
+    needs_sync_probe: bool,
 }
 
 struct ProbedCandidate {
     conn: P2pConnection,
+    wire_mode: SdrWireMode,
+    negotiated_profile: CryptoProfileId,
+    peer_fp48: Option<[u8; SHA384_BYTES]>,
+    cutoff_guard: Option<CutoffConnGuard>,
+    subkey_fallback_triggered: bool,
     probe: ComputePeerProbe,
     info: ActivePeerInfoFfi,
     peer_max_rank_candidate_chars: usize,
+    telemetry_probed: bool,
     relay: Option<ActiveRelayResources>,
     telemetry: Arc<DialAttemptTelemetry>,
     signal_base_url: Option<String>,
 }
 
-type TrustedPeerMeta = ([u8; SHA384_BYTES], [u8; 16], String);
-type TrustedPeerMetaList = Arc<Vec<TrustedPeerMeta>>;
-type CloudNodePeersEntry = (String, String, i32, Vec<CloudOnlinePeer>);
-type MultinodePeersResult = (bool, bool, Vec<CloudNodePeersEntry>);
-type PassportRefreshOutcome =
-    Result<ime_p2p_quic::PassportRefreshResult, ime_p2p_quic::HubError>;
+#[derive(Clone, Default)]
+struct PeerDialProfileContext {
+    paired_records: HashMap<[u8; SHA384_BYTES], PairedPeerRecord>,
+    peer_caps: HashMap<[u8; SHA384_BYTES], Vec<String>>,
+    force_cnsa2_strict: HashMap<[u8; SHA384_BYTES], bool>,
+    cutoff: SensitiveCutoffHandle,
+    start_epoch: u64,
+}
+
+type ConnectedPeerLeg = (
+    P2pConnection,
+    SdrWireMode,
+    CryptoProfileId,
+    Option<CutoffConnGuard>,
+    bool,
+);
+
+async fn probe_peer_rtt_for_mode(
+    conn: &P2pConnection,
+    wire_mode: SdrWireMode,
+    timeout: Duration,
+) -> Result<(u32, ProbePongV1), TransportError> {
+    if wire_mode == SdrWireMode::LegacyCnimeV2 {
+        return probe_peer_rtt(conn, timeout).await;
+    }
+    let client_ts_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+    let body = serde_json::to_string(&ProbePingV1 { client_ts_us })
+        .map_err(|e| TransportError::Protocol(e.to_string()))?;
+    let env = SyncEnvelope {
+        kind: PROBE_PING_KIND.to_owned(),
+        revision: 1,
+        body,
+    };
+    let started = Instant::now();
+    let pong = tokio::time::timeout(timeout, async {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        let mut ps = false;
+        write_client_envelope(
+            &mut send,
+            wire_mode,
+            ChannelKind::ControlBiStream,
+            &mut ps,
+            &env,
+            MAX_PROBE_ENVELOPE_BYTES,
+        )
+        .await
+        .map_err(TransportError::Protocol)?;
+        let _ = send.finish();
+        let mut pr = false;
+        let reply = read_client_envelope(&mut recv, wire_mode, &mut pr, MAX_PROBE_ENVELOPE_BYTES)
+            .await
+            .map_err(TransportError::Protocol)?;
+        if reply.kind != PROBE_PONG_KIND {
+            return Err(TransportError::Protocol(format!(
+                "unexpected probe reply kind: {}",
+                reply.kind
+            )));
+        }
+        serde_json::from_str::<ProbePongV1>(&reply.body)
+            .map_err(|e| TransportError::Protocol(e.to_string()))
+    })
+    .await
+    .map_err(|_| TransportError::Io("probe.ping.v1 timed out".to_owned()))??;
+    let rtt_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+    Ok((rtt_ms, pong))
+}
+
+async fn send_path_promote_for_mode(
+    conn: &P2pConnection,
+    wire_mode: SdrWireMode,
+    req: &PathPromoteV2,
+    timeout: Duration,
+) -> Result<PathPromoteAckV2, TransportError> {
+    if wire_mode == SdrWireMode::LegacyCnimeV2 {
+        return send_path_promote_v2(conn, req, timeout).await;
+    }
+    req.parse_and_validate()?;
+    let body = serde_json::to_string(req).map_err(|e| TransportError::Protocol(e.to_string()))?;
+    let env = SyncEnvelope {
+        kind: PATH_PROMOTE_KIND.to_owned(),
+        revision: 2,
+        body,
+    };
+    tokio::time::timeout(timeout, async {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        let mut ps = false;
+        write_client_envelope(
+            &mut send,
+            wire_mode,
+            ChannelKind::ControlBiStream,
+            &mut ps,
+            &env,
+            MAX_PATH_PROMOTE_ENVELOPE_BYTES,
+        )
+        .await
+        .map_err(TransportError::Io)?;
+        let _ = send.finish();
+        let mut pr = false;
+        let reply = read_client_envelope(
+            &mut recv,
+            wire_mode,
+            &mut pr,
+            MAX_PATH_PROMOTE_ENVELOPE_BYTES,
+        )
+        .await
+        .map_err(TransportError::Io)?;
+        if reply.kind != PATH_PROMOTE_ACK_KIND {
+            return Err(TransportError::Protocol(format!(
+                "unexpected path promote response kind: {}",
+                reply.kind
+            )));
+        }
+        let ack: PathPromoteAckV2 = serde_json::from_str(&reply.body)
+            .map_err(|e| TransportError::Protocol(e.to_string()))?;
+        if ack.promote_generation != req.promote_generation {
+            return Err(TransportError::Protocol(
+                "path promote ack generation mismatch".to_owned(),
+            ));
+        }
+        Ok(ack)
+    })
+    .await
+    .map_err(|_| TransportError::Io("path promote timed out".to_owned()))?
+}
+
+async fn connect_single_with_multi_profile_fallback(
+    client: &P2pClient,
+    addr: SocketAddr,
+    target_fp: Option<[u8; SHA384_BYTES]>,
+    profile: TransportProfile,
+    dial_prof: Option<&PeerDialProfileContext>,
+) -> Option<ConnectedPeerLeg> {
+    connect_single_with_multi_profile_fallback_with_rtt(
+        client, addr, target_fp, profile, dial_prof, None,
+    )
+    .await
+}
+
+async fn connect_single_with_multi_profile_fallback_with_rtt(
+    client: &P2pClient,
+    addr: SocketAddr,
+    target_fp: Option<[u8; SHA384_BYTES]>,
+    profile: TransportProfile,
+    dial_prof: Option<&PeerDialProfileContext>,
+    initial_rtt_override: Option<Duration>,
+) -> Option<ConnectedPeerLeg> {
+    if let Some(dp) = dial_prof {
+        if dp.cutoff.ensure_unsealed(dp.start_epoch).is_err() {
+            return None;
+        }
+    }
+    if let (Some(fp), Some(dp)) = (target_fp, dial_prof) {
+        if let Some(record) = dp.paired_records.get(&fp) {
+            let caps = dp.peer_caps.get(&fp).map(Vec::as_slice).unwrap_or(&[]);
+            let force_cnsa2 = dp.force_cnsa2_strict.get(&fp).copied().unwrap_or(false);
+            let (chosen_prof, chosen_ns) = select_dial_profile(record.ed25519_pubkey, caps, force_cnsa2);
+            match client
+                .connect_multi_profile_with_rtt_hint(
+                    addr,
+                    record,
+                    chosen_prof,
+                    chosen_ns,
+                    profile,
+                    initial_rtt_override,
+                )
+                .await
+            {
+                Ok((conn, wm)) => {
+                    let guard = dp.cutoff.register_connection(dp.start_epoch, &conn).ok()?;
+                    return Some((conn, wm, chosen_prof, Some(guard), false));
+                }
+                Err(err)
+                    if chosen_prof == CryptoProfileId::HybridBalanced
+                        && err.is_hybrid_subkey_rejection() =>
+                {
+                    // Upward fallback (`190 §4.2(1)`, `RT190-R3-01`): evict ticket & retry `Cnsa2Strict`!
+                    client.session_pool().evict_peer(&fp);
+                    let mut fallback_rec = record.clone();
+                    fallback_rec.ed25519_pubkey = None;
+                    match client
+                        .connect_multi_profile_with_rtt_hint(
+                            addr,
+                            &fallback_rec,
+                            CryptoProfileId::Cnsa2Strict,
+                            AppAlpnNamespace::MiniSdrImeSyncV1,
+                            profile,
+                            initial_rtt_override,
+                        )
+                        .await
+                    {
+                        Ok((conn, wm)) => {
+                            let guard = dp.cutoff.register_connection(dp.start_epoch, &conn).ok()?;
+                            return Some((conn, wm, CryptoProfileId::Cnsa2Strict, Some(guard), true));
+                        }
+                        Err(e2) if e2.is_alpn_mismatch() => {
+                            if let Ok((conn, wm)) = client
+                                .connect_multi_profile_with_rtt_hint(
+                                    addr,
+                                    &fallback_rec,
+                                    CryptoProfileId::Cnsa2Strict,
+                                    AppAlpnNamespace::CnimeCompatV2,
+                                    profile,
+                                    initial_rtt_override,
+                                )
+                                .await
+                            {
+                                let guard =
+                                    dp.cutoff.register_connection(dp.start_epoch, &conn).ok()?;
+                                return Some((
+                                    conn,
+                                    wm,
+                                    CryptoProfileId::Cnsa2Strict,
+                                    Some(guard),
+                                    true,
+                                ));
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    return None;
+                }
+                Err(err)
+                    if chosen_ns == AppAlpnNamespace::MiniSdrImeSyncV1 && err.is_alpn_mismatch() =>
+                {
+                    if let Ok((conn, wm)) = client
+                        .connect_multi_profile_with_rtt_hint(
+                            addr,
+                            record,
+                            CryptoProfileId::Cnsa2Strict,
+                            AppAlpnNamespace::CnimeCompatV2,
+                            profile,
+                            initial_rtt_override,
+                        )
+                        .await
+                    {
+                        let guard = dp.cutoff.register_connection(dp.start_epoch, &conn).ok()?;
+                        return Some((conn, wm, CryptoProfileId::Cnsa2Strict, Some(guard), false));
+                    }
+                    return None;
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+    let conn = match target_fp {
+        Some(fp) => client.connect_to_pinned(addr, &fp, profile).await.ok()?,
+        None => client.connect_with_profile(addr, profile).await.ok()?,
+    };
+    let guard = if let Some(dp) = dial_prof {
+        Some(dp.cutoff.register_connection(dp.start_epoch, &conn).ok()?)
+    } else {
+        None
+    };
+    Some((
+        conn,
+        SdrWireMode::LegacyCnimeV2,
+        CryptoProfileId::Cnsa2Strict,
+        guard,
+        false,
+    ))
+}
+
+fn spawn_background_peer_telemetry_refresh(
+    runtime: &tokio::runtime::Runtime,
+    conn: P2pConnection,
+    wire_mode: SdrWireMode,
+    initial_info: ActivePeerInfoFfi,
+    slot: ActivePeerTelemetrySlot,
+) -> tokio::task::JoinHandle<()> {
+    let conn_id = conn.stable_id();
+    runtime.spawn(async move {
+        let Ok((rtt, pong)) =
+            probe_peer_rtt_for_mode(&conn, wire_mode, Duration::from_millis(PROBE_PING_TIMEOUT_MS))
+                .await
+        else {
+            return;
+        };
+        let clean_name = sanitize_device_name(&pong.device_name)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(initial_info.device_name);
+        let local_cap = MAX_RANK_CANDIDATE_CHARS.max(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS);
+        let peer_max_chars = pong
+            .max_rank_candidate_chars
+            .map(usize::from)
+            .unwrap_or(MAX_RANK_CANDIDATE_CHARS)
+            .clamp(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS, local_cap);
+        let updated_info = ActivePeerInfoFfi {
+            device_id_hex: initial_info.device_id_hex,
+            device_name: clean_name,
+            channel: initial_info.channel,
+            is_lan: initial_info.is_lan,
+            rtt_ms: rtt,
+            infer_benchmark_ms: pong.infer_benchmark_ms.clamp(1, 200),
+            on_ac_power: pong.on_ac_power,
+            has_neural: pong.has_neural,
+            clipboard_sync_enabled: pong.clipboard_sync_enabled,
+        };
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some((conn_id, updated_info, peer_max_chars));
+        }
+    })
+}
 
 async fn connect_via_client(
     addr: SocketAddr,
     client_v4: &P2pClient,
     client_v6: Option<&P2pClient>,
-) -> Option<P2pConnection> {
-    match (addr, client_v6) {
-        (SocketAddr::V6(_), Some(c6)) => c6.connect(addr).await.ok(),
-        (SocketAddr::V4(_), _) => client_v4.connect(addr).await.ok(),
-        _ => None,
-    }
+    target_fp: Option<[u8; SHA384_BYTES]>,
+    profile: TransportProfile,
+    dial_prof: Option<&PeerDialProfileContext>,
+) -> Option<ConnectedPeerLeg> {
+    let client = match (addr, client_v6) {
+        (SocketAddr::V6(_), Some(c6)) => c6,
+        (SocketAddr::V4(_), _) => client_v4,
+        _ => return None,
+    };
+    connect_single_with_multi_profile_fallback(client, addr, target_fp, profile, dial_prof).await
 }
 
 async fn connect_any_v6(
     c6: &Arc<P2pClient>,
     addrs: &[SocketAddr],
     per_connect_timeout: Duration,
-) -> Option<P2pConnection> {
+    target_fp: Option<[u8; SHA384_BYTES]>,
+    profile: TransportProfile,
+    dial_prof: Option<Arc<PeerDialProfileContext>>,
+) -> Option<ConnectedPeerLeg> {
     if addrs.is_empty() {
         return None;
     }
-    let mut set: tokio::task::JoinSet<Option<P2pConnection>> = tokio::task::JoinSet::new();
+    let mut set: tokio::task::JoinSet<Option<ConnectedPeerLeg>> = tokio::task::JoinSet::new();
     for &addr6 in addrs.iter().take(6) {
         let c6_i = Arc::clone(c6);
+        let dp_i = dial_prof.clone();
         set.spawn(async move {
-            tokio::time::timeout(per_connect_timeout, c6_i.connect(addr6))
-                .await
-                .ok()
-                .and_then(Result::ok)
+            tokio::time::timeout(
+                per_connect_timeout,
+                connect_single_with_multi_profile_fallback(
+                    &c6_i,
+                    addr6,
+                    target_fp,
+                    profile,
+                    dp_i.as_deref(),
+                ),
+            )
+            .await
+            .ok()
+            .flatten()
         });
     }
     while let Some(joined) = set.join_next().await {
-        if let Ok(Some(conn)) = joined {
+        if let Ok(Some(leg)) = joined {
             set.abort_all();
-            return Some(conn);
+            return Some(leg);
         }
     }
     None
+}
+
+const LOCAL_FAIL_DAILY_QUOTA_EXCEEDED: &str = "daily_quota_exceeded";
+const LOCAL_FAIL_MONTHLY_FUSE_TRIPPED: &str = "monthly_fuse_tripped";
+
+/// Maps local mobile `last_direct_fail_reason` slugs to `buildplay` `imewire.ValidDirectFailReason`
+/// whitelist values so `POST /api/v1/ime/link-state` beacons never fail with HTTP `400`.
+fn map_beacon_direct_fail_reason(reason: &str) -> &str {
+    match reason {
+        "" | "lan_timeout" | "ipv6_unavailable" | "stun_blocked" | "symmetric_nat"
+        | "relay_pair_timeout" | "relay_unreachable" | "peer_offline" | "network_lost"
+        | "cooldown" | "dial_failed" | "protocol_version_mismatch" => reason,
+        LOCAL_FAIL_DAILY_QUOTA_EXCEEDED | LOCAL_FAIL_MONTHLY_FUSE_TRIPPED => "relay_unreachable",
+        _ => "dial_failed",
+    }
+}
+
+fn is_relay_channel(channel: &str) -> bool {
+    matches!(channel, "UDP_RELAY" | "RELAY")
+}
+
+fn channel_priority_rank(channel: &str) -> u8 {
+    match channel {
+        "LAN" => 0,
+        "OVERLAY" => 1,
+        "IPv6" => 2,
+        "STUN" => 3,
+        "UDP_RELAY" => 4,
+        "RELAY" => 5,
+        _ => 6,
+    }
 }
 
 #[derive(Default)]
@@ -2382,8 +3829,25 @@ struct DialAttemptTelemetry {
     attempted_punch: AtomicBool,
     skipped_symmetric_nat: AtomicBool,
     stun_probe_failed: AtomicBool,
+    udp_relay_blocked: AtomicBool,
     relay_pair_timeout: AtomicBool,
     relay_unreachable: AtomicBool,
+    protocol_mismatch: AtomicBool,
+    daily_quota_exceeded: AtomicBool,
+    monthly_fuse_tripped: AtomicBool,
+    cnur_v3_peer_timeout_fps: Mutex<Vec<[u8; SHA384_BYTES]>>,
+    node_cooldowns: Mutex<Vec<(String, Duration, Option<&'static str>)>>,
+}
+
+impl DialAttemptTelemetry {
+    fn push_node_cooldown(&self, node_id: Option<&str>, dur: Duration, reason: Option<&'static str>) {
+        let Some(nid) = node_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if let Ok(mut guard) = self.node_cooldowns.lock() {
+            guard.push((nid.to_owned(), dur, reason));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2391,8 +3855,12 @@ struct DialCloudContext {
     self_device_id: [u8; 16],
     passport: Zeroizing<String>,
     relay_map: VerifiedRelayMap,
+    sdr_relay_map_v3: Option<VerifiedSdrRelayMapV3>,
     lan_discovery_key: Option<[u8; LAN_DISCOVERY_KEY_BYTES]>,
     allow_dev: bool,
+    udp_relay_blocked: bool,
+    cnur_v3_backed_off_fps: HashSet<[u8; SHA384_BYTES]>,
+    cooled_down_nodes: HashMap<String, Option<&'static str>>,
 }
 
 impl Drop for DialCloudContext {
@@ -2415,11 +3883,13 @@ fn has_local_ipv6_udp_route(addr: SocketAddr) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 async fn dial_single_target(
-    target: DialTarget,
+    mut target: DialTarget,
     client_v4: Arc<P2pClient>,
     client_v6: Option<Arc<P2pClient>>,
     cloud_ctx: Option<Arc<DialCloudContext>>,
+    dial_profile_ctx: Arc<PeerDialProfileContext>,
     trusted_meta: TrustedPeerMetaList,
+    local_nic: Arc<LocalNicSnapshot>,
     cloud_auth_rejected_flag: Arc<AtomicBool>,
     telemetry: Arc<DialAttemptTelemetry>,
     shared_stun: Arc<tokio::sync::OnceCell<DualStunResult>>,
@@ -2428,6 +3898,9 @@ async fn dial_single_target(
     mut cancel_rx: tokio::sync::watch::Receiver<u64>,
     start_cancel_gen: u64,
 ) -> Option<ProbedCandidate> {
+    filter_dial_target_by_local_nic(&mut target, &local_nic);
+    let local_has_tun_v4 = local_nic.reported && !local_nic.filtered.overlay_v4.is_empty();
+    let local_has_tun_v6 = local_nic.reported && !local_nic.filtered.overlay_v6.is_empty();
     let dial_started = Instant::now();
     let has_lan = !target.lan_addrs.is_empty();
     if has_lan {
@@ -2447,22 +3920,46 @@ async fn dial_single_target(
     let (direct_failed_tx, mut direct_failed_rx) = tokio::sync::watch::channel(false);
     let (tight_relay_tx, mut tight_relay_rx) = tokio::sync::watch::channel(initial_one_sided_sym);
 
+    let target_fp: Option<[u8; SHA384_BYTES]> = target
+        .device_id
+        .and_then(|did| {
+            trusted_meta
+                .iter()
+                .find(|(_, id, _)| *id == did)
+                .map(|(fp, _, _)| *fp)
+        })
+        .or_else(|| (trusted_meta.len() == 1).then(|| trusted_meta[0].0));
+
     let lan_addrs = target.lan_addrs.clone();
     let c4_lan = Arc::clone(&client_v4);
     let c6_lan = client_v6.clone();
+    let dp_lan = Arc::clone(&dial_profile_ctx);
     let lan_fut = async move {
         if lan_addrs.is_empty() {
             let _ = lan_failed_tx.send(true);
             return None;
         }
-        let mut set: tokio::task::JoinSet<Option<P2pConnection>> = tokio::task::JoinSet::new();
+        let mut set: tokio::task::JoinSet<Option<ConnectedPeerLeg>> = tokio::task::JoinSet::new();
         for addr in lan_addrs.into_iter().take(6) {
             let c4_i = Arc::clone(&c4_lan);
             let c6_i = c6_lan.clone();
+            let dp_i = Arc::clone(&dp_lan);
+            let profile = if is_overlay_candidate_ip(addr.ip()) {
+                TransportProfile::OverlayOrDirectWan
+            } else {
+                TransportProfile::Lan
+            };
             set.spawn(async move {
                 tokio::time::timeout(
                     Duration::from_millis(LAN_CONNECT_TIMEOUT_MS),
-                    connect_via_client(addr, &c4_i, c6_i.as_deref()),
+                    connect_via_client(
+                        addr,
+                        &c4_i,
+                        c6_i.as_deref(),
+                        target_fp,
+                        profile,
+                        Some(&dp_i),
+                    ),
                 )
                 .await
                 .ok()
@@ -2470,9 +3967,9 @@ async fn dial_single_target(
             });
         }
         while let Some(joined) = set.join_next().await {
-            if let Ok(Some(conn)) = joined {
+            if let Ok(Some(leg)) = joined {
                 set.abort_all();
-                return Some((conn, "LAN", true, None));
+                return Some((leg, "LAN", true, None));
             }
         }
         let _ = lan_failed_tx.send(true);
@@ -2486,6 +3983,7 @@ async fn dial_single_target(
     let c4_wan = Arc::clone(&client_v4);
     let c6_wan = client_v6.clone();
     let cloud_for_wan = cloud_ctx.clone();
+    let dp_wan = Arc::clone(&dial_profile_ctx);
     let auth_rej_for_wan = Arc::clone(&cloud_auth_rejected_flag);
     let telemetry_for_wan = Arc::clone(&telemetry);
     let shared_stun_wan = Arc::clone(&shared_stun);
@@ -2506,15 +4004,17 @@ async fn dial_single_target(
         // Track A-1: IPv6 bidirectional hole-punching completely decoupled from `stun_v4`!
         let c6_v6 = c6_wan.clone();
         let cloud_for_v6 = cloud_for_wan.clone();
+        let dp_v6 = Arc::clone(&dp_wan);
         let auth_rej_for_v6 = Arc::clone(&auth_rej_for_wan);
         let signal_url_for_v6 = target_signal_url.clone();
+        let local_nic_v6 = Arc::clone(&local_nic);
         let v6_fut = async move {
             if ipv6_addrs.is_empty() {
                 return None;
             }
             let c6 = c6_v6?;
             let c6_port = c6.stun_mux().local_addr().ok().map(|a| a.port());
-            let mut my_v6 = collect_local_punch_addrs(0, c6_port).1;
+            let mut my_v6 = collect_local_punch_addrs(0, c6_port, &local_nic_v6).1;
             let allow_test_local = cfg!(test)
                 || cloud_for_v6.as_ref().is_some_and(|c| c.allow_dev);
             if allow_test_local
@@ -2567,13 +4067,9 @@ async fn dial_single_target(
                     if let Some(key) = lan_key {
                         if self_id != [0_u8; 16] {
                             c6_mux
-                                .send_punch_burst_v2(&burst_targets, &key, &self_id, &target_id)
+                                .send_punch_burst_v3(&burst_targets, &key, &self_id, &target_id)
                                 .await;
-                        } else {
-                            c6_mux.send_punch_burst(&burst_targets).await;
                         }
-                    } else {
-                        c6_mux.send_punch_burst(&burst_targets).await;
                     }
                 });
 
@@ -2583,20 +4079,21 @@ async fn dial_single_target(
                     if attempt == 1 {
                         if let Some(key) = lan_key.filter(|_| self_id != [0_u8; 16]) {
                             c6.stun_mux()
-                                .send_punch_once_v2(&ipv6_addrs, &key, &self_id, &target_id)
+                                .send_punch_once_v3(&ipv6_addrs, &key, &self_id, &target_id)
                                 .await;
-                        } else {
-                            c6.stun_mux().send_punch_once(&ipv6_addrs).await;
                         }
                     }
-                    if let Some(conn) = connect_any_v6(
+                    if let Some(leg) = connect_any_v6(
                         &c6,
                         &ipv6_addrs,
                         Duration::from_millis(IPV6_PUNCH_CONNECT_TIMEOUT_MS),
+                        target_fp,
+                        TransportProfile::OverlayOrDirectWan,
+                        Some(Arc::clone(&dp_v6)),
                     )
                     .await
                     {
-                        connected = Some(conn);
+                        connected = Some(leg);
                         break;
                     }
                     if attempt == 1 {
@@ -2606,7 +4103,7 @@ async fn dial_single_target(
                 }
                 burst_handle.abort();
                 drop(punch_req_handle);
-                connected.map(|conn| (conn, "IPv6", false, None))
+                connected.map(|leg| (leg, "IPv6", false, None))
             } else {
                 let routable_v6: Vec<SocketAddr> = if my_v6.is_empty() {
                     ipv6_addrs
@@ -2624,9 +4121,12 @@ async fn dial_single_target(
                     &c6,
                     &routable_v6,
                     Duration::from_millis(IPV6_DIRECT_CONNECT_TIMEOUT_MS),
+                    target_fp,
+                    TransportProfile::OverlayOrDirectWan,
+                    Some(Arc::clone(&dp_v6)),
                 )
                 .await
-                .map(|conn| (conn, "IPv6", false, None))
+                .map(|leg| (leg, "IPv6", false, None))
             }
         };
 
@@ -2740,10 +4240,8 @@ async fn dial_single_target(
             {
                 c4_wan
                     .stun_mux()
-                    .send_punch_once_v2(&pre_targets, &key, &cctx.self_device_id, &target_id)
+                    .send_punch_once_v3(&pre_targets, &key, &cctx.self_device_id, &target_id)
                     .await;
-            } else {
-                c4_wan.stun_mux().send_punch_once(&pre_targets).await;
             }
 
             let v4_port = c4_wan
@@ -2755,7 +4253,7 @@ async fn dial_single_target(
             let v6_port = c6_wan
                 .as_ref()
                 .and_then(|c6| c6.stun_mux().local_addr().ok().map(|a| a.port()));
-            let (my_lan, my_v6) = collect_local_punch_addrs(v4_port, v6_port);
+            let (my_lan, my_v6) = collect_local_punch_addrs(v4_port, v6_port, &local_nic);
             let public_v4_str = dual_stun.public_ipv4.map(|a| a.to_string());
             let passport_req = Zeroizing::new((*cctx.passport).clone());
             let sig_url_req = sig_url.clone();
@@ -2798,7 +4296,7 @@ async fn dial_single_target(
                 .attempted_punch
                 .store(true, Ordering::Release);
 
-            // Spawn authenticated `CNHP` v2 burst (falling back to v1 only if no lan_discovery_key).
+            // Spawn authenticated `CNHP` v3 burst.
             let burst_mux = c4_wan.stun_mux().clone();
             let burst_key = cctx.lan_discovery_key;
             let burst_self_id = cctx.self_device_id;
@@ -2807,37 +4305,40 @@ async fn dial_single_target(
                 if let Some(key) = burst_key {
                     if burst_self_id != [0_u8; 16] {
                         burst_mux
-                            .send_punch_burst_v2(&targets, &key, &burst_self_id, &target_id)
+                            .send_punch_burst_v3(&targets, &key, &burst_self_id, &target_id)
                             .await;
-                    } else {
-                        burst_mux.send_punch_burst(&targets).await;
                     }
-                } else {
-                    burst_mux.send_punch_burst(&targets).await;
                 }
             });
 
             // Concurrently race `pc_v4` (after `PUNCH_DIAL_DELAY_MS`) AND up to 4 verified `prflx`
             // observed source ports emitted by `stun_mux` on constant-time HMAC-SHA-384 match!
-            let mut dial_set: tokio::task::JoinSet<Option<P2pConnection>> =
+            let mut dial_set: tokio::task::JoinSet<Option<ConnectedPeerLeg>> =
                 tokio::task::JoinSet::new();
             let mut dialed_addrs: HashSet<SocketAddr> = HashSet::new();
             dialed_addrs.insert(pc_v4);
             {
                 let c4_primary = Arc::clone(&c4_wan);
+                let dp_primary = Arc::clone(&dp_wan);
                 dial_set.spawn(async move {
                     tokio::time::sleep(Duration::from_millis(PUNCH_DIAL_DELAY_MS)).await;
                     tokio::time::timeout(
                         Duration::from_millis(PUNCH_CONNECT_TIMEOUT_MS),
-                        c4_primary.connect(pc_v4),
+                        connect_single_with_multi_profile_fallback(
+                            &c4_primary,
+                            pc_v4,
+                            target_fp,
+                            TransportProfile::OverlayOrDirectWan,
+                            Some(&dp_primary),
+                        ),
                     )
                     .await
                     .ok()
-                    .and_then(Result::ok)
+                    .flatten()
                 });
             }
             let mut prflx_spawned = 0_usize;
-            let mut winner_conn: Option<P2pConnection> = None;
+            let mut winner_conn: Option<ConnectedPeerLeg> = None;
             let prflx_deadline = Instant::now() + Duration::from_millis(PUNCH_PRFLX_LISTEN_WINDOW_MS);
 
             loop {
@@ -2849,8 +4350,8 @@ async fn dial_single_target(
                     biased;
                     joined = dial_set.join_next(), if !dial_set.is_empty() => {
                         match joined {
-                            Some(Ok(Some(conn))) => {
-                                winner_conn = Some(conn);
+                            Some(Ok(Some(leg))) => {
+                                winner_conn = Some(leg);
                                 break;
                             }
                             Some(_) => {
@@ -2874,14 +4375,21 @@ async fn dial_single_target(
                                 {
                                     prflx_spawned += 1;
                                     let c4_p = Arc::clone(&c4_wan);
+                                    let dp_p = Arc::clone(&dp_wan);
                                     dial_set.spawn(async move {
                                         tokio::time::timeout(
                                             Duration::from_millis(PUNCH_CONNECT_TIMEOUT_MS),
-                                            c4_p.connect(prflx_addr),
+                                            connect_single_with_multi_profile_fallback(
+                                                &c4_p,
+                                                prflx_addr,
+                                                target_fp,
+                                                TransportProfile::OverlayOrDirectWan,
+                                                Some(&dp_p),
+                                            ),
                                         )
                                         .await
                                         .ok()
-                                        .and_then(Result::ok)
+                                        .flatten()
                                     });
                                 }
                             }
@@ -2928,6 +4436,7 @@ async fn dial_single_target(
     let relay_signal_url = target.signal_base_url.clone();
     let c4_relay = Arc::clone(&client_v4);
     let cloud_for_relay = cloud_ctx.clone();
+    let dp_relay = Arc::clone(&dial_profile_ctx);
     let auth_rej_for_relay = Arc::clone(&cloud_auth_rejected_flag);
     let telemetry_for_relay = Arc::clone(&telemetry);
     let cancel_rx_relay = cancel_rx.clone();
@@ -2996,8 +4505,634 @@ async fn dial_single_target(
         {
             return None;
         }
+        let relay_node_entry = cctx
+            .relay_map
+            .nodes
+            .iter()
+            .find(|n| n.signal_base_url == sig_url);
+        let relay_node_id = relay_node_entry.map(|n| n.id.clone());
+        let node_has_udp_relay = relay_node_entry
+            .is_some_and(|n| !n.udp_relay_addr.trim().is_empty());
+        if let Some(ref nid) = relay_node_id {
+            if let Some(reason_opt) = cctx.cooled_down_nodes.get(nid) {
+                match *reason_opt {
+                    Some(r) if r == DirectFailReason::ProtocolVersionMismatch.as_str() => {
+                        telemetry_for_relay
+                            .protocol_mismatch
+                            .store(true, Ordering::Release);
+                    }
+                    Some(LOCAL_FAIL_DAILY_QUOTA_EXCEEDED) => {
+                        telemetry_for_relay
+                            .daily_quota_exceeded
+                            .store(true, Ordering::Release);
+                    }
+                    Some(LOCAL_FAIL_MONTHLY_FUSE_TRIPPED) => {
+                        telemetry_for_relay
+                            .monthly_fuse_tripped
+                            .store(true, Ordering::Release);
+                    }
+                    _ => {
+                        telemetry_for_relay
+                            .relay_unreachable
+                            .store(true, Ordering::Release);
+                    }
+                }
+                return None;
+            }
+        }
         let passport = Zeroizing::new((*cctx.passport).clone());
         let target_uuid = format_uuid(&target_id);
+
+        // Tier-3.5 `:3479` `CNUR v3` whitened UDP relay with strict dual-timer fallback (`190 §6.4`):
+        // - Stage 1A (`800 ms` `wait_bound`): no `BIND_ACK` -> UDP blocked -> skip `:3478` v2, go straight to WSS!
+        // - Stage 1B (`1,200 ms` `wait_peer_bound`): `BIND_ACK` ok but no `peer_bound` -> 10m memory backoff -> `:3478` CNUR v2!
+        let mut skip_udp_v2_because_udp_blocked = false;
+        let peer_has_cnur_v3_cap = target_fp.is_some_and(|fp| {
+            dp_relay
+                .peer_caps
+                .get(&fp)
+                .is_some_and(|caps| caps.iter().any(|c| c == CAP_CNUR_V3))
+                && !cctx.cnur_v3_backed_off_fps.contains(&fp)
+        });
+        let now_unix_v3 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0_i64, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let node_has_v3_map = cctx.sdr_relay_map_v3.as_ref().is_some_and(|m| {
+            m.expires_at > now_unix_v3.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS)
+                && relay_node_id
+                    .as_deref()
+                    .and_then(|nid| m.find_node(nid))
+                    .is_some_and(|n| {
+                        n.udp_relay_v3_addr
+                            .as_deref()
+                            .is_some_and(|a| !a.trim().is_empty())
+                    })
+        });
+        if node_has_v3_map && peer_has_cnur_v3_cap && !cctx.udp_relay_blocked {
+            if dp_relay.cutoff.ensure_unsealed(dp_relay.start_epoch).is_err() {
+                return None;
+            }
+            let v3_open_res = if let Some(target_dev_id) = target.device_id {
+                let sig_url_v3 = sig_url.clone();
+                let pass_v3 = Zeroizing::new((*passport).clone());
+                let mut cancel_rx_v3 = cancel_rx_relay.clone();
+                tokio::select! {
+                    biased;
+                    _ = wait_cancel_gen(&mut cancel_rx_v3, start_cancel_gen) => return None,
+                    res = tokio::task::spawn_blocking(move || {
+                        let nc = RelayNodeClient::new_with_timeout(&sig_url_v3, RELAY_OPEN_TIMEOUT)?;
+                        nc.open_relay_sdr(&pass_v3, &target_dev_id, RelayTransportKind::Udp, Some(3))
+                    }) => res.ok(),
+                }
+            } else {
+                None
+            };
+            match v3_open_res {
+                Some(Ok(v3_resp)) => {
+                    let v3_leg_opt = v3_resp.legs.as_ref().and_then(|legs| {
+                        legs.iter()
+                            .find(|l| l.kind == sdr_wire::PathLegKind::CnurV3)
+                    });
+                    if let (Some(v3_map), Some(v3_leg)) = (
+                        cctx.sdr_relay_map_v3.as_ref().filter(|m| {
+                            m.expires_at > now_unix_v3.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS)
+                        }),
+                        v3_leg_opt,
+                    ) {
+                        let v3_addr_str = v3_leg
+                            .udp_addr
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| v3_resp.udp_addr.trim());
+                        let v3_obf_b64 = v3_leg
+                            .udp_v3_obf_key_b64
+                            .as_ref()
+                            .map(sdr_wire::RedactedSecretB64::as_str)
+                            .unwrap_or("");
+                        if let (Ok((resolved_sa, obf_key)), Some(open_unix_sec)) = (
+                            v3_map
+                                .resolve_relay_udp_v3_target_async(
+                                    v3_resp.relay_id.trim(),
+                                    v3_addr_str,
+                                    v3_obf_b64,
+                                    cctx.allow_dev || cfg!(test),
+                                )
+                                .await,
+                            v3_resp.server_open_unix_sec(),
+                        ) {
+                            if dp_relay.cutoff.ensure_unsealed(dp_relay.start_epoch).is_err() {
+                                return None;
+                            }
+                            if let (Ok(creds), Ok(sdr_slot)) = (
+                                build_cnur_v3_credentials(
+                                    resolved_sa,
+                                    v3_resp.udp_session_token_b64.as_str(),
+                                    v3_resp.udp_binding_key_b64.as_str(),
+                                    obf_key,
+                                    open_unix_sec,
+                                    v3_resp.udp_max_payload_bytes,
+                                    v3_resp.udp_idle_timeout_s,
+                                ),
+                                c4_relay.stun_mux().allocate_sdr_relay_slot(),
+                            ) {
+                                let virtual_addr = sdr_slot.virtual_addr();
+                                let mux = c4_relay.stun_mux().clone();
+                                if let Ok(v3_handle) = spawn_cnur_v3_relay_client(
+                                    creds,
+                                    CnurV3ClientConfig::default(),
+                                    sdr_slot,
+                                    None,
+                                ) {
+                                    // RAII guard ensures outer task/future abort or drop during
+                                    // `wait_bound` / `wait_peer_bound` stops the CNUR v3 pump,
+                                    // aborts/unregisters the watcher, and closes the mux slot (`R4-P0-01`).
+                                    let mut setup =
+                                        CnurV3SetupGuard::new(v3_handle, mux, virtual_addr);
+                                    // Register a cutoff-watcher task immediately with `start_epoch` (`R1-P0-03`, `R2-P0-01`)
+                                    // Hoist `SignalBoolOnDrop` OUTSIDE `async move` so even aborting before
+                                    // the first poll invokes `Drop` -> `v3_cutoff_tx.send(true)`.
+                                    let (v3_cutoff_tx, mut v3_cutoff_rx) =
+                                        tokio::sync::watch::channel(false);
+                                    let notify_guard = SignalBoolOnDrop(v3_cutoff_tx);
+                                    let v3_watcher = tokio::spawn(async move {
+                                        let _notify = notify_guard;
+                                        std::future::pending::<()>().await;
+                                    });
+                                    let Some(watcher_abort_id) = dp_relay
+                                        .cutoff
+                                        .register_relay_abort(
+                                            dp_relay.start_epoch,
+                                            v3_watcher.abort_handle(),
+                                        )
+                                    else {
+                                        v3_watcher.abort();
+                                        return None;
+                                    };
+                                    setup.attach_watcher(
+                                        v3_watcher,
+                                        dp_relay.cutoff.clone(),
+                                        watcher_abort_id,
+                                    );
+                                    // Stage 1A: 800 ms wait for BIND_ACK (cancel-aware on `wait_cancel_gen` & cutoff).
+                                    let mut cancel_rx_v3a = cancel_rx_relay.clone();
+                                    let stage1a_res = tokio::select! {
+                                        biased;
+                                        _ = wait_cancel_gen(&mut cancel_rx_v3a, start_cancel_gen) => {
+                                            return None;
+                                        }
+                                        _ = async {
+                                            let _ = v3_cutoff_rx.wait_for(|v| *v).await;
+                                        } => {
+                                            return None;
+                                        }
+                                        res = setup
+                                            .v3_handle
+                                            .as_mut()
+                                            .expect("setup holds v3_handle")
+                                            .wait_bound(Duration::from_millis(
+                                                CNUR_V3_STAGE1A_BIND_TIMEOUT_MS,
+                                            )) => res,
+                                    };
+                                    match stage1a_res {
+                                        Err(_) => {
+                                            // UDP blocked -> drop setup (aborts v3 & closes slot), skip v2, go directly to WSS!
+                                            drop(setup);
+                                            telemetry_for_relay
+                                                .udp_relay_blocked
+                                                .store(true, Ordering::Release);
+                                            skip_udp_v2_because_udp_blocked = true;
+                                        }
+                                        Ok(bound_info) => {
+                                            // Stage 1B: 1,200 ms wait for peer_bound == true (cancel-aware).
+                                            let peer_res = if bound_info.peer_bound {
+                                                Ok(bound_info)
+                                            } else {
+                                                let mut cancel_rx_v3b = cancel_rx_relay.clone();
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = wait_cancel_gen(&mut cancel_rx_v3b, start_cancel_gen) => {
+                                                        return None;
+                                                    }
+                                                    _ = async {
+                                                        let _ = v3_cutoff_rx.wait_for(|v| *v).await;
+                                                    } => {
+                                                        return None;
+                                                    }
+                                                    res = setup
+                                                        .v3_handle
+                                                        .as_mut()
+                                                        .expect("setup holds v3_handle")
+                                                        .wait_peer_bound(Duration::from_millis(
+                                                            CNUR_V3_STAGE1B_PEER_TIMEOUT_MS,
+                                                        )) => res,
+                                                }
+                                            };
+                                            match peer_res {
+                                                Ok(peer_info) => {
+                                                    let Some((v3_handle, mux, virtual_addr)) =
+                                                        setup.into_active_parts()
+                                                    else {
+                                                        return None;
+                                                    };
+                                                    let rtt_hint = compute_cnur_v3_initial_rtt(
+                                                        peer_info.measured_local_rtt,
+                                                        40,
+                                                    );
+                                                    // Hoist `AbortCnurV3OnDrop` OUTSIDE `async move` (`R2-P0-01`)
+                                                    // so aborting `v3_owner` before Tokio polls it once STILL runs
+                                                    // `AbortCnurV3OnDrop::drop()` -> `v3_handle.abort()`!
+                                                    let owner_guard =
+                                                        AbortCnurV3OnDrop(Some(v3_handle));
+                                                    let v3_owner = tokio::spawn(async move {
+                                                        let _guard = owner_guard;
+                                                        std::future::pending::<()>().await;
+                                                    });
+                                                    let Some(owner_abort_id) = dp_relay
+                                                        .cutoff
+                                                        .register_relay_abort(
+                                                            dp_relay.start_epoch,
+                                                            v3_owner.abort_handle(),
+                                                        )
+                                                    else {
+                                                        v3_owner.abort();
+                                                        mux.close_relay_slot_for_addr(virtual_addr);
+                                                        return None;
+                                                    };
+                                                    let (relay_cancel_tx, _) =
+                                                        tokio::sync::watch::channel(false);
+                                                    let mut relay_guard = ActiveRelayResources {
+                                                        cancel_tx: relay_cancel_tx,
+                                                        bridge_handle: None,
+                                                        cnur_v3_owner: Some(v3_owner),
+                                                        mux,
+                                                        virtual_addr,
+                                                        cutoff_abort_id: Some((
+                                                            dp_relay.cutoff.clone(),
+                                                            owner_abort_id,
+                                                        )),
+                                                        hard_expire_in_ms: v3_resp
+                                                            .hard_expire_in_ms
+                                                            .unwrap_or(1_800_000),
+                                                        closed: false,
+                                                    };
+                                                    let mut cancel_rx_q = cancel_rx_relay.clone();
+                                                    let leg_opt = tokio::select! {
+                                                        biased;
+                                                        _ = wait_cancel_gen(&mut cancel_rx_q, start_cancel_gen) => None,
+                                                        res = tokio::time::timeout(
+                                                            Duration::from_millis(UDP_RELAY_BLOCK_FALLBACK_MS),
+                                                            connect_single_with_multi_profile_fallback_with_rtt(
+                                                                &c4_relay,
+                                                                virtual_addr,
+                                                                target_fp,
+                                                                TransportProfile::UdpRelay,
+                                                                Some(&dp_relay),
+                                                                Some(rtt_hint),
+                                                            ),
+                                                        ) => res.ok().flatten(),
+                                                    };
+                                                    if let Some(leg) = leg_opt {
+                                                        return Some((
+                                                            leg,
+                                                            "UDP_RELAY",
+                                                            false,
+                                                            Some(relay_guard),
+                                                        ));
+                                                    }
+                                                    relay_guard.shutdown();
+                                                }
+                                                Err(_) => {
+                                                    // Stage 1B timeout: peer didn't bind v3 -> drop setup, 10m memory backoff & fall back to CNUR v2!
+                                                    drop(setup);
+                                                    if let Some(fp) = target_fp {
+                                                        if let Ok(mut list) = telemetry_for_relay
+                                                            .cnur_v3_peer_timeout_fps
+                                                            .lock()
+                                                        {
+                                                            list.push(fp);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if v3_leg_opt.is_none() {
+                        // Node returned 200 OK without a `CnurV3` leg (v2-only node) -> record
+                        // 10m memory backoff (preserving `CAP_CNUR_V3`) and fall back to `:3478` v2.
+                        if let Some(fp) = target_fp {
+                            if let Ok(mut list) =
+                                telemetry_for_relay.cnur_v3_peer_timeout_fps.lock()
+                            {
+                                list.push(fp);
+                            }
+                        }
+                    }
+                }
+                Some(Err(err)) => {
+                    // Complete HTTP status enforcement on `:3479` `/relay/open` (`CA-P1-03`):
+                    if err.is_unauthorized() {
+                        auth_rej_for_relay.store(true, Ordering::Release);
+                        return None;
+                    } else if err.is_protocol_version_mismatch() {
+                        telemetry_for_relay
+                            .protocol_mismatch
+                            .store(true, Ordering::Release);
+                        telemetry_for_relay.push_node_cooldown(
+                            relay_node_id.as_deref(),
+                            NODE_PROTO_MISMATCH_COOLDOWN,
+                            Some(DirectFailReason::ProtocolVersionMismatch.as_str()),
+                        );
+                        return None;
+                    } else if err.is_daily_quota_exceeded()
+                        || matches!(err, HubError::Status { status: 429, .. })
+                    {
+                        let secs = err
+                            .retry_after_secs()
+                            .unwrap_or(60)
+                            .clamp(1, MAX_RETRY_AFTER_SECS);
+                        telemetry_for_relay
+                            .daily_quota_exceeded
+                            .store(true, Ordering::Release);
+                        telemetry_for_relay.push_node_cooldown(
+                            relay_node_id.as_deref(),
+                            Duration::from_secs(secs),
+                            Some(LOCAL_FAIL_DAILY_QUOTA_EXCEEDED),
+                        );
+                        return None;
+                    } else if err.is_monthly_fuse_or_table_full() {
+                        let secs = err
+                            .retry_after_secs()
+                            .unwrap_or(60)
+                            .clamp(1, MAX_RETRY_AFTER_SECS);
+                        telemetry_for_relay
+                            .monthly_fuse_tripped
+                            .store(true, Ordering::Release);
+                        telemetry_for_relay.push_node_cooldown(
+                            relay_node_id.as_deref(),
+                            Duration::from_secs(secs),
+                            Some(LOCAL_FAIL_MONTHLY_FUSE_TRIPPED),
+                        );
+                        return None;
+                    } else if err.is_udp_relay_disabled() {
+                        // Server disabled UDP relay -> skip `:3478` v2 and fall straight to WSS!
+                        skip_udp_v2_because_udp_blocked = true;
+                    } else if matches!(
+                        err,
+                        HubError::Status {
+                            status: 400 | 404 | 501,
+                            ..
+                        }
+                    ) {
+                        // Node does not accept `relay_protocol_version: 3` -> 10m memory backoff
+                        // (without deleting `CAP_CNUR_V3`) and fall back to `:3478` CNUR v2!
+                        if let Some(fp) = target_fp {
+                            if let Ok(mut list) =
+                                telemetry_for_relay.cnur_v3_peer_timeout_fps.lock()
+                            {
+                                list.push(fp);
+                            }
+                        }
+                    } else {
+                        telemetry_for_relay
+                            .relay_unreachable
+                            .store(true, Ordering::Release);
+                        return None;
+                    }
+                }
+                None => {}
+            }
+        }
+
+        // Tier-3.5 bare UDP encrypted relay (`CNUR` v2) attempt BEFORE Tier-4 WSS whenever the
+        // ClientKey-verified RelayMap node advertises `udp_relay_addr` and UDP relay has not been
+        // marked blocked on the current network. Automatically falls back to explicit `"wss"` if
+        // `503 udp_relay_disabled` is returned or if `:3478` UDP bind + QUIC exceeds `1200ms`!
+        if node_has_udp_relay && !cctx.udp_relay_blocked && !skip_udp_v2_because_udp_blocked {
+            let udp_open_res = {
+                let mut cancel_rx_udp_open = cancel_rx_relay.clone();
+                tokio::select! {
+                    biased;
+                    _ = wait_cancel_gen(&mut cancel_rx_udp_open, start_cancel_gen) => return None,
+                    res = open_relay_reusable_with_transport_async(
+                        &sig_url,
+                        &passport,
+                        &target_uuid,
+                        RelayTransportKind::Udp,
+                        RELAY_OPEN_TIMEOUT,
+                    ) => res,
+                }
+            };
+            match udp_open_res {
+                Ok(PreparedRelayOpen {
+                    response: udp_resp, ..
+                }) => {
+                    if *cancel_rx_relay.borrow() != start_cancel_gen
+                        || auth_rej_for_relay.load(Ordering::Acquire)
+                    {
+                        return None;
+                    }
+                    let udp_deadline =
+                        Instant::now() + Duration::from_millis(UDP_RELAY_BLOCK_FALLBACK_MS);
+                    let udp_attempt: Option<(ConnectedPeerLeg, ActiveRelayResources)> = async {
+                        let validated_udp_spec = cctx
+                            .relay_map
+                            .resolve_relay_udp_target(
+                                udp_resp.relay_id.trim(),
+                                udp_resp.udp_addr.trim(),
+                            )
+                            .ok()?;
+                        let rem_resolve = udp_deadline.saturating_duration_since(Instant::now());
+                        if rem_resolve.is_zero() {
+                            return None;
+                        }
+                        let mut cancel_rx_udp = cancel_rx_relay.clone();
+                        let resolved_udp_addr = tokio::select! {
+                            biased;
+                            _ = wait_cancel_gen(&mut cancel_rx_udp, start_cancel_gen) => return None,
+                            res = tokio::time::timeout(
+                                rem_resolve,
+                                resolve_udp_relay_addr(
+                                    validated_udp_spec,
+                                    cctx.allow_dev || cfg!(test),
+                                ),
+                            ) => res.ok()?.ok()?,
+                        };
+                        let creds = CnurSessionCredentials::from_b64url(
+                            resolved_udp_addr,
+                            &udp_resp.udp_session_token_b64,
+                            &udp_resp.udp_binding_key_b64,
+                            udp_resp.udp_max_payload_bytes,
+                            if udp_resp.udp_idle_timeout_s == 0 {
+                                CNUR_DEFAULT_IDLE_TIMEOUT.as_secs()
+                            } else {
+                                udp_resp.udp_idle_timeout_s
+                            },
+                        )
+                        .ok()?;
+                        let rem_bind = udp_deadline.saturating_duration_since(Instant::now());
+                        if rem_bind.is_zero() {
+                            return None;
+                        }
+                        let (relay_cancel_tx, relay_cancel_rx) = tokio::sync::watch::channel(false);
+                        let udp_client = tokio::select! {
+                            biased;
+                            _ = wait_cancel_gen(&mut cancel_rx_udp, start_cancel_gen) => {
+                                let _ = relay_cancel_tx.send(true);
+                                return None;
+                            }
+                            res = CnurUdpRelayClient::bind_and_wait_peer(
+                                creds,
+                                true,
+                                rem_bind,
+                                relay_cancel_rx.clone(),
+                            ) => res.ok()?,
+                        };
+                        if *cancel_rx_relay.borrow() != start_cancel_gen
+                            || auth_rej_for_relay.load(Ordering::Acquire)
+                        {
+                            let _ = relay_cancel_tx.send(true);
+                            return None;
+                        }
+                        let slot = c4_relay.stun_mux().allocate_relay_slot().ok()?;
+                        let virtual_addr = slot.virtual_addr();
+                        let mux = c4_relay.stun_mux().clone();
+                        let bridge_handle = spawn_udp_relay_bridge(
+                            mux.clone(),
+                            slot,
+                            udp_client,
+                            relay_cancel_rx,
+                        );
+                        let Some(abort_id) = dp_relay
+                            .cutoff
+                            .register_relay_abort(
+                                dp_relay.start_epoch,
+                                bridge_handle.abort_handle(),
+                            )
+                        else {
+                            let _ = relay_cancel_tx.send(true);
+                            bridge_handle.abort();
+                            mux.close_relay_slot_for_addr(virtual_addr);
+                            return None;
+                        };
+                        let cutoff_abort_id = Some((dp_relay.cutoff.clone(), abort_id));
+                        let mut relay_guard = ActiveRelayResources {
+                            cancel_tx: relay_cancel_tx,
+                            bridge_handle: Some(bridge_handle),
+                            cnur_v3_owner: None,
+                            mux,
+                            virtual_addr,
+                            cutoff_abort_id,
+                            hard_expire_in_ms: 0,
+                            closed: false,
+                        };
+                        let rem_quic = udp_deadline.saturating_duration_since(Instant::now());
+                        if rem_quic.is_zero() {
+                            relay_guard.shutdown();
+                            return None;
+                        }
+                        let leg_opt = tokio::select! {
+                            biased;
+                            _ = wait_cancel_gen(&mut cancel_rx_udp, start_cancel_gen) => None,
+                            res = tokio::time::timeout(
+                                rem_quic,
+                                connect_single_with_multi_profile_fallback(
+                                    &c4_relay,
+                                    virtual_addr,
+                                    target_fp,
+                                    TransportProfile::UdpRelay,
+                                    Some(&dp_relay),
+                                ),
+                            ) => res.ok().flatten(),
+                        };
+                        match leg_opt {
+                            Some(leg) => Some((leg, relay_guard)),
+                            None => {
+                                relay_guard.shutdown();
+                                None
+                            }
+                        }
+                    }
+                    .await;
+
+                    if let Some((leg, relay_guard)) = udp_attempt {
+                        return Some((leg, "UDP_RELAY", false, Some(relay_guard)));
+                    }
+                    if *cancel_rx_relay.borrow() != start_cancel_gen
+                        || auth_rej_for_relay.load(Ordering::Acquire)
+                    {
+                        return None;
+                    }
+                    // UDP :3478 blocked or timed out within 1200ms -> mark UDP blocked until
+                    // network change and immediately fall back to explicit Tier-4 WSS!
+                    telemetry_for_relay
+                        .udp_relay_blocked
+                        .store(true, Ordering::Release);
+                }
+                Err(err) => {
+                    if err.is_unauthorized() {
+                        auth_rej_for_relay.store(true, Ordering::Release);
+                        return None;
+                    } else if err.is_protocol_version_mismatch() {
+                        telemetry_for_relay
+                            .protocol_mismatch
+                            .store(true, Ordering::Release);
+                        telemetry_for_relay.push_node_cooldown(
+                            relay_node_id.as_deref(),
+                            NODE_PROTO_MISMATCH_COOLDOWN,
+                            Some(DirectFailReason::ProtocolVersionMismatch.as_str()),
+                        );
+                        return None;
+                    } else if err.is_daily_quota_exceeded()
+                        || matches!(err, HubError::Status { status: 429, .. })
+                    {
+                        let secs = err
+                            .retry_after_secs()
+                            .unwrap_or(60)
+                            .clamp(1, MAX_RETRY_AFTER_SECS);
+                        telemetry_for_relay
+                            .daily_quota_exceeded
+                            .store(true, Ordering::Release);
+                        telemetry_for_relay.push_node_cooldown(
+                            relay_node_id.as_deref(),
+                            Duration::from_secs(secs),
+                            Some(LOCAL_FAIL_DAILY_QUOTA_EXCEEDED),
+                        );
+                        return None;
+                    } else if err.is_monthly_fuse_or_table_full() {
+                        let secs = err
+                            .retry_after_secs()
+                            .unwrap_or(60)
+                            .clamp(1, MAX_RETRY_AFTER_SECS);
+                        telemetry_for_relay
+                            .monthly_fuse_tripped
+                            .store(true, Ordering::Release);
+                        telemetry_for_relay.push_node_cooldown(
+                            relay_node_id.as_deref(),
+                            Duration::from_secs(secs),
+                            Some(LOCAL_FAIL_MONTHLY_FUSE_TRIPPED),
+                        );
+                        return None;
+                    } else if err.is_udp_relay_disabled() {
+                        // Server has Tier-3.5 UDP disabled -> fall back directly to explicit WSS!
+                    } else {
+                        telemetry_for_relay
+                            .relay_unreachable
+                            .store(true, Ordering::Release);
+                        return None;
+                    }
+                }
+            }
+        }
+
+        if *cancel_rx_relay.borrow() != start_cancel_gen
+            || auth_rej_for_relay.load(Ordering::Acquire)
+        {
+            return None;
+        }
         let open_res = {
             let mut cancel_rx_open = cancel_rx_relay.clone();
             tokio::select! {
@@ -3019,6 +5154,43 @@ async fn dial_single_target(
             Err(err) => {
                 if err.is_unauthorized() {
                     auth_rej_for_relay.store(true, Ordering::Release);
+                } else if err.is_protocol_version_mismatch() {
+                    telemetry_for_relay
+                        .protocol_mismatch
+                        .store(true, Ordering::Release);
+                    telemetry_for_relay.push_node_cooldown(
+                        relay_node_id.as_deref(),
+                        NODE_PROTO_MISMATCH_COOLDOWN,
+                        Some(DirectFailReason::ProtocolVersionMismatch.as_str()),
+                    );
+                } else if err.is_daily_quota_exceeded()
+                    || matches!(err, HubError::Status { status: 429, .. })
+                {
+                    let secs = err
+                        .retry_after_secs()
+                        .unwrap_or(60)
+                        .clamp(1, MAX_RETRY_AFTER_SECS);
+                    telemetry_for_relay
+                        .daily_quota_exceeded
+                        .store(true, Ordering::Release);
+                    telemetry_for_relay.push_node_cooldown(
+                        relay_node_id.as_deref(),
+                        Duration::from_secs(secs),
+                        Some(LOCAL_FAIL_DAILY_QUOTA_EXCEEDED),
+                    );
+                } else if err.is_monthly_fuse_or_table_full() {
+                    let secs = err
+                        .retry_after_secs()
+                        .unwrap_or(60)
+                        .clamp(1, MAX_RETRY_AFTER_SECS);
+                    telemetry_for_relay
+                        .monthly_fuse_tripped
+                        .store(true, Ordering::Release);
+                    telemetry_for_relay.push_node_cooldown(
+                        relay_node_id.as_deref(),
+                        Duration::from_secs(secs),
+                        Some(LOCAL_FAIL_MONTHLY_FUSE_TRIPPED),
+                    );
                 } else {
                     telemetry_for_relay
                         .relay_unreachable
@@ -3032,6 +5204,9 @@ async fn dial_single_target(
         {
             return None;
         }
+        let ws_node_id = (!resp.relay_id.trim().is_empty())
+            .then(|| resp.relay_id.trim().to_owned())
+            .or(relay_node_id);
         // Strictly resolve WSS target from ClientKey-verified `RelayMap[resp.relay_id]` + `ws_path`!
         let Ok((ws_base_url, validated_ws_path)) = cctx.relay_map.resolve_relay_ws_target(
             resp.relay_id.trim(),
@@ -3056,6 +5231,41 @@ async fn dial_single_target(
             Err(err) => {
                 if err.auth_reject_kind().is_some() {
                     auth_rej_for_relay.store(true, Ordering::Release);
+                } else if err.is_protocol_version_mismatch() {
+                    telemetry_for_relay
+                        .protocol_mismatch
+                        .store(true, Ordering::Release);
+                    telemetry_for_relay.push_node_cooldown(
+                        ws_node_id.as_deref(),
+                        NODE_PROTO_MISMATCH_COOLDOWN,
+                        Some(DirectFailReason::ProtocolVersionMismatch.as_str()),
+                    );
+                } else if err.is_daily_quota_exceeded() || err.http_status() == Some(429) {
+                    let secs = err
+                        .retry_after_secs()
+                        .unwrap_or(60)
+                        .clamp(1, MAX_RETRY_AFTER_SECS);
+                    telemetry_for_relay
+                        .daily_quota_exceeded
+                        .store(true, Ordering::Release);
+                    telemetry_for_relay.push_node_cooldown(
+                        ws_node_id.as_deref(),
+                        Duration::from_secs(secs),
+                        Some(LOCAL_FAIL_DAILY_QUOTA_EXCEEDED),
+                    );
+                } else if err.is_monthly_fuse_or_table_full() {
+                    let secs = err
+                        .retry_after_secs()
+                        .unwrap_or(60)
+                        .clamp(1, MAX_RETRY_AFTER_SECS);
+                    telemetry_for_relay
+                        .monthly_fuse_tripped
+                        .store(true, Ordering::Release);
+                    telemetry_for_relay.push_node_cooldown(
+                        ws_node_id.as_deref(),
+                        Duration::from_secs(secs),
+                        Some(LOCAL_FAIL_MONTHLY_FUSE_TRIPPED),
+                    );
                 } else {
                     telemetry_for_relay
                         .relay_unreachable
@@ -3070,6 +5280,41 @@ async fn dial_single_target(
         {
             if err.auth_reject_kind().is_some() {
                 auth_rej_for_relay.store(true, Ordering::Release);
+            } else if err.is_protocol_version_mismatch() {
+                telemetry_for_relay
+                    .protocol_mismatch
+                    .store(true, Ordering::Release);
+                telemetry_for_relay.push_node_cooldown(
+                    ws_node_id.as_deref(),
+                    NODE_PROTO_MISMATCH_COOLDOWN,
+                    Some(DirectFailReason::ProtocolVersionMismatch.as_str()),
+                );
+            } else if err.is_daily_quota_exceeded() {
+                let secs = err
+                    .retry_after_secs()
+                    .unwrap_or(60)
+                    .clamp(1, MAX_RETRY_AFTER_SECS);
+                telemetry_for_relay
+                    .daily_quota_exceeded
+                    .store(true, Ordering::Release);
+                telemetry_for_relay.push_node_cooldown(
+                    ws_node_id.as_deref(),
+                    Duration::from_secs(secs),
+                    Some(LOCAL_FAIL_DAILY_QUOTA_EXCEEDED),
+                );
+            } else if err.is_monthly_fuse_or_table_full() {
+                let secs = err
+                    .retry_after_secs()
+                    .unwrap_or(60)
+                    .clamp(1, MAX_RETRY_AFTER_SECS);
+                telemetry_for_relay
+                    .monthly_fuse_tripped
+                    .store(true, Ordering::Release);
+                telemetry_for_relay.push_node_cooldown(
+                    ws_node_id.as_deref(),
+                    Duration::from_secs(secs),
+                    Some(LOCAL_FAIL_MONTHLY_FUSE_TRIPPED),
+                );
             } else if matches!(err, RelayError::ReadyTimeout) {
                 telemetry_for_relay
                     .relay_pair_timeout
@@ -3091,26 +5336,70 @@ async fn dial_single_target(
         let (relay_cancel_tx, relay_cancel_rx) = tokio::sync::watch::channel(false);
         let mux = c4_relay.stun_mux().clone();
         let bridge_handle = spawn_relay_bridge(mux.clone(), slot, ws, relay_cancel_rx);
-        let relay_guard = ActiveRelayResources {
+        let Some(abort_id) = dp_relay
+            .cutoff
+            .register_relay_abort(dp_relay.start_epoch, bridge_handle.abort_handle())
+        else {
+            let _ = relay_cancel_tx.send(true);
+            bridge_handle.abort();
+            mux.close_relay_slot_for_addr(virtual_addr);
+            return None;
+        };
+        let cutoff_abort_id = Some((dp_relay.cutoff.clone(), abort_id));
+        let mut relay_guard = ActiveRelayResources {
             cancel_tx: relay_cancel_tx,
-            bridge_handle,
+            bridge_handle: Some(bridge_handle),
+            cnur_v3_owner: None,
             mux,
             virtual_addr,
+            cutoff_abort_id,
+            hard_expire_in_ms: 0,
             closed: false,
         };
-        let conn = c4_relay.connect(virtual_addr).await.ok()?;
-        Some((conn, "RELAY", false, Some(relay_guard)))
+        let Some(leg) = connect_single_with_multi_profile_fallback(
+            &c4_relay,
+            virtual_addr,
+            target_fp,
+            TransportProfile::WssRelay,
+            Some(&dp_relay),
+        )
+        .await
+        else {
+            relay_guard.shutdown();
+            return None;
+        };
+        Some((leg, "RELAY", false, Some(relay_guard)))
     };
 
-    let (conn, channel, is_lan, mut relay_guard) = tokio::select! {
+    let (
+        (conn, wire_mode, negotiated_profile, cutoff_guard, subkey_fallback_triggered),
+        raw_channel,
+        raw_is_lan,
+        mut relay_guard,
+    ) = tokio::select! {
         _ = wait_cancel_gen(&mut cancel_rx, start_cancel_gen) => return None,
         res = race_two_tagged(direct_fut, relay_fut) => res?,
     };
+    let (channel, is_lan) = if (raw_channel == "LAN" || raw_channel == "IPv6")
+        && is_confirmed_overlay_channel(
+            conn.remote_address().ip(),
+            local_has_tun_v4,
+            local_has_tun_v6,
+        )
+    {
+        ("OVERLAY", false)
+    } else {
+        (raw_channel, raw_is_lan)
+    };
 
-    // Resolve peer device_id & fallback name from authenticated ML-DSA-87 leaf cert.
-    let (resolved_id, meta_name) = match extract_peer_mldsa87_pubkey(&conn) {
-        Ok(pk) => {
-            let fp = sha384_bytes(&pk);
+    // Resolve peer canonical fingerprint, device_id & fallback name from ML-DSA-87 cert or
+    // cryptographically verified `target_fp` (for `HybridBalanced` Ed25519 certs).
+    let resolved_fp48 = extract_peer_mldsa87_pubkey(&conn)
+        .ok()
+        .map(|pk| sha384_bytes(&pk))
+        .or(target_fp);
+    let (resolved_id, meta_name) = match resolved_fp48 {
+        Some(fp) => {
             if let Some((_, id, name)) = trusted_meta.iter().find(|(k, _, _)| k == &fp) {
                 (*id, Some(name.clone()))
             } else {
@@ -3119,22 +5408,12 @@ async fn dial_single_target(
                 (target.device_id.unwrap_or(fallback), None)
             }
         }
-        Err(_) => (target.device_id.unwrap_or([0_u8; 16]), None),
+        None => (target.device_id.unwrap_or([0_u8; 16]), None),
     };
     let fallback_name = meta_name
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| target.fallback_name.clone());
 
-    let probe_res = tokio::select! {
-        _ = wait_cancel_gen(&mut cancel_rx, start_cancel_gen) => {
-            conn.close(0u32.into(), b"wakeup-cancelled");
-            if let Some(mut relay) = relay_guard.take() {
-                relay.shutdown();
-            }
-            return None;
-        }
-        res = probe_peer_rtt(&conn, Duration::from_millis(PROBE_PING_TIMEOUT_MS)) => res,
-    };
     let (
         rtt_ms,
         device_name,
@@ -3143,40 +5422,70 @@ async fn dial_single_target(
         has_neural,
         clipboard_sync_enabled,
         peer_max_rank_candidate_chars,
-    ) = match probe_res {
-        Ok((rtt, pong)) => {
-            let clean_name = sanitize_device_name(&pong.device_name)
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(fallback_name);
-            let local_cap = MAX_RANK_CANDIDATE_CHARS.max(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS);
-            let peer_max_chars = pong
-                .max_rank_candidate_chars
-                .map(usize::from)
-                .unwrap_or(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS)
-                .clamp(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS, local_cap);
-            (
-                rtt,
-                clean_name,
-                pong.infer_benchmark_ms.clamp(1, 200),
-                pong.on_ac_power,
-                pong.has_neural,
-                pong.clipboard_sync_enabled,
-                peer_max_chars,
-            )
+        telemetry_probed,
+    ) = if target.needs_sync_probe {
+        let probe_res = tokio::select! {
+            _ = wait_cancel_gen(&mut cancel_rx, start_cancel_gen) => {
+                conn.close(0u32.into(), b"wakeup-cancelled");
+                if let Some(mut relay) = relay_guard.take() {
+                    relay.shutdown();
+                }
+                return None;
+            }
+            res = probe_peer_rtt_for_mode(&conn, wire_mode, Duration::from_millis(PROBE_PING_TIMEOUT_MS)) => res,
+        };
+        match probe_res {
+            Ok((rtt, pong)) => {
+                let clean_name = sanitize_device_name(&pong.device_name)
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(fallback_name);
+                let local_cap = MAX_RANK_CANDIDATE_CHARS.max(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS);
+                let peer_max_chars = pong
+                    .max_rank_candidate_chars
+                    .map(usize::from)
+                    .unwrap_or(MAX_RANK_CANDIDATE_CHARS)
+                    .clamp(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS, local_cap);
+                (
+                    rtt,
+                    clean_name,
+                    pong.infer_benchmark_ms.clamp(1, 200),
+                    pong.on_ac_power,
+                    pong.has_neural,
+                    pong.clipboard_sync_enabled,
+                    peer_max_chars,
+                    true,
+                )
+            }
+            Err(_) => {
+                let est_rtt = u32::try_from(conn.rtt().as_millis()).unwrap_or(10).max(1);
+                (
+                    est_rtt,
+                    fallback_name,
+                    target.fallback_infer_ms.clamp(1, 200),
+                    target.fallback_on_ac,
+                    true,
+                    false,
+                    MAX_RANK_CANDIDATE_CHARS,
+                    false,
+                )
+            }
         }
-        Err(_) => {
-            let est_rtt = u32::try_from(conn.rtt().as_millis()).unwrap_or(10);
-            (
-                est_rtt,
-                fallback_name,
-                target.fallback_infer_ms.clamp(1, 200),
-                target.fallback_on_ac,
-                true,
-                false,
-                LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS,
-            )
-        }
+    } else {
+        // Wave 3 (§4.3): zero serial `probe_peer_rtt` RTT penalty after connect!
+        // Use QUIC handshake `conn.rtt()` immediately and refresh peer telemetry asynchronously
+        // after `install_probed_winner`.
+        let est_rtt = u32::try_from(conn.rtt().as_millis()).unwrap_or(1).max(1);
+        (
+            est_rtt,
+            fallback_name,
+            target.fallback_infer_ms.clamp(1, 200),
+            target.fallback_on_ac,
+            true,
+            false,
+            MAX_RANK_CANDIDATE_CHARS,
+            false,
+        )
     };
 
     let probe = ComputePeerProbe {
@@ -3199,9 +5508,15 @@ async fn dial_single_target(
     };
     Some(ProbedCandidate {
         conn,
+        wire_mode,
+        negotiated_profile,
+        peer_fp48: resolved_fp48,
+        cutoff_guard,
+        subkey_fallback_triggered,
         probe,
         info,
         peer_max_rank_candidate_chars,
+        telemetry_probed,
         relay: relay_guard,
         telemetry,
         signal_base_url: target.signal_base_url,
@@ -3262,11 +5577,23 @@ fn rank_cloud_compute_candidates(peers: &[MergedCloudPeer]) -> Vec<MergedCloudPe
     compute_peers
 }
 
-fn select_probed_winner(mut results: Vec<ProbedCandidate>) -> Option<ProbedCandidate> {
-    if results.is_empty() {
-        return None;
+fn select_probed_winner(results: Vec<ProbedCandidate>) -> Option<ProbedCandidate> {
+    let (winner, secondary) = select_probed_winner_with_secondary(results);
+    if let Some(sec) = secondary {
+        close_probed_candidates(vec![sec], b"not-selected");
     }
-    results.sort_by_key(|r| (r.info.channel == "RELAY", !r.info.is_lan));
+    winner
+}
+
+/// Selects the primary winner and, when `SdrNativeV1` is negotiated, optionally retains ONE
+/// heterogeneous secondary leg to the same peer (`ActiveActiveDuplicate`, `190 §6.3(2)`).
+fn select_probed_winner_with_secondary(
+    mut results: Vec<ProbedCandidate>,
+) -> (Option<ProbedCandidate>, Option<ProbedCandidate>) {
+    if results.is_empty() {
+        return (None, None);
+    }
+    results.sort_by_key(|r| (channel_priority_rank(&r.info.channel), !r.info.is_lan));
     let probes: Vec<ComputePeerProbe> = results.iter().map(|r| r.probe.clone()).collect();
     let winner_idx = select_best_compute_peer(&probes)
         .and_then(|best_id| results.iter().position(|r| r.probe.device_id == best_id))
@@ -3278,15 +5605,30 @@ fn select_probed_winner(mut results: Vec<ProbedCandidate>) -> Option<ProbedCandi
                     (
                         r.probe.effective_ms(),
                         r.probe.quic_rtt_ms,
-                        r.info.channel == "RELAY",
+                        channel_priority_rank(&r.info.channel),
                         !r.info.is_lan,
                     )
                 })
                 .map_or(0, |(idx, _)| idx)
         });
     let winner = results.swap_remove(winner_idx);
+    let secondary = if winner.wire_mode == SdrWireMode::SdrNativeV1 && winner.peer_fp48.is_some()
+    {
+        let winner_v4 = winner.conn.remote_address().is_ipv4();
+        results
+            .iter()
+            .position(|r| {
+                r.wire_mode == SdrWireMode::SdrNativeV1
+                    && r.peer_fp48 == winner.peer_fp48
+                    && (r.info.channel != winner.info.channel
+                        || r.conn.remote_address().is_ipv4() != winner_v4)
+            })
+            .map(|idx| results.swap_remove(idx))
+    } else {
+        None
+    };
     close_probed_candidates(results, b"not-selected");
-    Some(winner)
+    (Some(winner), secondary)
 }
 
 /// Merges ephemeral cloud `/peers` snapshots strictly against our locally verified `PeerDirectory`
@@ -3456,6 +5798,8 @@ fn build_dial_targets(
             stun_v4: stun,
             fallback_infer_ms: u32::try_from(entry.infer_benchmark_ms.max(1)).unwrap_or(4),
             fallback_on_ac: entry.on_ac_power,
+            has_cloud_telemetry: true,
+            needs_sync_probe: false,
         });
     }
 
@@ -3512,6 +5856,8 @@ fn build_dial_targets(
                 stun_v4: None,
                 fallback_infer_ms: 4,
                 fallback_on_ac: true,
+                has_cloud_telemetry: false,
+                needs_sync_probe: false,
             });
         }
     }
@@ -3541,6 +5887,8 @@ fn build_dial_targets(
                 stun_v4: None,
                 fallback_infer_ms: 4,
                 fallback_on_ac: true,
+                has_cloud_telemetry: false,
+                needs_sync_probe: false,
             });
         }
     }
@@ -3559,6 +5907,8 @@ fn build_dial_targets(
                 stun_v4: None,
                 fallback_infer_ms: 4,
                 fallback_on_ac: true,
+                has_cloud_telemetry: false,
+                needs_sync_probe: false,
             });
         }
     }
@@ -3583,6 +5933,8 @@ fn build_dial_targets(
                 stun_v4: None,
                 fallback_infer_ms: 4,
                 fallback_on_ac: true,
+                has_cloud_telemetry: false,
+                needs_sync_probe: false,
             });
         }
     }
@@ -3590,17 +5942,20 @@ fn build_dial_targets(
 }
 
 struct MobileP2pState {
+    self_slot: Weak<Mutex<Option<MobileP2pState>>>,
     runtime: Option<Arc<tokio::runtime::Runtime>>,
     local_device_id: [u8; 16],
     local_device_id_hex: String,
     identity_seed: [u8; MLDSA87_SEED_BYTES],
     revoked_peer_ids: HashSet<[u8; 16]>,
     revoked_pubkey_sha384: HashSet<[u8; SHA384_BYTES]>,
+    revoked_ed25519_tombstones: Arc<Mutex<Vec<RevokedEd25519TombstoneWire>>>,
     local_pinned_pubkeys: Vec<[u8; MLDSA87_PUBKEY_BYTES]>,
     local_trusted_meta: Vec<TrustedPeerMeta>,
     peer_directory_peers: Vec<TrustedPeer>,
     trust_state: Arc<Mutex<ServerTrustState>>,
     trusted_meta: TrustedPeerMetaList,
+    session_pool: PeerSessionStorePool,
     client_v4: Arc<P2pClient>,
     client_v6: Option<Arc<P2pClient>>,
     peer_addr: Option<SocketAddr>,
@@ -3623,17 +5978,54 @@ struct MobileP2pState {
     relay_map_envelope: Option<SignedEnvelope>,
     relay_map_seq: u64,
     relay_map_sha384: Option<Vec<u8>>,
+    sdr_relay_map_v3: Option<VerifiedSdrRelayMapV3>,
+    sdr_relay_map_v3_seq: i64,
+    sdr_relay_map_v3_sha384: Option<Vec<u8>>,
+    sdr_relay_map_v3_hub_url: Option<String>,
+    peer_ed25519_pubkeys: Arc<Mutex<HashMap<[u8; SHA384_BYTES], [u8; 32]>>>,
+    peer_caps: Arc<Mutex<HashMap<[u8; SHA384_BYTES], Vec<String>>>>,
+    peer_force_cnsa2_strict: HashMap<[u8; SHA384_BYTES], bool>,
+    sensitive_cutoff: SensitiveCutoffHandle,
+    cutoff_conn_guard: Option<CutoffConnGuard>,
     conn: Option<P2pConnection>,
+    secondary_conn: Option<P2pConnection>,
+    secondary_cutoff_guard: Option<CutoffConnGuard>,
+    secondary_relay: Option<ActiveRelayResources>,
+    secondary_listener_task: Option<tokio::task::JoinHandle<()>>,
+    secondary_datagram_rx_task: Option<tokio::task::JoinHandle<()>>,
+    secondary_dial_task: Option<tokio::task::JoinHandle<()>>,
+    secondary_dial_cutoff_id: Option<(SensitiveCutoffHandle, u64)>,
+    secondary_channel: Option<String>,
+    secondary_profile: Option<CryptoProfileId>,
+    active_wire_mode: SdrWireMode,
+    active_profile: CryptoProfileId,
+    active_peer_fp48: Option<[u8; SHA384_BYTES]>,
+    subkey_confirmed: Arc<AtomicBool>,
+    sdr_session: Arc<Mutex<PeerSdrClientSession>>,
+    subkey_bind_task: Option<tokio::task::JoinHandle<()>>,
+    session_nonce: u64,
+    client_instance_nonce: [u8; 16],
+    promote_generation: Arc<AtomicU64>,
+    orchestrator: PathOrchestrator,
+    orchestrator_origin: Instant,
+    draining_conns: Vec<DrainingConnHandle>,
+    cold_promote_task: Option<tokio::task::JoinHandle<()>>,
+    local_filtered_ips: Arc<Mutex<LocalNicSnapshot>>,
     active_relay: Option<ActiveRelayResources>,
     active_peer: Option<ActivePeerInfoFfi>,
     peer_max_rank_candidate_chars: Option<usize>,
+    active_peer_bg_update: ActivePeerTelemetrySlot,
     active_relay_node_url: Option<String>,
+    udp_relay_blocked: bool,
+    udp_relay_blocked_until: Option<Instant>,
+    cnur_v3_backoff_until: HashMap<[u8; SHA384_BYTES], Instant>,
     last_nat_type: NatType,
     self_stun_cache: Option<(Instant, DualStunResult)>,
     consecutive_timeouts: u32,
     consecutive_dial_failures: u32,
     last_election_at: Option<Instant>,
     cooldown_until: Option<Instant>,
+    node_cooldowns: HashMap<String, (Instant, Option<&'static str>)>,
     cached_cloud_peers: Option<(Instant, Vec<MergedCloudPeer>)>,
     last_direct_fail_reason: String,
     hub_unauthorized_token_sha384: Arc<Mutex<Option<String>>>,
@@ -3645,7 +6037,9 @@ struct MobileP2pState {
     incoming_clipboard: Arc<Mutex<Vec<ClipboardSyncItemFfi>>>,
     listener_task: Option<tokio::task::JoinHandle<()>>,
     datagram_rx_task: Option<tokio::task::JoinHandle<()>>,
+    telemetry_probe_task: Option<tokio::task::JoinHandle<()>>,
     datagram_waiters: DatagramWaiterMap,
+    datagram_rx_routers: Arc<AtomicUsize>,
     #[cfg(test)]
     enable_l0_lan_probe_in_test: bool,
     #[cfg(test)]
@@ -3681,29 +6075,1058 @@ impl MobileP2pState {
         }
     }
 
-    fn close_active_conn(&mut self, reason: &[u8]) {
+    fn apply_bg_telemetry_if_ready(&mut self) {
+        let Some(conn_id) = self.conn.as_ref().map(|c| c.stable_id()) else {
+            return;
+        };
+        let update = self
+            .active_peer_bg_update
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((upd_conn_id, info, max_chars)) = update {
+            if upd_conn_id == conn_id {
+                self.active_peer = Some(info);
+                self.peer_max_rank_candidate_chars = Some(max_chars);
+            }
+        }
+    }
+
+    fn orchestrator_now_ms(&self) -> u64 {
+        u64::try_from(self.orchestrator_origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn channel_to_path_kind(channel: &str) -> PathKind {
+        match channel {
+            "LAN" => PathKind::Lan,
+            "OVERLAY" => PathKind::Overlay,
+            "IPv6" => PathKind::Ipv6,
+            "STUN" => PathKind::Stun,
+            "UDP_RELAY" => PathKind::UdpRelay,
+            _ => PathKind::WssRelay,
+        }
+    }
+
+    fn abort_secondary_dial_task(&mut self) {
+        if let Some(task) = self.secondary_dial_task.take() {
+            task.abort();
+        }
+        if let Some((cutoff, id)) = self.secondary_dial_cutoff_id.take() {
+            cutoff.unregister_relay_abort(id);
+        }
+    }
+
+    fn close_secondary_conn(&mut self, reason: &[u8]) {
+        self.abort_secondary_dial_task();
+        if let Some(task) = self.secondary_listener_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.secondary_datagram_rx_task.take() {
+            task.abort();
+        }
+        self.secondary_cutoff_guard.take();
+        if let Some(conn) = self.secondary_conn.take() {
+            let cid = conn.stable_id() as u64;
+            conn.close(0u32.into(), reason);
+            let now = self.orchestrator_now_ms();
+            self.orchestrator
+                .handle_input(now, PathInput::ConnectionClosed { conn_id: cid });
+            let _ = self.orchestrator.drain_outputs();
+        }
+        if let Some(mut relay) = self.secondary_relay.take() {
+            relay.shutdown();
+        }
+        self.secondary_channel = None;
+        self.secondary_profile = None;
+        self.orchestrator
+            .set_redundancy_mode(PathRedundancyMode::SinglePrimaryMbb);
+        if self.conn.is_none() {
+            if let Ok(mut sdr) = self.sdr_session.lock() {
+                sdr.purge_volatile();
+            }
+        }
+    }
+
+    /// Promotes a live `secondary_conn` to primary while preserving `boot_epoch_id`,
+    /// `datagram_waiters`, and `datagram_rx_routers` (`R2-P0-02`).
+    fn promote_secondary_to_primary(&mut self, reason: &[u8]) -> bool {
+        if self
+            .secondary_conn
+            .as_ref()
+            .is_none_or(|c| c.close_reason().is_some())
+        {
+            return false;
+        }
         if let Some(task) = self.listener_task.take() {
             task.abort();
         }
         if let Some(task) = self.datagram_rx_task.take() {
             task.abort();
         }
+        self.cutoff_conn_guard.take();
+        if let Some(old_primary) = self.conn.take() {
+            let cid = old_primary.stable_id() as u64;
+            old_primary.close(0u32.into(), reason);
+            let now = self.orchestrator_now_ms();
+            self.orchestrator
+                .handle_input(now, PathInput::ConnectionClosed { conn_id: cid });
+            let _ = self.orchestrator.drain_outputs();
+        }
+        if let Some(mut r) = self.active_relay.take() {
+            r.shutdown();
+        }
+        self.conn = self.secondary_conn.take();
+        self.cutoff_conn_guard = self.secondary_cutoff_guard.take();
+        self.active_relay = self.secondary_relay.take();
+        self.listener_task = self.secondary_listener_task.take();
+        self.datagram_rx_task = self.secondary_datagram_rx_task.take();
+        if let Some(sec_prof) = self.secondary_profile.take() {
+            self.active_profile = sec_prof;
+        }
+        if let (Some(info), Some(ch)) = (self.active_peer.as_mut(), self.secondary_channel.take()) {
+            info.is_lan = ch == "LAN";
+            info.channel = ch;
+        }
+        self.orchestrator
+            .set_redundancy_mode(PathRedundancyMode::SinglePrimaryMbb);
+        true
+    }
+
+    /// Attaches a heterogeneous hot-standby secondary `SdrNativeV1` leg (`ActiveActiveDuplicate`,
+    /// `190 §6.3(2)`, `R1-P1-04`, `CA-P1-01`), sharing `datagram_waiters` and `sdr_session` with
+    /// primary and registering `hard_expire_in_ms` via `ImePathOrchestrator::register_secondary_leg`.
+    pub(crate) fn attach_secondary_leg(
+        &mut self,
+        conn: P2pConnection,
+        channel: String,
+        profile: CryptoProfileId,
+        relay: Option<ActiveRelayResources>,
+        cutoff_guard: Option<CutoffConnGuard>,
+        hard_expire_in_ms: u64,
+    ) -> Result<(), FfiError> {
+        if self.active_wire_mode != SdrWireMode::SdrNativeV1
+            || self.conn.as_ref().is_none_or(|c| c.close_reason().is_some())
+        {
+            conn.close(0u32.into(), b"no-primary");
+            if let Some(mut r) = relay {
+                r.shutdown();
+            }
+            return Err(FfiError::Engine(
+                "cannot attach secondary leg without live SdrNativeV1 primary".to_owned(),
+            ));
+        }
+        let rt = self.rt_arc()?;
+        self.close_secondary_conn(b"replaced");
+        let cid = conn.stable_id() as u64;
+        let kind = Self::channel_to_path_kind(&channel);
+        let rtt_ms = u32::try_from(conn.rtt().as_millis()).unwrap_or(1).max(1);
+        let effective_hard_expire_ms = hard_expire_in_ms
+            .max(relay.as_ref().map_or(0, |r| r.hard_expire_in_ms));
+        self.secondary_listener_task = Some(spawn_incoming_bi_listener(
+            &rt,
+            conn.clone(),
+            self.active_wire_mode,
+            Arc::clone(&self.pending_lua),
+            Arc::clone(&self.clipboard_sync_enabled),
+            Arc::clone(&self.incoming_clipboard),
+            Arc::clone(&self.datagram_waiters),
+            Arc::clone(&self.sdr_session),
+            Arc::clone(&self.subkey_confirmed),
+        ));
+        self.secondary_datagram_rx_task = Some(spawn_datagram_rx_router(
+            &rt,
+            conn.clone(),
+            self.active_wire_mode,
+            Arc::clone(&self.datagram_waiters),
+            Arc::clone(&self.datagram_rx_routers),
+            Arc::clone(&self.sdr_session),
+            Arc::clone(&self.subkey_confirmed),
+        ));
+        self.secondary_cutoff_guard = cutoff_guard;
+        self.secondary_relay = relay;
+        self.secondary_channel = Some(channel);
+        self.secondary_profile = Some(profile);
+        self.secondary_conn = Some(conn);
+        self.orchestrator
+            .set_redundancy_mode(PathRedundancyMode::ActiveActiveDuplicate);
+        let now_ms = self.orchestrator_now_ms();
+        self.orchestrator.register_secondary_leg(
+            now_ms,
+            cid,
+            kind,
+            rtt_ms,
+            effective_hard_expire_ms,
+        );
+        let _ = self.orchestrator.drain_outputs();
+        Ok(())
+    }
+
+    /// Spawns a non-blocking background dialer for a heterogeneous hot-standby secondary leg
+    /// (`ActiveActiveDuplicate`, `190 §6.3(2)`, `CA-P1-01`) when an `SdrNativeV1` primary is
+    /// active without a secondary leg. Zero latency is added to primary cold-start.
+    fn maybe_spawn_background_secondary_leg(&mut self) {
+        if self.active_wire_mode != SdrWireMode::SdrNativeV1
+            || self.secondary_conn.is_some()
+            || self.orchestrator.lifecycle() != LifecycleMode::Active
+            || self
+                .sensitive_cutoff
+                .ensure_unsealed(self.sensitive_cutoff.current_epoch())
+                .is_err()
+            || self.self_slot.strong_count() == 0
+        {
+            return;
+        }
+        let Some(primary_conn) = self
+            .conn
+            .as_ref()
+            .filter(|c| c.close_reason().is_none())
+        else {
+            return;
+        };
+        let Some(primary_fp) = self.active_peer_fp48 else {
+            return;
+        };
+        let Ok(rt) = self.rt_arc() else {
+            return;
+        };
+
+        let primary_stable_id = primary_conn.stable_id();
+        let primary_remote = primary_conn.remote_address();
+        let primary_channel = self
+            .active_peer
+            .as_ref()
+            .map(|p| p.channel.as_str())
+            .unwrap_or("LAN");
+        let primary_is_relay =
+            self.active_relay.is_some() || is_relay_channel(primary_channel);
+        let primary_dev_id = self
+            .trusted_meta
+            .iter()
+            .find(|(fp, _, _)| *fp == primary_fp)
+            .map(|(_, id, _)| *id)
+            .unwrap_or([0_u8; 16]);
+
+        // 1. Collect heterogeneous direct candidates for this peer (prefer opposite IP family first,
+        //    then distinct alternate interface/loopback addresses).
+        let mut direct_candidates: Vec<(SocketAddr, &'static str, bool)> = Vec::new();
+        let mut seen_addrs: HashSet<SocketAddr> = HashSet::new();
+        seen_addrs.insert(primary_remote);
+        let has_v6 = self.client_v6.is_some();
+
+        let mut push_direct = |addr: SocketAddr, label: &'static str| {
+            if addr.port() == 0 || is_virtual_relay_addr(addr) || !seen_addrs.insert(addr) {
+                return;
+            }
+            let use_v6 = addr.is_ipv6();
+            if use_v6 && !has_v6 {
+                return;
+            }
+            direct_candidates.push((addr, label, use_v6));
+        };
+
+        let mut cloud_signal_url: Option<String> = None;
+        if primary_dev_id != [0_u8; 16] {
+            if let Some((_, peers)) = self.cached_cloud_peers.as_ref() {
+                if let Some(cp) = peers.iter().find(|p| p.device_id == primary_dev_id) {
+                    if !cp.signal_base_url.trim().is_empty() {
+                        cloud_signal_url = Some(cp.signal_base_url.clone());
+                    }
+                    if primary_remote.is_ipv4() {
+                        for raw in &cp.ipv6_addrs {
+                            if let Ok(a) = raw.parse::<SocketAddr>() {
+                                if a.is_ipv6() {
+                                    let lbl = match a.ip() {
+                                        IpAddr::V6(v6) if is_tailscale_ipv6(v6) => "OVERLAY",
+                                        _ => "IPv6",
+                                    };
+                                    push_direct(a, lbl);
+                                }
+                            }
+                        }
+                    } else {
+                        for raw in &cp.lan_addrs {
+                            if let Ok(a) = raw.parse::<SocketAddr>() {
+                                if a.is_ipv4() {
+                                    let lbl = if is_overlay_candidate_ip(a.ip()) {
+                                        "OVERLAY"
+                                    } else {
+                                        "LAN"
+                                    };
+                                    push_direct(a, lbl);
+                                }
+                            }
+                        }
+                        if let Some(stun_s) = cp.stun_ipv4.as_deref() {
+                            if let Ok(a) = stun_s.trim().parse::<SocketAddr>() {
+                                if a.is_ipv4() {
+                                    push_direct(a, "STUN");
+                                }
+                            }
+                        }
+                    }
+                    for raw in &cp.lan_addrs {
+                        if let Ok(a) = raw.parse::<SocketAddr>() {
+                            let lbl = if is_overlay_candidate_ip(a.ip()) {
+                                "OVERLAY"
+                            } else if a.is_ipv6() {
+                                "IPv6"
+                            } else {
+                                "LAN"
+                            };
+                            push_direct(a, lbl);
+                        }
+                    }
+                }
+            }
+            if let Some(cached) = self
+                .cached_lan_addrs
+                .iter()
+                .find(|c| c.device_id == primary_dev_id)
+            {
+                for raw in &cached.addrs {
+                    if let Ok(a) = raw.parse::<SocketAddr>() {
+                        let lbl = if a.is_ipv6() { "IPv6" } else { "LAN" };
+                        push_direct(a, lbl);
+                    }
+                }
+            }
+        }
+        // Check `peer_addr` and `extra_lan_addrs` (opposite IP family first, then distinct IP).
+        let mut local_alt: Vec<SocketAddr> = Vec::new();
+        if let Some(p_addr) = self.peer_addr {
+            local_alt.push(p_addr);
+        }
+        local_alt.extend(self.extra_lan_addrs.iter().copied());
+        for &a in &local_alt {
+            if a.is_ipv4() != primary_remote.is_ipv4() {
+                let lbl = if a.is_ipv6() { "IPv6" } else { "LAN" };
+                push_direct(a, lbl);
+            }
+        }
+        for &a in &local_alt {
+            if a.is_ipv4() == primary_remote.is_ipv4() {
+                let lbl = if a.is_ipv6() { "IPv6" } else { "LAN" };
+                push_direct(a, lbl);
+            }
+        }
+
+        // 2. Optional `:3479` CNUR v3 hot-standby relay plan (ONLY when primary is direct, so
+        //    we never open a second relay when primary is already on relay).
+        struct BgCnurV3Plan {
+            target_dev_id: [u8; 16],
+            sig_url: String,
+            relay_node_id: Option<String>,
+            passport: Zeroizing<String>,
+            v3_map: VerifiedSdrRelayMapV3,
+            allow_dev: bool,
+        }
+        let now_instant = Instant::now();
+        let now_unix = now_unix_secs();
+        let peer_has_cnur_v3 = self
+            .peer_caps
+            .lock()
+            .ok()
+            .is_some_and(|m| {
+                m.get(&primary_fp)
+                    .is_some_and(|caps| caps.iter().any(|c| c == CAP_CNUR_V3))
+            });
+        let peer_v3_backed_off = self
+            .cnur_v3_backoff_until
+            .get(&primary_fp)
+            .is_some_and(|u| *u > now_instant);
+        let cloud_v3_plan = if !primary_is_relay
+            && primary_dev_id != [0_u8; 16]
+            && self.device_token.is_some()
+            && !self.udp_relay_blocked
+            && peer_has_cnur_v3
+            && !peer_v3_backed_off
+        {
+            self.passport
+                .as_ref()
+                .filter(|p| !p.is_empty())
+                .and_then(|passport| {
+                    let v3_map = self.sdr_relay_map_v3.as_ref().filter(|m| {
+                        m.expires_at > now_unix.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS)
+                    })?;
+                    let preferred_sig = cloud_signal_url
+                        .or_else(|| self.active_relay_node_url.clone());
+                    let chosen_node = preferred_sig
+                        .as_deref()
+                        .and_then(|u| {
+                            v3_map.nodes.iter().find(|n| {
+                                n.signal_base_url.trim_end_matches('/')
+                                    == u.trim_end_matches('/')
+                                    && n.udp_relay_v3_addr
+                                        .as_deref()
+                                        .is_some_and(|a| !a.trim().is_empty())
+                            })
+                        })
+                        .or_else(|| {
+                            v3_map.nodes.iter().find(|n| {
+                                n.udp_relay_v3_addr
+                                    .as_deref()
+                                    .is_some_and(|a| !a.trim().is_empty())
+                                    && !self
+                                        .node_cooldowns
+                                        .get(&n.id)
+                                        .is_some_and(|(until, _)| *until > now_instant)
+                            })
+                        })?;
+                    if self
+                        .node_cooldowns
+                        .get(&chosen_node.id)
+                        .is_some_and(|(until, _)| *until > now_instant)
+                    {
+                        return None;
+                    }
+                    Some(BgCnurV3Plan {
+                        target_dev_id: primary_dev_id,
+                        sig_url: chosen_node.signal_base_url.clone(),
+                        relay_node_id: Some(chosen_node.id.clone()),
+                        passport: Zeroizing::new((**passport).clone()),
+                        v3_map: v3_map.clone(),
+                        allow_dev: is_dev_loopback_hub_url(&self.hub_base_url),
+                    })
+                })
+        } else {
+            None
+        };
+
+        if direct_candidates.is_empty() && cloud_v3_plan.is_none() {
+            return;
+        }
+
+        self.abort_secondary_dial_task();
+        let self_slot = self.self_slot.clone();
+        let dial_prof = Arc::new(self.build_dial_profile_ctx());
+        let start_epoch = dial_prof.start_epoch;
+        let cutoff = dial_prof.cutoff.clone();
+        let client_v4 = Arc::clone(&self.client_v4);
+        let client_v6 = self.client_v6.clone();
+        let cancel_rx = self.cancel_tx.subscribe();
+        let start_cancel_gen = *cancel_rx.borrow();
+        let task_cutoff_slot: Arc<Mutex<Option<(SensitiveCutoffHandle, u64)>>> =
+            Arc::new(Mutex::new(None));
+        let task_cutoff_slot_bg = Arc::clone(&task_cutoff_slot);
+        struct UnregisterAbortOnDrop(Arc<Mutex<Option<(SensitiveCutoffHandle, u64)>>>);
+        impl Drop for UnregisterAbortOnDrop {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.0.lock() {
+                    if let Some((c, id)) = g.take() {
+                        c.unregister_relay_abort(id);
+                    }
+                }
+            }
+        }
+        let drop_unregister = UnregisterAbortOnDrop(Arc::clone(&task_cutoff_slot));
+
+        let task = rt.spawn(async move {
+            let _unregister_guard = drop_unregister;
+            if cutoff.ensure_unsealed(start_epoch).is_err()
+                || *cancel_rx.borrow() != start_cancel_gen
+            {
+                return;
+            }
+            let mut connected: Option<(
+                ConnectedPeerLeg,
+                &'static str,
+                Option<ActiveRelayResources>,
+                u64,
+            )> = None;
+
+            // Phase A: try zero-quota heterogeneous direct legs first.
+            for (addr, label, use_v6) in direct_candidates {
+                if cutoff.ensure_unsealed(start_epoch).is_err()
+                    || *cancel_rx.borrow() != start_cancel_gen
+                {
+                    return;
+                }
+                let client = if use_v6 {
+                    let Some(ref c6) = client_v6 else {
+                        continue;
+                    };
+                    Arc::clone(c6)
+                } else {
+                    Arc::clone(&client_v4)
+                };
+                let tprof = match label {
+                    "LAN" => TransportProfile::Lan,
+                    _ => TransportProfile::OverlayOrDirectWan,
+                };
+                let mut cancel_rx_i = cancel_rx.clone();
+                let leg_opt = tokio::select! {
+                    biased;
+                    _ = wait_cancel_gen(&mut cancel_rx_i, start_cancel_gen) => return,
+                    res = tokio::time::timeout(
+                        Duration::from_millis(2_500),
+                        connect_single_with_multi_profile_fallback_with_rtt(
+                            &client,
+                            addr,
+                            Some(primary_fp),
+                            tprof,
+                            Some(&dial_prof),
+                            None,
+                        ),
+                    ) => res.ok().flatten(),
+                };
+                if let Some(leg) = leg_opt {
+                    if leg.1 == SdrWireMode::SdrNativeV1 {
+                        connected = Some((leg, label, None, 0));
+                        break;
+                    }
+                    leg.0.close(0u32.into(), b"secondary-legacy-wire");
+                }
+            }
+
+            // Phase B: if no direct secondary succeeded, optionally establish `:3479` CNUR v3.
+            if connected.is_none() {
+                if let Some(plan) = cloud_v3_plan {
+                    if cutoff.ensure_unsealed(start_epoch).is_err()
+                        || *cancel_rx.borrow() != start_cancel_gen
+                    {
+                        return;
+                    }
+                    let sig_url = plan.sig_url.clone();
+                    let pass_v3 = Zeroizing::new((*plan.passport).clone());
+                    let target_dev_id = plan.target_dev_id;
+                    let mut cancel_rx_v3 = cancel_rx.clone();
+                    let open_res = tokio::select! {
+                        biased;
+                        _ = wait_cancel_gen(&mut cancel_rx_v3, start_cancel_gen) => return,
+                        res = tokio::task::spawn_blocking(move || {
+                            let nc = RelayNodeClient::new_with_timeout(&sig_url, RELAY_OPEN_TIMEOUT)?;
+                            nc.open_relay_sdr(&pass_v3, &target_dev_id, RelayTransportKind::Udp, Some(3))
+                        }) => res.ok(),
+                    };
+                    match open_res {
+                        Some(Ok(v3_resp)) => {
+                            let v3_leg_opt = v3_resp.legs.as_ref().and_then(|legs| {
+                                legs.iter()
+                                    .find(|l| l.kind == sdr_wire::PathLegKind::CnurV3)
+                            });
+                            let Some(v3_leg) = v3_leg_opt else {
+                                if let Some(slot_arc) = self_slot.upgrade() {
+                                    if let Ok(mut slot) = slot_arc.lock() {
+                                        if let Some(st) = slot.as_mut() {
+                                            st.cnur_v3_backoff_until
+                                                .insert(primary_fp, Instant::now() + CNUR_V3_BACKOFF_TTL);
+                                        }
+                                    }
+                                }
+                                return;
+                            };
+                            let v3_addr_str = v3_leg
+                                .udp_addr
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| v3_resp.udp_addr.trim());
+                            let v3_obf_b64 = v3_leg
+                                .udp_v3_obf_key_b64
+                                .as_ref()
+                                .map(sdr_wire::RedactedSecretB64::as_str)
+                                .unwrap_or("");
+                            if let (Ok((resolved_sa, obf_key)), Some(open_unix_sec)) = (
+                                plan.v3_map
+                                    .resolve_relay_udp_v3_target_async(
+                                        v3_resp.relay_id.trim(),
+                                        v3_addr_str,
+                                        v3_obf_b64,
+                                        plan.allow_dev || cfg!(test),
+                                    )
+                                    .await,
+                                v3_resp.server_open_unix_sec(),
+                            ) {
+                                if cutoff.ensure_unsealed(start_epoch).is_err() {
+                                    return;
+                                }
+                                if let (Ok(creds), Ok(sdr_slot)) = (
+                                    build_cnur_v3_credentials(
+                                        resolved_sa,
+                                        v3_resp.udp_session_token_b64.as_str(),
+                                        v3_resp.udp_binding_key_b64.as_str(),
+                                        obf_key,
+                                        open_unix_sec,
+                                        v3_resp.udp_max_payload_bytes,
+                                        v3_resp.udp_idle_timeout_s,
+                                    ),
+                                    client_v4.stun_mux().allocate_sdr_relay_slot(),
+                                ) {
+                                    let virtual_addr = sdr_slot.virtual_addr();
+                                    let mux = client_v4.stun_mux().clone();
+                                    if let Ok(v3_handle) = spawn_cnur_v3_relay_client(
+                                        creds,
+                                        CnurV3ClientConfig::default(),
+                                        sdr_slot,
+                                        None,
+                                    ) {
+                                        // RAII guard ensures `abort_secondary_dial_task()` / `enter_sensitive()`
+                                        // aborting this task during `wait_bound`/`wait_peer_bound` stops the
+                                        // CNUR v3 UDP pump, aborts/unregisters watcher, and closes slot (`R4-P0-01`).
+                                        let mut setup =
+                                            CnurV3SetupGuard::new(v3_handle, mux, virtual_addr);
+                                        let (v3_cutoff_tx, mut v3_cutoff_rx) =
+                                            tokio::sync::watch::channel(false);
+                                        let notify_guard = SignalBoolOnDrop(v3_cutoff_tx);
+                                        let v3_watcher = tokio::spawn(async move {
+                                            let _notify = notify_guard;
+                                            std::future::pending::<()>().await;
+                                        });
+                                        let Some(watcher_abort_id) = cutoff.register_relay_abort(
+                                            start_epoch,
+                                            v3_watcher.abort_handle(),
+                                        ) else {
+                                            v3_watcher.abort();
+                                            return;
+                                        };
+                                        setup.attach_watcher(
+                                            v3_watcher,
+                                            cutoff.clone(),
+                                            watcher_abort_id,
+                                        );
+                                        let mut cancel_rx_a = cancel_rx.clone();
+                                        let stage1a_res = tokio::select! {
+                                            biased;
+                                            _ = wait_cancel_gen(&mut cancel_rx_a, start_cancel_gen) => {
+                                                return;
+                                            }
+                                            _ = async { let _ = v3_cutoff_rx.wait_for(|v| *v).await; } => {
+                                                return;
+                                            }
+                                            res = setup
+                                                .v3_handle
+                                                .as_mut()
+                                                .expect("setup holds v3_handle")
+                                                .wait_bound(Duration::from_millis(
+                                                    CNUR_V3_STAGE1A_BIND_TIMEOUT_MS,
+                                                )) => res,
+                                        };
+                                        let Ok(bound_info) = stage1a_res else {
+                                            drop(setup);
+                                            if let Some(slot_arc) = self_slot.upgrade() {
+                                                if let Ok(mut slot) = slot_arc.lock() {
+                                                    if let Some(st) = slot.as_mut() {
+                                                        st.udp_relay_blocked = true;
+                                                        st.udp_relay_blocked_until =
+                                                            Some(Instant::now() + UDP_RELAY_BLOCKED_TTL);
+                                                    }
+                                                }
+                                            }
+                                            return;
+                                        };
+                                        let peer_res = if bound_info.peer_bound {
+                                            Ok(bound_info)
+                                        } else {
+                                            let mut cancel_rx_b = cancel_rx.clone();
+                                            tokio::select! {
+                                                biased;
+                                                _ = wait_cancel_gen(&mut cancel_rx_b, start_cancel_gen) => {
+                                                    return;
+                                                }
+                                                _ = async { let _ = v3_cutoff_rx.wait_for(|v| *v).await; } => {
+                                                    return;
+                                                }
+                                                res = setup
+                                                    .v3_handle
+                                                    .as_mut()
+                                                    .expect("setup holds v3_handle")
+                                                    .wait_peer_bound(Duration::from_millis(
+                                                        CNUR_V3_STAGE1B_PEER_TIMEOUT_MS,
+                                                    )) => res,
+                                            }
+                                        };
+                                        let Ok(peer_info) = peer_res else {
+                                            drop(setup);
+                                            if let Some(slot_arc) = self_slot.upgrade() {
+                                                if let Ok(mut slot) = slot_arc.lock() {
+                                                    if let Some(st) = slot.as_mut() {
+                                                        st.cnur_v3_backoff_until
+                                                            .insert(primary_fp, Instant::now() + CNUR_V3_BACKOFF_TTL);
+                                                    }
+                                                }
+                                            }
+                                            return;
+                                        };
+                                        let Some((v3_handle, mux, virtual_addr)) =
+                                            setup.into_active_parts()
+                                        else {
+                                            return;
+                                        };
+                                        let rtt_hint = compute_cnur_v3_initial_rtt(
+                                            peer_info.measured_local_rtt,
+                                            40,
+                                        );
+                                        let hard_expire_ms =
+                                            v3_resp.hard_expire_in_ms.unwrap_or(1_800_000);
+                                        let owner_guard = AbortCnurV3OnDrop(Some(v3_handle));
+                                        let v3_owner = tokio::spawn(async move {
+                                            let _guard = owner_guard;
+                                            std::future::pending::<()>().await;
+                                        });
+                                        let Some(owner_abort_id) = cutoff.register_relay_abort(
+                                            start_epoch,
+                                            v3_owner.abort_handle(),
+                                        ) else {
+                                            v3_owner.abort();
+                                            mux.close_relay_slot_for_addr(virtual_addr);
+                                            return;
+                                        };
+                                        let (relay_cancel_tx, _) =
+                                            tokio::sync::watch::channel(false);
+                                        let mut relay_guard = ActiveRelayResources {
+                                            cancel_tx: relay_cancel_tx,
+                                            bridge_handle: None,
+                                            cnur_v3_owner: Some(v3_owner),
+                                            mux,
+                                            virtual_addr,
+                                            cutoff_abort_id: Some((
+                                                cutoff.clone(),
+                                                owner_abort_id,
+                                            )),
+                                            hard_expire_in_ms: hard_expire_ms,
+                                            closed: false,
+                                        };
+                                        let mut cancel_rx_q = cancel_rx.clone();
+                                        let leg_opt = tokio::select! {
+                                            biased;
+                                            _ = wait_cancel_gen(&mut cancel_rx_q, start_cancel_gen) => None,
+                                            res = tokio::time::timeout(
+                                                Duration::from_millis(UDP_RELAY_BLOCK_FALLBACK_MS),
+                                                connect_single_with_multi_profile_fallback_with_rtt(
+                                                    &client_v4,
+                                                    virtual_addr,
+                                                    Some(primary_fp),
+                                                    TransportProfile::UdpRelay,
+                                                    Some(&dial_prof),
+                                                    Some(rtt_hint),
+                                                ),
+                                            ) => res.ok().flatten(),
+                                        };
+                                        if let Some(leg) = leg_opt {
+                                            if leg.1 == SdrWireMode::SdrNativeV1 {
+                                                connected = Some((
+                                                    leg,
+                                                    "UDP_RELAY",
+                                                    Some(relay_guard),
+                                                    hard_expire_ms,
+                                                ));
+                                            } else {
+                                                leg.0.close(0u32.into(), b"secondary-legacy-wire");
+                                                relay_guard.shutdown();
+                                            }
+                                        } else {
+                                            relay_guard.shutdown();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(Err(err)) => {
+                            if let Some(slot_arc) = self_slot.upgrade() {
+                                if let Ok(mut slot) = slot_arc.lock() {
+                                    if let Some(st) = slot.as_mut() {
+                                        let now = Instant::now();
+                                        if err.is_protocol_version_mismatch() {
+                                            if let Some(ref nid) = plan.relay_node_id {
+                                                st.record_node_cooldown(
+                                                    nid.clone(),
+                                                    NODE_PROTO_MISMATCH_COOLDOWN,
+                                                    Some(DirectFailReason::ProtocolVersionMismatch.as_str()),
+                                                    now,
+                                                );
+                                            }
+                                        } else if err.is_daily_quota_exceeded()
+                                            || matches!(err, HubError::Status { status: 429, .. })
+                                        {
+                                            let secs = err
+                                                .retry_after_secs()
+                                                .unwrap_or(60)
+                                                .clamp(1, MAX_RETRY_AFTER_SECS);
+                                            if let Some(ref nid) = plan.relay_node_id {
+                                                st.record_node_cooldown(
+                                                    nid.clone(),
+                                                    Duration::from_secs(secs),
+                                                    Some(LOCAL_FAIL_DAILY_QUOTA_EXCEEDED),
+                                                    now,
+                                                );
+                                            }
+                                        } else if err.is_monthly_fuse_or_table_full() {
+                                            let secs = err
+                                                .retry_after_secs()
+                                                .unwrap_or(60)
+                                                .clamp(1, MAX_RETRY_AFTER_SECS);
+                                            if let Some(ref nid) = plan.relay_node_id {
+                                                st.record_node_cooldown(
+                                                    nid.clone(),
+                                                    Duration::from_secs(secs),
+                                                    Some(LOCAL_FAIL_MONTHLY_FUSE_TRIPPED),
+                                                    now,
+                                                );
+                                            }
+                                        } else if err.is_udp_relay_disabled() {
+                                            st.udp_relay_blocked = true;
+                                            st.udp_relay_blocked_until =
+                                                Some(now + UDP_RELAY_BLOCKED_TTL);
+                                        } else if matches!(
+                                            err,
+                                            HubError::Status {
+                                                status: 400 | 404 | 501,
+                                                ..
+                                            }
+                                        ) {
+                                            st.cnur_v3_backoff_until
+                                                .insert(primary_fp, now + CNUR_V3_BACKOFF_TTL);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+
+            let Some(((sec_conn, _wm, sec_prof, sec_cutoff_guard, _), sec_channel, mut sec_relay, sec_hard_expire_ms)) =
+                connected
+            else {
+                return;
+            };
+
+            // Re-validate state under `self_slot` lock (ZERO `.await` while locked!).
+            let mut stale_to_close: Option<(P2pConnection, Option<ActiveRelayResources>)> = None;
+            if let Some(slot_arc) = self_slot.upgrade() {
+                if let Ok(mut slot) = slot_arc.lock() {
+                    if let Some(st) = slot.as_mut() {
+                        let same_primary = st.conn.as_ref().is_some_and(|c| {
+                            c.stable_id() == primary_stable_id && c.close_reason().is_none()
+                        });
+                        let peer_pinned = st.trust_state.lock().ok().is_some_and(|g| {
+                            g.pinned_pubkeys.iter().any(|k| sha384_bytes(k) == primary_fp)
+                        });
+                        let subkey_ok = sec_prof != CryptoProfileId::HybridBalanced
+                            || st
+                                .peer_ed25519_pubkeys
+                                .lock()
+                                .ok()
+                                .is_some_and(|m| m.contains_key(&primary_fp));
+                        if cutoff.ensure_unsealed(start_epoch).is_ok()
+                            && *cancel_rx.borrow() == start_cancel_gen
+                            && st.orchestrator.lifecycle() == LifecycleMode::Active
+                            && st.active_wire_mode == SdrWireMode::SdrNativeV1
+                            && st.active_peer_fp48 == Some(primary_fp)
+                            && same_primary
+                            && st.secondary_conn.is_none()
+                            && peer_pinned
+                            && subkey_ok
+                        {
+                            // Detach self handle before `attach_secondary_leg` so `close_secondary_conn`
+                            // inside `attach_secondary_leg` does not abort the currently running task.
+                            st.secondary_dial_task = None;
+                            if let Some((c, id)) = st.secondary_dial_cutoff_id.take() {
+                                c.unregister_relay_abort(id);
+                            }
+                            if let Ok(mut g) = task_cutoff_slot_bg.lock() {
+                                *g = None;
+                            }
+                            let _ = st.attach_secondary_leg(
+                                sec_conn,
+                                sec_channel.to_owned(),
+                                sec_prof,
+                                sec_relay.take(),
+                                sec_cutoff_guard,
+                                sec_hard_expire_ms,
+                            );
+                        } else {
+                            stale_to_close = Some((sec_conn, sec_relay.take()));
+                        }
+                    } else {
+                        stale_to_close = Some((sec_conn, sec_relay.take()));
+                    }
+                } else {
+                    stale_to_close = Some((sec_conn, sec_relay.take()));
+                }
+            } else {
+                stale_to_close = Some((sec_conn, sec_relay.take()));
+            }
+            if let Some((conn, relay_opt)) = stale_to_close {
+                conn.close(0u32.into(), b"secondary-stale");
+                if let Some(mut r) = relay_opt {
+                    r.shutdown();
+                }
+            }
+        });
+
+        let Some(abort_id) = self
+            .sensitive_cutoff
+            .register_relay_abort(start_epoch, task.abort_handle())
+        else {
+            task.abort();
+            return;
+        };
+        if let Ok(mut g) = task_cutoff_slot.lock() {
+            *g = Some((self.sensitive_cutoff.clone(), abort_id));
+        }
+        self.secondary_dial_cutoff_id = Some((self.sensitive_cutoff.clone(), abort_id));
+        self.secondary_dial_task = Some(task);
+    }
+
+    fn close_active_conn(&mut self, reason: &[u8]) {
+        self.close_secondary_conn(reason);
+        if let Some(task) = self.listener_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.datagram_rx_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.telemetry_probe_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.cold_promote_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.subkey_bind_task.take() {
+            task.abort();
+        }
+        for handle in self.draining_conns.drain(..) {
+            handle.force_close(reason);
+        }
+        if let Ok(mut g) = self.active_peer_bg_update.lock() {
+            *g = None;
+        }
         if let Ok(mut map) = self.datagram_waiters.lock() {
             map.clear();
         }
+        self.cutoff_conn_guard.take();
         if let Some(conn) = self.conn.take() {
+            let cid = conn.stable_id() as u64;
             conn.close(0u32.into(), reason);
+            let now = self.orchestrator_now_ms();
+            self.orchestrator
+                .handle_input(now, PathInput::ConnectionClosed { conn_id: cid });
+            let _ = self.orchestrator.drain_outputs();
         }
         if let Some(mut relay) = self.active_relay.take() {
             relay.shutdown();
         }
+        // Reset `boot_epoch_id = 0` & volatile buffers ONLY once BOTH legs have dropped to 0.
+        if self.conn.is_none() && self.secondary_conn.is_none() {
+            if let Ok(mut sdr) = self.sdr_session.lock() {
+                sdr.purge_volatile();
+            }
+        }
         self.active_peer = None;
+        self.active_peer_fp48 = None;
+        self.active_wire_mode = SdrWireMode::LegacyCnimeV2;
+        self.active_profile = CryptoProfileId::Cnsa2Strict;
+        self.subkey_confirmed.store(false, Ordering::Release);
         self.peer_max_rank_candidate_chars = None;
+    }
+
+    fn enter_sensitive_cutoff(&mut self) {
+        let now = self.orchestrator_now_ms();
+        self.orchestrator.handle_input(
+            now,
+            PathInput::LifecycleChanged(LifecycleMode::SuspendedSensitive),
+        );
+        let outputs = self.orchestrator.drain_outputs();
+        let _ = self.apply_orchestrator_close_outputs(outputs);
+        self.close_active_conn(b"idle");
+        self.close_all_relay_slots();
+    }
+
+    fn apply_orchestrator_close_outputs(&mut self, outputs: Vec<PathOutput>) -> bool {
+        let mut closed_active = false;
+        for out in outputs {
+            match out {
+                PathOutput::CloseConnection { conn_id, reason } => {
+                    if self
+                        .secondary_conn
+                        .as_ref()
+                        .is_some_and(|c| c.stable_id() as u64 == conn_id)
+                    {
+                        self.close_secondary_conn(reason);
+                    } else if self
+                        .conn
+                        .as_ref()
+                        .is_some_and(|c| c.stable_id() as u64 == conn_id)
+                    {
+                        if reason == b"idle" || !self.promote_secondary_to_primary(reason) {
+                            self.close_active_conn(reason);
+                            self.close_all_relay_slots();
+                            closed_active = true;
+                        }
+                    } else if let Some(pos) =
+                        self.draining_conns.iter().position(|h| h.conn_id == conn_id)
+                    {
+                        let handle = self.draining_conns.swap_remove(pos);
+                        handle.force_close(reason);
+                    }
+                }
+                PathOutput::DestroyAllRelaySlots => {
+                    if let Some(mut relay) = self.active_relay.take() {
+                        relay.shutdown();
+                    }
+                    if let Some(mut relay) = self.secondary_relay.take() {
+                        relay.shutdown();
+                    }
+                    self.close_all_relay_slots();
+                }
+                PathOutput::PurgeVolatileBuffers => {
+                    if let Ok(mut map) = self.datagram_waiters.lock() {
+                        map.clear();
+                    }
+                    if let Ok(mut sdr) = self.sdr_session.lock() {
+                        sdr.purge_volatile();
+                    }
+                }
+                _ => {}
+            }
+        }
+        closed_active
+    }
+
+    fn build_dial_profile_ctx(&self) -> PeerDialProfileContext {
+        let mut paired_records = HashMap::new();
+        let ed_map = self
+            .peer_ed25519_pubkeys
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let caps_map = self
+            .peer_caps
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if let Ok(guard) = self.trust_state.lock() {
+            for pk in &guard.pinned_pubkeys {
+                let fp = sha384_bytes(pk);
+                let rec = match ed_map.get(&fp).copied() {
+                    Some(ed_pk) => PairedPeerRecord::with_ed25519(*pk, ed_pk),
+                    None => PairedPeerRecord::from_mldsa87(*pk),
+                };
+                paired_records.insert(fp, rec);
+            }
+        }
+        PeerDialProfileContext {
+            paired_records,
+            peer_caps: caps_map,
+            force_cnsa2_strict: self.peer_force_cnsa2_strict.clone(),
+            cutoff: self.sensitive_cutoff.clone(),
+            start_epoch: self.sensitive_cutoff.current_epoch(),
+        }
     }
 
     fn rebind_sockets(&mut self) {
         self.close_active_conn(b"network-changed");
         self.close_all_relay_slots();
+        self.node_cooldowns.clear();
+        self.udp_relay_blocked = false;
+        self.udp_relay_blocked_until = None;
+        self.cnur_v3_backoff_until.clear();
+        let now = self.orchestrator_now_ms();
+        self.orchestrator
+            .handle_input(now, PathInput::NetworkChanged);
+        let _ = self.orchestrator.drain_outputs();
         self.consecutive_timeouts = 0;
         self.self_stun_cache = None;
         self.last_nat_type = NatType::Unknown;
@@ -3714,18 +7137,20 @@ impl MobileP2pState {
             return;
         };
         let _guard = rt.enter();
-        if let Ok(new_v4) = P2pClient::new(
+        if let Ok(new_v4) = P2pClient::new_with_session_pool(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             &identity,
             TrustPolicy::DynamicServer(Arc::clone(&self.trust_state)),
+            Some(self.session_pool.clone()),
         ) {
             self.client_v4.close();
             self.client_v4 = Arc::new(new_v4);
         }
-        let new_v6 = P2pClient::new(
+        let new_v6 = P2pClient::new_with_session_pool(
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
             &identity,
             TrustPolicy::DynamicServer(Arc::clone(&self.trust_state)),
+            Some(self.session_pool.clone()),
         )
         .ok()
         .map(Arc::new);
@@ -3733,12 +7158,23 @@ impl MobileP2pState {
             old_v6.close();
         }
         self.client_v6 = new_v6;
+        let mut muxes = vec![self.client_v4.stun_mux().clone()];
+        if let Some(ref c6) = self.client_v6 {
+            muxes.push(c6.stun_mux().clone());
+        }
+        self.sensitive_cutoff.replace_relay_muxes(muxes);
     }
 
     fn ensure_connected(&mut self, bypass_cooldown: bool) -> Result<P2pConnection, FfiError> {
         if let Some(existing) = &self.conn {
             if existing.close_reason().is_none() {
                 return Ok(existing.clone());
+            }
+            // `R2-P0-02`: promote live secondary leg instead of tearing down both legs!
+            if self.promote_secondary_to_primary(b"stale") {
+                if let Some(promoted) = &self.conn {
+                    return Ok(promoted.clone());
+                }
             }
             self.close_active_conn(b"stale");
         }
@@ -3754,10 +7190,9 @@ impl MobileP2pState {
             self.close_active_conn(b"stale");
             return None;
         }
-        let is_direct_label = self
-            .active_peer
-            .as_ref()
-            .is_some_and(|p| matches!(p.channel.as_str(), "LAN" | "IPv6" | "STUN"));
+        let is_direct_label = self.active_peer.as_ref().is_some_and(|p| {
+            matches!(p.channel.as_str(), "LAN" | "OVERLAY" | "IPv6" | "STUN")
+        });
         if !is_direct_label
             || self.active_relay.is_some()
             || is_virtual_relay_ip(conn.remote_address().ip())
@@ -3768,8 +7203,20 @@ impl MobileP2pState {
     }
 
     fn rebuild_trust_state_from_peers(&mut self) {
-        let mut pinned_pubkeys = self.local_pinned_pubkeys.clone();
-        let mut trusted_meta = self.local_trusted_meta.clone();
+        let mut pinned_pubkeys: Vec<[u8; MLDSA87_PUBKEY_BYTES]> = self
+            .local_pinned_pubkeys
+            .iter()
+            .copied()
+            .filter(|pk| !self.revoked_pubkey_sha384.contains(&sha384_bytes(pk)))
+            .collect();
+        let mut trusted_meta: Vec<([u8; SHA384_BYTES], [u8; 16], String)> = self
+            .local_trusted_meta
+            .iter()
+            .filter(|(fp, id, _)| {
+                !self.revoked_pubkey_sha384.contains(fp) && !self.revoked_peer_ids.contains(id)
+            })
+            .cloned()
+            .collect();
         for peer in &self.peer_directory_peers {
             if peer.device_id == self.local_device_id || peer.validate().is_err() {
                 continue;
@@ -3805,16 +7252,68 @@ impl MobileP2pState {
             }
         }
 
+        let is_conn_pinned = |pinned: &[[u8; MLDSA87_PUBKEY_BYTES]],
+                              c: &P2pConnection,
+                              profile: CryptoProfileId,
+                              known_fp48: Option<[u8; SHA384_BYTES]>|
+         -> bool {
+            let Some(fp) = known_fp48
+                .or_else(|| extract_peer_mldsa87_pubkey(c).ok().map(|pk| sha384_bytes(&pk)))
+            else {
+                return false;
+            };
+            if !pinned.iter().any(|k| sha384_bytes(k) == fp) {
+                return false;
+            }
+            if profile == CryptoProfileId::HybridBalanced {
+                return self
+                    .peer_ed25519_pubkeys
+                    .lock()
+                    .ok()
+                    .is_some_and(|m| m.contains_key(&fp));
+            }
+            true
+        };
+
         let active_conn_revoked = if let Ok(mut guard) = self.trust_state.lock() {
             guard.pinned_pubkeys = pinned_pubkeys;
-            self.conn.as_ref().is_some_and(|c| {
-                extract_peer_mldsa87_pubkey(c)
-                    .map(|pk| !guard.pinned_pubkeys.iter().any(|k| k == &pk))
-                    .unwrap_or(true)
-            })
+            let primary_revoked = self.conn.as_ref().is_some_and(|c| {
+                !is_conn_pinned(
+                    &guard.pinned_pubkeys,
+                    c,
+                    self.active_profile,
+                    self.active_peer_fp48,
+                )
+            });
+            let secondary_revoked = self.secondary_conn.as_ref().is_some_and(|c| {
+                !is_conn_pinned(
+                    &guard.pinned_pubkeys,
+                    c,
+                    self.secondary_profile.unwrap_or(self.active_profile),
+                    self.active_peer_fp48,
+                )
+            });
+            primary_revoked || secondary_revoked
         } else {
             false
         };
+        let active_fps: HashSet<[u8; SHA384_BYTES]> =
+            trusted_meta.iter().map(|(fp, _, _)| *fp).collect();
+        for &(old_fp, _, _) in self.trusted_meta.iter() {
+            if !active_fps.contains(&old_fp) {
+                self.session_pool.evict_peer(&old_fp);
+            }
+        }
+        for revoked_fp in &self.revoked_pubkey_sha384 {
+            self.session_pool.evict_peer(revoked_fp);
+        }
+        // `CA-P1-02`: purge in-memory `ed25519_pubkey` & `peer_caps` for dropped/revoked peers.
+        if let Ok(mut ed_map) = self.peer_ed25519_pubkeys.lock() {
+            ed_map.retain(|fp, _| active_fps.contains(fp));
+        }
+        if let Ok(mut caps_map) = self.peer_caps.lock() {
+            caps_map.retain(|fp, _| active_fps.contains(fp));
+        }
         let active_ids: HashSet<[u8; 16]> = trusted_meta.iter().map(|(_, id, _)| *id).collect();
         self.cached_lan_addrs
             .retain(|c| c.device_id != self.local_device_id && active_ids.contains(&c.device_id));
@@ -3847,7 +7346,7 @@ impl MobileP2pState {
         }
         let allow_dev = is_dev_loopback_hub_url(&self.hub_base_url);
         let dummy = DeviceCredentialsBlob {
-            version: 1,
+            version: DEVICE_CREDENTIALS_VERSION,
             device_id: self.local_device_id,
             mldsa87_seed: [0_u8; MLDSA87_SEED_BYTES],
             device_token: None,
@@ -3856,6 +7355,7 @@ impl MobileP2pState {
             mdns_secret: None,
             revoked_peer_ids: Vec::new(),
             revoked_pubkey_sha384: Vec::new(),
+            revoked_ed25519_tombstones: Vec::new(),
             user_id: None,
             user_epoch: 0,
             dir_seq: 0,
@@ -3867,6 +7367,10 @@ impl MobileP2pState {
             relay_map_envelope: self.relay_map_envelope.clone(),
             relay_map_seq: self.relay_map_seq,
             relay_map_sha384: self.relay_map_sha384.clone(),
+            sdr_relay_map_v3: None,
+            sdr_relay_map_v3_seq: 0,
+            sdr_relay_map_v3_sha384: None,
+            sdr_relay_map_v3_hub_url: None,
             cached_lan_addrs: Vec::new(),
         };
         if let Ok(rm) = load_active_relay_map(&dummy, &self.client_keys, allow_dev) {
@@ -3907,31 +7411,91 @@ impl MobileP2pState {
         self.peer_directory_peers.clear();
         self.cached_cloud_peers = None;
         self.active_relay_node_url = None;
+        self.sdr_relay_map_v3 = None;
 
-        let local_pinned = self.local_pinned_pubkeys.clone();
-        let local_meta = self.local_trusted_meta.clone();
+        // `R2-P1-01`: filter `local_pinned_pubkeys` / `local_trusted_meta` against revocation sets
+        // identically to `rebuild_trust_state_from_peers`.
+        let local_pinned: Vec<[u8; MLDSA87_PUBKEY_BYTES]> = self
+            .local_pinned_pubkeys
+            .iter()
+            .copied()
+            .filter(|pk| !self.revoked_pubkey_sha384.contains(&sha384_bytes(pk)))
+            .collect();
+        let local_meta: Vec<([u8; SHA384_BYTES], [u8; 16], String)> = self
+            .local_trusted_meta
+            .iter()
+            .filter(|(fp, id, _)| {
+                !self.revoked_pubkey_sha384.contains(fp) && !self.revoked_peer_ids.contains(id)
+            })
+            .cloned()
+            .collect();
         let active_is_relay = self.active_relay.is_some()
             || self
                 .active_peer
                 .as_ref()
-                .is_some_and(|p| p.channel == "RELAY");
-        let active_conn_revoked = if let Ok(mut guard) = self.trust_state.lock() {
-            guard.pinned_pubkeys = local_pinned;
-            self.conn.as_ref().is_some_and(|c| {
-                extract_peer_mldsa87_pubkey(c)
-                    .map(|pk| !guard.pinned_pubkeys.iter().any(|k| k == &pk))
-                    .unwrap_or(true)
-            })
-        } else {
-            true
-        };
-        let local_ids: HashSet<[u8; 16]> =
-            self.local_trusted_meta.iter().map(|(_, id, _)| *id).collect();
+                .is_some_and(|p| is_relay_channel(&p.channel));
+        let secondary_is_relay = self.secondary_relay.is_some()
+            || self
+                .secondary_channel
+                .as_deref()
+                .is_some_and(is_relay_channel);
+        let (active_conn_revoked, secondary_conn_revoked) =
+            if let Ok(mut guard) = self.trust_state.lock() {
+                guard.pinned_pubkeys = local_pinned;
+                let check_pinned = |c: &P2pConnection, profile: CryptoProfileId| -> bool {
+                    let Some(fp) = self.active_peer_fp48.or_else(|| {
+                        extract_peer_mldsa87_pubkey(c)
+                            .ok()
+                            .map(|pk| sha384_bytes(&pk))
+                    }) else {
+                        return false;
+                    };
+                    if !guard.pinned_pubkeys.iter().any(|k| sha384_bytes(k) == fp) {
+                        return false;
+                    }
+                    if profile == CryptoProfileId::HybridBalanced {
+                        return self
+                            .peer_ed25519_pubkeys
+                            .lock()
+                            .ok()
+                            .is_some_and(|m| m.contains_key(&fp));
+                    }
+                    true
+                };
+                let pri = self
+                    .conn
+                    .as_ref()
+                    .is_some_and(|c| !check_pinned(c, self.active_profile));
+                let sec = self.secondary_conn.as_ref().is_some_and(|c| {
+                    !check_pinned(c, self.secondary_profile.unwrap_or(self.active_profile))
+                });
+                (pri, sec)
+            } else {
+                (true, true)
+            };
+        let local_fps: HashSet<[u8; SHA384_BYTES]> =
+            local_meta.iter().map(|(fp, _, _)| *fp).collect();
+        for &(old_fp, _, _) in self.trusted_meta.iter() {
+            if !local_fps.contains(&old_fp) {
+                self.session_pool.evict_peer(&old_fp);
+            }
+        }
+        // `CA-P1-02`: clear dropped `hub_only` peer subkeys & caps from memory on Hub 401/logout
+        // WITHOUT writing permanent revocation tombstones (so re-login restores smoothly).
+        if let Ok(mut ed_map) = self.peer_ed25519_pubkeys.lock() {
+            ed_map.retain(|fp, _| local_fps.contains(fp));
+        }
+        if let Ok(mut caps_map) = self.peer_caps.lock() {
+            caps_map.retain(|fp, _| local_fps.contains(fp));
+        }
+        let local_ids: HashSet<[u8; 16]> = local_meta.iter().map(|(_, id, _)| *id).collect();
         self.cached_lan_addrs
             .retain(|c| c.device_id != self.local_device_id && local_ids.contains(&c.device_id));
         self.trusted_meta = Arc::new(local_meta);
         if active_conn_revoked || active_is_relay {
             self.close_active_conn(b"hub-revoked");
+        } else if secondary_is_relay || secondary_conn_revoked {
+            self.close_secondary_conn(b"hub-revoked");
         }
     }
 
@@ -3941,13 +7505,44 @@ impl MobileP2pState {
         resp: ime_p2p_quic::PassportRefreshResult,
     ) -> bool {
         // Build a temporary credentials view to apply anti-rollback & self-revocation checks.
+        // Enrich `hub_only` peers with live in-session `ed25519_pubkey` & `peer_caps` and hydrate
+        // current `revoked_ed25519_tombstones` so `apply_verified_peer_directory` writes scoped
+        // Ed25519 tombstones for any newly evicted `hub_only` peer (`CA-P1-02`).
+        let live_ed_map = self
+            .peer_ed25519_pubkeys
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let live_caps_map = self
+            .peer_caps
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut hydrated_dir_peers = self.peer_directory_peers.clone();
+        for p in &mut hydrated_dir_peers {
+            if let Ok(fp) = <[u8; SHA384_BYTES]>::try_from(p.pubkey_sha384.as_slice()) {
+                if let Some(&ed_pk) = live_ed_map.get(&fp) {
+                    p.ed25519_pubkey = Some(ed_pk);
+                }
+                if let Some(caps) = live_caps_map.get(&fp) {
+                    if !caps.is_empty() {
+                        p.peer_caps = caps.clone();
+                    }
+                }
+            }
+        }
+        let existing_tombs = self
+            .revoked_ed25519_tombstones
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let mut temp = DeviceCredentialsBlob {
-            version: 1,
+            version: DEVICE_CREDENTIALS_VERSION,
             device_id: self.local_device_id,
             mldsa87_seed: [0_u8; MLDSA87_SEED_BYTES],
             device_token: self.device_token,
             hub_base_url: self.hub_base_url.clone(),
-            trusted_peers: self.peer_directory_peers.clone(),
+            trusted_peers: hydrated_dir_peers,
             mdns_secret: None,
             revoked_peer_ids: self.revoked_peer_ids.iter().copied().collect(),
             revoked_pubkey_sha384: self
@@ -3955,6 +7550,7 @@ impl MobileP2pState {
                 .iter()
                 .map(|h| h.to_vec())
                 .collect(),
+            revoked_ed25519_tombstones: existing_tombs.clone(),
             user_id: self.user_id,
             user_epoch: self.user_epoch,
             dir_seq: self.dir_seq,
@@ -3966,6 +7562,10 @@ impl MobileP2pState {
             relay_map_envelope: self.relay_map_envelope.clone(),
             relay_map_seq: self.relay_map_seq,
             relay_map_sha384: self.relay_map_sha384.clone(),
+            sdr_relay_map_v3: None,
+            sdr_relay_map_v3_seq: 0,
+            sdr_relay_map_v3_sha384: None,
+            sdr_relay_map_v3_hub_url: None,
             cached_lan_addrs: self.cached_lan_addrs.clone(),
         };
         let outcome = match apply_verified_peer_directory(&mut temp, &resp.peer_directory, false) {
@@ -3976,6 +7576,32 @@ impl MobileP2pState {
             let failed = Zeroizing::new(*raw_token);
             self.handle_hub_unauthorized(&failed);
             return false;
+        }
+        let new_ed25519_tombstones: Vec<RevokedEd25519TombstoneWire> = temp
+            .revoked_ed25519_tombstones
+            .iter()
+            .filter(|t| {
+                !existing_tombs.iter().any(|old| {
+                    old.ed25519_pubkey == t.ed25519_pubkey
+                        && old.owner_pubkey_sha384 == t.owner_pubkey_sha384
+                })
+            })
+            .cloned()
+            .collect();
+        if !new_ed25519_tombstones.is_empty() {
+            if let Ok(mut guard) = self.revoked_ed25519_tombstones.lock() {
+                for t in &new_ed25519_tombstones {
+                    if !guard.iter().any(|old| {
+                        old.ed25519_pubkey == t.ed25519_pubkey
+                            && old.owner_pubkey_sha384 == t.owner_pubkey_sha384
+                    }) {
+                        if guard.len() >= 64 {
+                            guard.remove(0);
+                        }
+                        guard.push(t.clone());
+                    }
+                }
+            }
         }
         let _ = apply_verified_relay_map(&mut temp, &resp.relay_map, resp.relay_map_envelope.clone());
         let now = now_unix_secs();
@@ -3995,6 +7621,9 @@ impl MobileP2pState {
         self.passport_expires_at_unix = resp.passport_expires_at_unix;
         self.passport_refreshed_at_unix = now;
         if temp.relay_map_seq >= self.relay_map_seq || self.relay_map.is_none() {
+            if temp.relay_map_seq != self.relay_map_seq {
+                self.node_cooldowns.clear();
+            }
             self.relay_map = Some(resp.relay_map);
             self.relay_map_envelope = temp.relay_map_envelope.clone();
             self.relay_map_seq = temp.relay_map_seq;
@@ -4018,6 +7647,12 @@ impl MobileP2pState {
             hub_trusted_peers: Some(self.peer_directory_peers.clone()),
             authenticated_lan_addr: None,
             authenticated_lan_addrs: Vec::new(),
+            bound_ed25519_subkeys: Vec::new(),
+            revoked_ed25519_tombstones: new_ed25519_tombstones,
+            sdr_relay_map_v3: None,
+            sdr_relay_map_v3_seq: None,
+            sdr_relay_map_v3_sha384: None,
+            sdr_relay_map_v3_hub_url: None,
         });
         true
     }
@@ -4061,14 +7696,103 @@ impl MobileP2pState {
             return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
         };
         match fetched {
-            Ok(Ok(Ok(resp))) => Ok(self.apply_passport_refresh_response(&raw_token, resp)),
+            Ok(Ok(Ok(resp))) => {
+                let ok = self.apply_passport_refresh_response(&raw_token, resp);
+                if ok {
+                    if let (Some(hub_v3), Some(passport_v3)) =
+                        (self.hub_client.clone(), self.passport.as_ref().map(|p| (**p).clone()))
+                    {
+                        let keys_v3 = Arc::clone(&self.client_keys);
+                        let allow_dev_v3 = is_dev_loopback_hub_url(&self.hub_base_url);
+                        if let Ok(rt_v3) = self.rt() {
+                            let fetched_v3 = rt_v3.block_on(async {
+                                tokio::select! {
+                                    _ = wait_cancel_gen(cancel_rx, start_cancel_gen) => None,
+                                    res = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        tokio::task::spawn_blocking(move || {
+                                            hub_v3.fetch_sdr_relay_map_v3(&passport_v3, &keys_v3, allow_dev_v3)
+                                        }),
+                                    ) => Some(res),
+                                }
+                            });
+                            if let Some(Ok(Ok(Ok((verified_v3, raw_v3))))) = fetched_v3 {
+                                let _ = self.apply_verified_sdr_relay_map_v3_in_memory(
+                                    verified_v3,
+                                    raw_v3,
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(ok)
+            }
             Ok(Ok(Err(err))) if err.is_unauthorized() => {
                 let failed = Zeroizing::new(raw_token);
                 self.handle_hub_unauthorized(&failed);
                 Ok(false)
             }
+            Ok(Ok(Err(err))) if err.is_protocol_version_mismatch() => {
+                self.last_direct_fail_reason =
+                    DirectFailReason::ProtocolVersionMismatch.as_str().to_owned();
+                Ok(false)
+            }
             _ => Ok(false),
         }
+    }
+
+    /// Enforces persistent `SdrRelayMapV3` anti-rollback & anti-equivocation floor even after
+    /// an expired in-memory `self.sdr_relay_map_v3` has been evicted to `None` (`R2-P1-02`).
+    fn apply_verified_sdr_relay_map_v3_in_memory(
+        &mut self,
+        verified_v3: VerifiedSdrRelayMapV3,
+        raw_v3: sdr_wire::SdrRelayMapV3,
+    ) -> bool {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0_i64, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        if verified_v3.expires_at <= now_unix.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS) {
+            return false;
+        }
+        let (prev_hub, prev_seq, prev_sha) = if let Some(ref cur) = self.sdr_relay_map_v3 {
+            (
+                self.sdr_relay_map_v3_hub_url
+                    .as_deref()
+                    .or(Some(self.hub_base_url.as_str())),
+                cur.map_seq.max(self.sdr_relay_map_v3_seq),
+                Some(cur.content_sha384.as_slice()),
+            )
+        } else if self.sdr_relay_map_v3_seq > 0 {
+            (
+                self.sdr_relay_map_v3_hub_url
+                    .as_deref()
+                    .or(Some(self.hub_base_url.as_str())),
+                self.sdr_relay_map_v3_seq,
+                self.sdr_relay_map_v3_sha384.as_deref(),
+            )
+        } else {
+            (None, 0_i64, None)
+        };
+        if prev_seq > 0
+            && verified_v3
+                .check_anti_rollback(&self.hub_base_url, prev_hub, prev_seq, prev_sha)
+                .is_err()
+        {
+            return false;
+        }
+        let seq_u64 = u64::try_from(verified_v3.map_seq).unwrap_or(0);
+        let sha = verified_v3.content_sha384.to_vec();
+        self.sdr_relay_map_v3_seq = verified_v3.map_seq;
+        self.sdr_relay_map_v3_sha384 = Some(sha.clone());
+        self.sdr_relay_map_v3_hub_url = Some(self.hub_base_url.clone());
+        self.sdr_relay_map_v3 = Some(verified_v3);
+        let mut upd = HubCredentialsUpdate::default();
+        upd.sdr_relay_map_v3 = Some(raw_v3);
+        upd.sdr_relay_map_v3_seq = Some(seq_u64);
+        upd.sdr_relay_map_v3_sha384 = Some(sha);
+        upd.sdr_relay_map_v3_hub_url = Some(self.hub_base_url.clone());
+        self.emit_credentials_update(&upd);
+        true
     }
 
     fn try_fetch_fallback_relay_map(
@@ -4105,6 +7829,9 @@ impl MobileP2pState {
             return Ok(false);
         }
         if verified_rm.map_seq > self.relay_map_seq || self.relay_map.is_none() {
+            if verified_rm.map_seq != self.relay_map_seq {
+                self.node_cooldowns.clear();
+            }
             self.relay_map_seq = verified_rm.map_seq;
             self.relay_map_sha384 = Some(verified_rm.content_sha384.to_vec());
             self.relay_map_envelope = Some(env.clone());
@@ -4120,18 +7847,21 @@ impl MobileP2pState {
     }
 
     /// Concurrently queries up to 4 healthy nodes in `relay_map` for `/api/v1/ime/peers`
-    /// using ONLY `Passport` (never `device_token`). Returns `(any_ok, any_auth_rejected, nodes_online)`.
+    /// using ONLY `Passport` (never `device_token`). Respects per-node `426`/`429`/`503` cooldowns.
     fn query_multinode_cloud_peers(
-        &self,
+        &mut self,
         relay_map: &VerifiedRelayMap,
         passport: &str,
         cancel_rx: &mut tokio::sync::watch::Receiver<u64>,
         start_cancel_gen: u64,
         timeout: Duration,
     ) -> Result<MultinodePeersResult, FfiError> {
+        let now = Instant::now();
+        self.node_cooldowns.retain(|_, (until, _)| *until > now);
         let nodes: Vec<(String, String, i32)> = relay_map
             .sorted_nodes()
             .into_iter()
+            .filter(|n| !self.node_cooldowns.contains_key(&n.id))
             .take(MAX_CONCURRENT_RELAY_NODES)
             .map(|n| (n.id.clone(), n.signal_base_url.clone(), n.priority))
             .collect();
@@ -4151,14 +7881,35 @@ impl MobileP2pState {
                         cli.get_peers(&p)
                     });
                     match tokio::time::timeout(timeout, call).await {
-                        Ok(Ok(Ok(snap))) => (true, false, Some((node_id, sig_url, prio, snap.peers))),
-                        Ok(Ok(Err(err))) => (false, err.is_unauthorized(), None),
-                        _ => (false, false, None),
+                        Ok(Ok(Ok(snap))) => (
+                            true,
+                            false,
+                            None,
+                            Some((node_id, sig_url, prio, snap.peers)),
+                        ),
+                        Ok(Ok(Err(err))) => {
+                            let cooldown = if err.is_protocol_version_mismatch() {
+                                Some((node_id, NODE_PROTO_MISMATCH_COOLDOWN, true))
+                            } else if err.is_daily_quota_exceeded()
+                                || err.is_monthly_fuse_or_table_full()
+                            {
+                                let secs = err
+                                    .retry_after_secs()
+                                    .unwrap_or(60)
+                                    .clamp(1, MAX_RETRY_AFTER_SECS);
+                                Some((node_id, Duration::from_secs(secs), false))
+                            } else {
+                                None
+                            };
+                            (false, err.is_unauthorized(), cooldown, None)
+                        }
+                        _ => (false, false, None, None),
                     }
                 });
             }
             let mut any_ok = false;
             let mut any_auth_rej = false;
+            let mut new_cooldowns = Vec::new();
             let mut results = Vec::new();
             loop {
                 tokio::select! {
@@ -4169,9 +7920,12 @@ impl MobileP2pState {
                     }
                     next = set.join_next() => {
                         match next {
-                            Some(Ok((ok, rej, item))) => {
+                            Some(Ok((ok, rej, cool, item))) => {
                                 any_ok |= ok;
                                 any_auth_rej |= rej;
+                                if let Some(c) = cool {
+                                    new_cooldowns.push(c);
+                                }
                                 if let Some(entry) = item {
                                     results.push(entry);
                                 }
@@ -4182,9 +7936,44 @@ impl MobileP2pState {
                     }
                 }
             }
-            Some((any_ok, any_auth_rej, results))
+            Some((any_ok, any_auth_rej, new_cooldowns, results))
         });
-        res.ok_or_else(|| FfiError::Engine("P2P wakeup cancelled".to_owned()))
+        let Some((any_ok, any_auth_rej, new_cooldowns, results)) = res else {
+            return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
+        };
+        let mut any_proto_mismatch = false;
+        let now = Instant::now();
+        for (nid, dur, is_proto) in new_cooldowns {
+            let reason = is_proto.then_some(DirectFailReason::ProtocolVersionMismatch.as_str());
+            self.record_node_cooldown(nid, dur, reason, now);
+            any_proto_mismatch |= is_proto;
+        }
+        if !any_ok && any_proto_mismatch {
+            self.last_direct_fail_reason =
+                DirectFailReason::ProtocolVersionMismatch.as_str().to_owned();
+        }
+        Ok((any_ok, any_auth_rej, results))
+    }
+
+    fn record_node_cooldown(
+        &mut self,
+        node_id: String,
+        dur: Duration,
+        reason: Option<&'static str>,
+        now: Instant,
+    ) {
+        let next_until = now + dur;
+        self.node_cooldowns
+            .entry(node_id)
+            .and_modify(|(until, prev_reason)| {
+                if next_until >= *until {
+                    *until = next_until;
+                    if reason.is_some() {
+                        *prev_reason = reason;
+                    }
+                }
+            })
+            .or_insert((next_until, reason));
     }
 
     fn collect_l0_compute_ids(&self) -> Vec<[u8; 16]> {
@@ -4207,13 +7996,92 @@ impl MobileP2pState {
         ids
     }
 
-    fn install_probed_winner(&mut self, probed: ProbedCandidate) -> Result<P2pConnection, FfiError> {
-        self.close_active_conn(b"reelected");
-        // Record LAN `ip:port` ONLY after completing mutual ML-DSA-87 handshake (§4.1)!
+    fn install_probed_winner_with_mbb(
+        &mut self,
+        mut probed: ProbedCandidate,
+        make_before_break: bool,
+    ) -> Result<P2pConnection, FfiError> {
+        let rt = self.rt_arc()?;
+        let has_live_old = self
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.close_reason().is_none());
+        let (next_gen, need_bg_promote, old_live_for_drain) = if make_before_break && has_live_old
+        {
+            if let Some(prev_promote) = self.cold_promote_task.take() {
+                prev_promote.abort();
+            }
+            let next_gen = self
+                .promote_generation
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1)
+                .max(1);
+            let req = PathPromoteV2::from_nonce(&self.client_instance_nonce, next_gen);
+            let promote_ok = rt
+                .block_on(send_path_promote_for_mode(
+                    &probed.conn,
+                    probed.wire_mode,
+                    &req,
+                    Duration::from_millis(800),
+                ))
+                .is_ok_and(|ack| ack.accepted);
+            if !promote_ok {
+                probed.conn.close(0u32.into(), b"promote-rejected");
+                if let Some(mut relay) = probed.relay.take() {
+                    relay.shutdown();
+                }
+                return Err(FfiError::Engine(
+                    "path promotion rejected by peer".to_owned(),
+                ));
+            }
+            // `R2-P0-03`: tear down any old secondary leg before swapping primary/waiters so
+            // subsequent typing is never mirrored to an unselected/old peer, and preserve
+            // `old_cutoff_guard` inside `DrainingConnResources` for lock-free SAFE-001 cutoff!
+            self.close_secondary_conn(b"path-upgraded");
+            let old_conn = self.conn.take();
+            let old_cutoff_guard = self.cutoff_conn_guard.take();
+            let old_relay = self.active_relay.take();
+            let old_listener = self.listener_task.take();
+            let old_dg_rx = self.datagram_rx_task.take();
+            let old_probe = self.telemetry_probe_task.take();
+            let old_waiters = std::mem::replace(
+                &mut self.datagram_waiters,
+                Arc::new(Mutex::new(HashMap::new())),
+            );
+            self.datagram_rx_routers = Arc::new(AtomicUsize::new(0));
+            if let Some(t) = old_probe {
+                t.abort();
+            }
+            if let Ok(mut g) = self.active_peer_bg_update.lock() {
+                *g = None;
+            }
+            (
+                next_gen,
+                false,
+                Some((
+                    old_conn,
+                    old_cutoff_guard,
+                    old_relay,
+                    old_listener,
+                    old_dg_rx,
+                    old_waiters,
+                )),
+            )
+        } else {
+            self.close_active_conn(b"reelected");
+            let next_gen = self
+                .promote_generation
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1)
+                .max(1);
+            (next_gen, true, None)
+        };
+
+        // Record LAN `ip:port` ONLY after completing mutual ML-DSA-87 handshake!
         if probed.info.is_lan && probed.probe.device_id != [0_u8; 16] {
             let remote = probed.conn.remote_address();
             let mut tmp_blob = DeviceCredentialsBlob {
-                version: 1,
+                version: DEVICE_CREDENTIALS_VERSION,
                 device_id: self.local_device_id,
                 mldsa87_seed: [0_u8; MLDSA87_SEED_BYTES],
                 device_token: None,
@@ -4222,6 +8090,7 @@ impl MobileP2pState {
                 mdns_secret: None,
                 revoked_peer_ids: Vec::new(),
                 revoked_pubkey_sha384: Vec::new(),
+                revoked_ed25519_tombstones: Vec::new(),
                 user_id: None,
                 user_epoch: 0,
                 dir_seq: 0,
@@ -4233,6 +8102,10 @@ impl MobileP2pState {
                 relay_map_envelope: None,
                 relay_map_seq: 0,
                 relay_map_sha384: None,
+                sdr_relay_map_v3: None,
+                sdr_relay_map_v3_seq: 0,
+                sdr_relay_map_v3_sha384: None,
+                sdr_relay_map_v3_hub_url: None,
                 cached_lan_addrs: self.cached_lan_addrs.clone(),
             };
             let allow_test_local_cache = {
@@ -4260,24 +8133,302 @@ impl MobileP2pState {
             self.active_relay_node_url = Some(sig_url);
         }
         let conn_waiters: DatagramWaiterMap = Arc::new(Mutex::new(HashMap::new()));
-        let rt = self.rt_arc()?;
+        let conn_rx_routers = Arc::new(AtomicUsize::new(0));
+        let wire_mode = probed.wire_mode;
+        let negotiated_profile = probed.negotiated_profile;
+        let peer_fp48 = probed.peer_fp48;
+        let subkey_confirmed = Arc::new(AtomicBool::new(
+            negotiated_profile != CryptoProfileId::HybridBalanced,
+        ));
+        if probed.subkey_fallback_triggered {
+            if let Some(fp) = peer_fp48 {
+                if let Ok(mut ed_map) = self.peer_ed25519_pubkeys.lock() {
+                    ed_map.remove(&fp);
+                }
+                let mut upd = HubCredentialsUpdate::default();
+                upd.bound_ed25519_subkeys.push(BoundEd25519SubkeyDelta {
+                    canonical_fp_sha384: fp.to_vec(),
+                    ed25519_pubkey: None,
+                    clear_ed25519_pubkey: true,
+                    peer_caps: Vec::new(),
+                });
+                self.emit_credentials_update(&upd);
+            }
+        }
         self.listener_task = Some(spawn_incoming_bi_listener(
             &rt,
             probed.conn.clone(),
+            wire_mode,
             Arc::clone(&self.pending_lua),
             Arc::clone(&self.clipboard_sync_enabled),
             Arc::clone(&self.incoming_clipboard),
+            Arc::clone(&conn_waiters),
+            Arc::clone(&self.sdr_session),
+            Arc::clone(&subkey_confirmed),
         ));
         self.datagram_rx_task = Some(spawn_datagram_rx_router(
             &rt,
             probed.conn.clone(),
+            wire_mode,
             Arc::clone(&conn_waiters),
+            Arc::clone(&conn_rx_routers),
+            Arc::clone(&self.sdr_session),
+            Arc::clone(&subkey_confirmed),
         ));
         self.datagram_waiters = conn_waiters;
+        self.datagram_rx_routers = conn_rx_routers;
+        self.active_wire_mode = wire_mode;
+        self.active_profile = negotiated_profile;
+        self.active_peer_fp48 = peer_fp48;
+        self.subkey_confirmed = Arc::clone(&subkey_confirmed);
+        self.cutoff_conn_guard = probed.cutoff_guard.take();
+        // Post-connect in-band subkey binding (`SUBKEY_BIND_REQ_KIND`) on `Cnsa2Strict` when peer
+        // lacks a bound Ed25519 subkey, or lightweight `CAPS_HELLO_KIND` on `HybridBalanced` (`190 §4.2(2)`).
+        if let Some(fp) = peer_fp48 {
+            let needs_subkey_bind = negotiated_profile == CryptoProfileId::Cnsa2Strict
+                && self
+                    .peer_ed25519_pubkeys
+                    .lock()
+                    .ok()
+                    .is_none_or(|m| !m.contains_key(&fp));
+            let conn_bg = probed.conn.clone();
+            let ed_map_bg = Arc::clone(&self.peer_ed25519_pubkeys);
+            let tombs_bg = Arc::clone(&self.revoked_ed25519_tombstones);
+            let caps_map_bg = Arc::clone(&self.peer_caps);
+            let cred_upd_slot = Arc::clone(&self.hub_credentials_update);
+            let trust_bg = Arc::clone(&self.trust_state);
+            let session_pool_bg = self.session_pool.clone();
+            let seed_bg = Zeroizing::new(self.identity_seed);
+            let confirmed_bg = Arc::clone(&subkey_confirmed);
+            self.subkey_bind_task = Some(rt.spawn(async move {
+                if needs_subkey_bind {
+                    let Ok(id) = MlDsa87Identity::from_seed(*seed_bg) else {
+                        return;
+                    };
+                    let Ok(proof) = id.as_sdr_identity().build_ed25519_binding_proof() else {
+                        return;
+                    };
+                    let req = ImeSubkeyBindWireV1::from_proof(&proof, local_sdr_capabilities());
+                    let Ok(body) = serde_json::to_string(&req) else {
+                        return;
+                    };
+                    let env = SyncEnvelope {
+                        kind: SUBKEY_BIND_REQ_KIND.to_owned(),
+                        revision: 1,
+                        body,
+                    };
+                    let ack_opt = tokio::time::timeout(Duration::from_secs(3), async {
+                        let (mut send, mut recv) = conn_bg.open_bi().await.ok()?;
+                        let mut ps = false;
+                        write_client_envelope(
+                            &mut send,
+                            wire_mode,
+                            ChannelKind::ControlBiStream,
+                            &mut ps,
+                            &env,
+                            MAX_PAIRING_ENVELOPE_BYTES,
+                        )
+                        .await
+                        .ok()?;
+                        let _ = send.finish();
+                        let mut pr = false;
+                        read_client_envelope(
+                            &mut recv,
+                            wire_mode,
+                            &mut pr,
+                            MAX_PAIRING_ENVELOPE_BYTES,
+                        )
+                        .await
+                        .ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(ack_env) = ack_opt {
+                        if ack_env.kind == SUBKEY_BIND_ACK_KIND {
+                            if let Ok(ack) =
+                                serde_json::from_str::<ImeSubkeyBindWireV1>(&ack_env.body)
+                            {
+                                if let Ok(host_proof) = ack.to_proof() {
+                                    if host_proof.canonical_fp_sha384 == fp {
+                                        let peer_mldsa = trust_bg.lock().ok().and_then(|g| {
+                                            g.pinned_pubkeys
+                                                .iter()
+                                                .find(|k| sha384_bytes(*k) == fp)
+                                                .copied()
+                                        });
+                                        if let Some(mldsa_pk) = peer_mldsa {
+                                            if host_proof.verify(&mldsa_pk).is_ok() {
+                                                // `CA-P1-02`: enforce scoped revocation tombstones &
+                                                // cross-peer uniqueness before binding Ed25519 subkey.
+                                                let tombstoned_by_other =
+                                                    tombs_bg.lock().ok().is_some_and(|tombs| {
+                                                        tombs.iter().any(|t| {
+                                                            t.ed25519_pubkey
+                                                                == host_proof.ed25519_pubkey
+                                                                && t.owner_pubkey_sha384.as_slice()
+                                                                    != fp.as_slice()
+                                                        })
+                                                    });
+                                                let bound_ok = if !tombstoned_by_other {
+                                                    if let Ok(mut m) = ed_map_bg.lock() {
+                                                        let bound_by_other = m.iter().any(
+                                                            |(&other_fp, &other_ed)| {
+                                                                other_fp != fp
+                                                                    && other_ed
+                                                                        == host_proof
+                                                                            .ed25519_pubkey
+                                                            },
+                                                        );
+                                                        if !bound_by_other {
+                                                            m.insert(fp, host_proof.ed25519_pubkey);
+                                                            true
+                                                        } else {
+                                                            false
+                                                        }
+                                                    } else {
+                                                        false
+                                                    }
+                                                } else {
+                                                    false
+                                                };
+                                                if bound_ok {
+                                                    let caps = sanitize_caps(ack.supported_caps);
+                                                    if !caps.is_empty() {
+                                                        if let Ok(mut cm) = caps_map_bg.lock() {
+                                                            cm.insert(fp, caps.clone());
+                                                        }
+                                                    }
+                                                    let mut upd = HubCredentialsUpdate::default();
+                                                    upd.bound_ed25519_subkeys.push(
+                                                        BoundEd25519SubkeyDelta {
+                                                            canonical_fp_sha384: fp.to_vec(),
+                                                            ed25519_pubkey: Some(
+                                                                host_proof.ed25519_pubkey,
+                                                            ),
+                                                            clear_ed25519_pubkey: false,
+                                                            peer_caps: caps,
+                                                        },
+                                                    );
+                                                    if let Ok(mut slot) = cred_upd_slot.lock() {
+                                                        let mut merged = slot
+                                                            .as_deref()
+                                                            .and_then(|b| {
+                                                                serde_json::from_slice::<
+                                                                    HubCredentialsUpdate,
+                                                                >(b)
+                                                                .ok()
+                                                            })
+                                                            .unwrap_or_default();
+                                                        merged.merge_from(upd);
+                                                        if let Ok(bytes) =
+                                                            serde_json::to_vec(&merged)
+                                                        {
+                                                            *slot = Some(bytes);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if negotiated_profile == CryptoProfileId::HybridBalanced {
+                    let req = ImeCapsHelloWireV1 {
+                        supported_caps: local_sdr_capabilities(),
+                    };
+                    if let Ok(body) = serde_json::to_string(&req) {
+                        let env = SyncEnvelope {
+                            kind: CAPS_HELLO_KIND.to_owned(),
+                            revision: 1,
+                            body,
+                        };
+                        let ack_opt = tokio::time::timeout(Duration::from_secs(3), async {
+                            let (mut send, mut recv) = conn_bg.open_bi().await.ok()?;
+                            let mut ps = false;
+                            write_client_envelope(
+                                &mut send,
+                                wire_mode,
+                                ChannelKind::ControlBiStream,
+                                &mut ps,
+                                &env,
+                                MAX_PROBE_ENVELOPE_BYTES,
+                            )
+                            .await
+                            .ok()?;
+                            let _ = send.finish();
+                            let mut pr = false;
+                            read_client_envelope(
+                                &mut recv,
+                                wire_mode,
+                                &mut pr,
+                                MAX_PROBE_ENVELOPE_BYTES,
+                            )
+                            .await
+                            .ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(ack_env) = ack_opt {
+                            if ack_env.kind == CAPS_HELLO_ACK_KIND {
+                                confirmed_bg.store(true, Ordering::Release);
+                                if let Ok(ack) =
+                                    serde_json::from_str::<ImeCapsHelloWireV1>(&ack_env.body)
+                                {
+                                    let caps = sanitize_caps(ack.supported_caps);
+                                    if !caps.is_empty() {
+                                        if let Ok(mut cm) = caps_map_bg.lock() {
+                                            cm.insert(fp, caps);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !confirmed_bg.load(Ordering::Acquire) {
+                            // `R1-P1-01`: post-handshake TLS alert (`0x0100..=0x01FF`) or
+                            // `APP_ERR_HYBRID_SUBKEY_UNKNOWN` during `wakeup_peer()`/`CAPS_HELLO`
+                            // must clear stale `ed25519_pubkey`, evict tickets, and emit delta so
+                            // next connect upgrades via `Cnsa2Strict` even without typing a rerank!
+                            let rejected = conn_bg
+                                .close_reason()
+                                .as_ref()
+                                .is_some_and(is_hybrid_subkey_rejection_error);
+                            if rejected {
+                                if let Ok(mut m) = ed_map_bg.lock() {
+                                    m.remove(&fp);
+                                }
+                                session_pool_bg.evict_peer(&fp);
+                                let mut upd = HubCredentialsUpdate::default();
+                                upd.bound_ed25519_subkeys.push(BoundEd25519SubkeyDelta {
+                                    canonical_fp_sha384: fp.to_vec(),
+                                    ed25519_pubkey: None,
+                                    clear_ed25519_pubkey: true,
+                                    peer_caps: Vec::new(),
+                                });
+                                if let Ok(mut slot) = cred_upd_slot.lock() {
+                                    let mut merged = slot
+                                        .as_deref()
+                                        .and_then(|b| {
+                                            serde_json::from_slice::<HubCredentialsUpdate>(b).ok()
+                                        })
+                                        .unwrap_or_default();
+                                    merged.merge_from(upd);
+                                    if let Ok(bytes) = serde_json::to_vec(&merged) {
+                                        *slot = Some(bytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
         self.cooldown_until = None;
         self.consecutive_dial_failures = 0;
         self.consecutive_timeouts = 0;
-        self.last_direct_fail_reason = if probed.info.channel == "RELAY" {
+        self.last_direct_fail_reason = if is_relay_channel(&probed.info.channel) {
             let t = &probed.telemetry;
             if t.skipped_symmetric_nat.load(Ordering::Acquire) {
                 "symmetric_nat"
@@ -4295,9 +8446,96 @@ impl MobileP2pState {
             String::new()
         };
         self.active_relay = probed.relay;
+        self.session_nonce = self.session_nonce.saturating_add(1).max(1);
+        let initial_info = probed.info.clone();
+        let new_cid = probed.conn.stable_id() as u64;
+        let new_kind = Self::channel_to_path_kind(&probed.info.channel);
+        let new_rtt = probed.info.rtt_ms.max(1);
         self.active_peer = Some(probed.info);
         self.peer_max_rank_candidate_chars = Some(probed.peer_max_rank_candidate_chars);
         self.conn = Some(probed.conn.clone());
+        let now_ms = self.orchestrator_now_ms();
+        self.orchestrator.sync_promoted_primary(
+            now_ms,
+            PathCandidate {
+                conn_id: new_cid,
+                kind: new_kind,
+                initial_rtt_ms: new_rtt,
+            },
+            next_gen,
+            old_live_for_drain.is_some(),
+        );
+        if need_bg_promote {
+            let conn_for_promote = probed.conn.clone();
+            let req = PathPromoteV2::from_nonce(&self.client_instance_nonce, next_gen);
+            self.cold_promote_task = Some(rt.spawn(async move {
+                let _ = send_path_promote_for_mode(
+                    &conn_for_promote,
+                    wire_mode,
+                    &req,
+                    Duration::from_millis(800),
+                )
+                .await;
+            }));
+        }
+        if !probed.telemetry_probed {
+            self.telemetry_probe_task = Some(spawn_background_peer_telemetry_refresh(
+                &rt,
+                probed.conn.clone(),
+                wire_mode,
+                initial_info,
+                Arc::clone(&self.active_peer_bg_update),
+            ));
+        }
+
+        // Make-Before-Break drain of the superseded connection (waits for in-flight datagram
+        // waiters up to `DRAIN_MAX_MS = 15s`, then sends `APPLICATION_CLOSE(0, b"path-upgraded")`).
+        // Holding `DrainingConnHandle` lets `close_active_conn(b"idle")` synchronously abort
+        // listeners/datagram routers, close `old_conn`, and shut down `old_relay` under `SAFE-001`.
+        if let Some((
+            Some(old_conn),
+            old_cutoff_guard,
+            old_relay,
+            old_listener,
+            old_dg_rx,
+            old_waiters,
+        )) = old_live_for_drain
+        {
+            self.draining_conns.retain(|h| !h.is_finished());
+            let old_cid = old_conn.stable_id() as u64;
+            let drain_resources = Arc::new(Mutex::new(Some(DrainingConnResources {
+                conn: old_conn,
+                cutoff_guard: old_cutoff_guard,
+                relay: old_relay,
+                listener_task: old_listener,
+                datagram_rx_task: old_dg_rx,
+            })));
+            let drain_res_bg = Arc::clone(&drain_resources);
+            let drain_task = rt.spawn(async move {
+                let deadline = Instant::now() + Duration::from_millis(DRAIN_MAX_MS);
+                while Instant::now() < deadline {
+                    let pending = old_waiters
+                        .lock()
+                        .map(|m| !m.is_empty())
+                        .unwrap_or(false);
+                    if !pending {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                if let Ok(mut guard) = drain_res_bg.lock() {
+                    if let Some(res) = guard.take() {
+                        res.close_now(b"path-upgraded");
+                    }
+                }
+            });
+            self.draining_conns.push(DrainingConnHandle {
+                conn_id: old_cid,
+                resources: drain_resources,
+                task: drain_task,
+            });
+        }
+
         Ok(probed.conn)
     }
 
@@ -4310,7 +8548,15 @@ impl MobileP2pState {
         bypass_cooldown: bool,
         stun_probe_override: Option<Vec<SocketAddr>>,
     ) -> Result<P2pConnection, FfiError> {
-        self.elect_and_connect_inner(bypass_cooldown, stun_probe_override, true)
+        self.elect_and_connect_inner(bypass_cooldown, stun_probe_override, true, false)
+    }
+
+    fn elect_and_connect_with_mbb(
+        &mut self,
+        bypass_cooldown: bool,
+        make_before_break: bool,
+    ) -> Result<P2pConnection, FfiError> {
+        self.elect_and_connect_inner(bypass_cooldown, None, true, make_before_break)
     }
 
     fn elect_and_connect_inner(
@@ -4318,9 +8564,13 @@ impl MobileP2pState {
         bypass_cooldown: bool,
         stun_probe_override: Option<Vec<SocketAddr>>,
         allow_auth_retry: bool,
+        make_before_break: bool,
     ) -> Result<P2pConnection, FfiError> {
         if !bypass_cooldown && self.cooldown_until.is_some_and(|until| Instant::now() < until) {
             return Err(FfiError::Engine("P2P reconnect cooldown active".to_owned()));
+        }
+        if bypass_cooldown {
+            self.node_cooldowns.clear();
         }
         let has_cached_lan = !self.cached_lan_addrs.is_empty();
         let has_hub_or_passport = self.device_token.is_some() || self.passport.is_some();
@@ -4334,6 +8584,7 @@ impl MobileP2pState {
             ));
         }
 
+        self.last_direct_fail_reason.clear();
         let mut cancel_rx = self.cancel_tx.subscribe();
         let start_cancel_gen = *cancel_rx.borrow();
 
@@ -4436,11 +8687,14 @@ impl MobileP2pState {
             let allow_dev_refresh = is_dev_loopback_hub_url(&self.hub_base_url);
 
             let peers_req_params = if raw_tok_for_refresh.is_none() {
+                let now_cool = Instant::now();
+                self.node_cooldowns.retain(|_, (until, _)| *until > now_cool);
                 self.passport.clone().and_then(|p| {
                     let rm = self.ensure_relay_map()?;
                     let nodes: Vec<(String, String, i32)> = rm
                         .sorted_nodes()
                         .into_iter()
+                        .filter(|n| !self.node_cooldowns.contains_key(&n.id))
                         .take(MAX_CONCURRENT_RELAY_NODES)
                         .map(|n| (n.id.clone(), n.signal_base_url.clone(), n.priority))
                         .collect();
@@ -4450,6 +8704,13 @@ impl MobileP2pState {
                 None
             };
 
+            type ConcurrentPeersRes = (
+                bool,
+                bool,
+                Vec<(String, Duration, bool)>,
+                Vec<(String, String, i32, Vec<CloudOnlinePeer>)>,
+            );
+
             enum ConcurrentOutcome {
                 Cancelled,
                 L0Winner {
@@ -4458,13 +8719,20 @@ impl MobileP2pState {
                 },
                 CloudFirst {
                     refresh_res: Box<Option<PassportRefreshOutcome>>,
-                    peers_res: Option<MultinodePeersResult>,
+                    peers_res: Option<ConcurrentPeersRes>,
                 },
             }
 
+            let local_nic_l0 = Arc::new(
+                self.local_filtered_ips
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default(),
+            );
             let cloud_timeout = overall_deadline
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(HUB_GET_PEERS_TIMEOUT_MS));
+            let dp_l0 = Arc::new(self.build_dial_profile_ctx());
             let rt = self.rt()?;
             let concurrent_res = rt.block_on({
                 let mut cancel_rx_c = cancel_rx.clone();
@@ -4500,6 +8768,8 @@ impl MobileP2pState {
                                 let c4_i = Arc::clone(c4);
                                 let c6_i = c6.clone();
                                 let tm_i = Arc::clone(tm);
+                                let dp_i = Arc::clone(&dp_l0);
+                                let nic_i = Arc::clone(&local_nic_l0);
                                 let cancel_i = crx.clone();
                                 set.spawn(async move {
                                     dial_single_target(
@@ -4507,7 +8777,9 @@ impl MobileP2pState {
                                         c4_i,
                                         c6_i,
                                         None,
+                                        dp_i,
                                         tm_i,
+                                        nic_i,
                                         Arc::new(AtomicBool::new(false)),
                                         Arc::new(DialAttemptTelemetry::default()),
                                         Arc::new(tokio::sync::OnceCell::new()),
@@ -4597,6 +8869,8 @@ impl MobileP2pState {
                                                     stun_v4: None,
                                                     fallback_infer_ms: 4,
                                                     fallback_on_ac: true,
+                                                    has_cloud_telemetry: false,
+                                                    needs_sync_probe: false,
                                                 };
                                                 spawn_lan_dial(&mut dial_set, t, &c4_l0, &c6_l0, &tm_l0, &cancel_rx_c);
                                             }
@@ -4675,26 +8949,55 @@ impl MobileP2pState {
                                             Ok(Ok(Ok(snap))) => (
                                                 true,
                                                 false,
+                                                None,
                                                 Some((node_id, sig_url, prio, snap.peers)),
                                             ),
-                                            Ok(Ok(Err(err))) => (false, err.is_unauthorized(), None),
-                                            _ => (false, false, None),
+                                            Ok(Ok(Err(err))) => {
+                                                let cooldown = if err.is_protocol_version_mismatch()
+                                                {
+                                                    Some((
+                                                        node_id,
+                                                        NODE_PROTO_MISMATCH_COOLDOWN,
+                                                        true,
+                                                    ))
+                                                } else if err.is_daily_quota_exceeded()
+                                                    || err.is_monthly_fuse_or_table_full()
+                                                {
+                                                    let secs = err
+                                                        .retry_after_secs()
+                                                        .unwrap_or(60)
+                                                        .clamp(1, MAX_RETRY_AFTER_SECS);
+                                                    Some((
+                                                        node_id,
+                                                        Duration::from_secs(secs),
+                                                        false,
+                                                    ))
+                                                } else {
+                                                    None
+                                                };
+                                                (false, err.is_unauthorized(), cooldown, None)
+                                            }
+                                            _ => (false, false, None, None),
                                         }
                                     });
                                 }
                                 let mut any_ok = false;
                                 let mut any_auth_rej = false;
+                                let mut new_cooldowns = Vec::new();
                                 let mut results = Vec::new();
                                 while let Some(next) = set.join_next().await {
-                                    if let Ok((ok, rej, item)) = next {
+                                    if let Ok((ok, rej, cool, item)) = next {
                                         any_ok |= ok;
                                         any_auth_rej |= rej;
+                                        if let Some(c) = cool {
+                                            new_cooldowns.push(c);
+                                        }
                                         if let Some(entry) = item {
                                             results.push(entry);
                                         }
                                     }
                                 }
-                                (any_ok, any_auth_rej, results)
+                                (any_ok, any_auth_rej, new_cooldowns, results)
                             }))
                         } else {
                             None
@@ -4795,7 +9098,7 @@ impl MobileP2pState {
                                 // Short-circuit ahead of L0 only when cloud returned online peers
                                 // or an auth rejection; if cloud is offline or shows 0 peers,
                                 // let L0 LAN discovery finish!
-                                if peers_res_saved.as_ref().is_some_and(|(_, rej, results)| {
+                                if peers_res_saved.as_ref().is_some_and(|(_, rej, _, results)| {
                                     *rej || results.iter().any(|(_, _, _, ps)| !ps.is_empty())
                                 }) {
                                     if let Some(h) = refresh_handle.take() {
@@ -4841,12 +9144,32 @@ impl MobileP2pState {
                         }
                     }
                     let still_pinned = self.trust_state.lock().ok().is_some_and(|guard| {
-                        extract_peer_mldsa87_pubkey(&winner.conn)
-                            .is_ok_and(|pk| guard.pinned_pubkeys.iter().any(|k| k == &pk))
+                        let Some(fp) = winner.peer_fp48.or_else(|| {
+                            extract_peer_mldsa87_pubkey(&winner.conn)
+                                .ok()
+                                .map(|pk| sha384_bytes(&pk))
+                        }) else {
+                            return false;
+                        };
+                        if !guard.pinned_pubkeys.iter().any(|k| sha384_bytes(k) == fp) {
+                            return false;
+                        }
+                        if winner.negotiated_profile == CryptoProfileId::HybridBalanced {
+                            return self
+                                .peer_ed25519_pubkeys
+                                .lock()
+                                .ok()
+                                .is_some_and(|m| m.contains_key(&fp));
+                        }
+                        true
                     });
                     if still_pinned {
                         self.last_election_at = Some(Instant::now());
-                        return self.install_probed_winner(winner);
+                        let res = self.install_probed_winner_with_mbb(winner, make_before_break);
+                        if res.is_ok() {
+                            self.maybe_spawn_background_secondary_leg();
+                        }
+                        return res;
                     }
                     winner.conn.close(0u32.into(), b"hub-revoked");
                     if let Some(mut relay) = winner.relay.take() {
@@ -4869,11 +9192,31 @@ impl MobileP2pState {
                                     let failed = Zeroizing::new(raw_tok);
                                     self.handle_hub_unauthorized(&failed);
                                 }
+                                Err(err) if err.is_protocol_version_mismatch() => {
+                                    self.last_direct_fail_reason =
+                                        DirectFailReason::ProtocolVersionMismatch
+                                            .as_str()
+                                            .to_owned();
+                                }
                                 Err(_) => {}
                             }
                         }
                     }
-                    pre_fetched_cloud = peers_res;
+                    pre_fetched_cloud = peers_res.map(|(ok, rej, cooldowns, results)| {
+                        let now_c = Instant::now();
+                        let mut any_proto = false;
+                        for (nid, dur, is_proto) in cooldowns {
+                            let reason =
+                                is_proto.then_some(DirectFailReason::ProtocolVersionMismatch.as_str());
+                            self.record_node_cooldown(nid, dur, reason, now_c);
+                            any_proto |= is_proto;
+                        }
+                        if !ok && any_proto {
+                            self.last_direct_fail_reason =
+                                DirectFailReason::ProtocolVersionMismatch.as_str().to_owned();
+                        }
+                        (ok, rej, results)
+                    });
                 }
             }
         } else {
@@ -5026,17 +9369,52 @@ impl MobileP2pState {
         }
 
         // Re-read after passport refresh & cloud `/peers` so a revocation never dials with stale credentials.
+        let now_dial_cool = Instant::now();
+        self.node_cooldowns
+            .retain(|_, (until, _)| *until > now_dial_cool);
+        let cooled_down_nodes: HashMap<String, Option<&'static str>> = self
+            .node_cooldowns
+            .iter()
+            .map(|(k, (_, r))| (k.clone(), *r))
+            .collect();
         let allow_dev = is_dev_loopback_hub_url(&self.hub_base_url);
+        if self
+            .udp_relay_blocked_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.udp_relay_blocked = false;
+            self.udp_relay_blocked_until = None;
+        }
+        let now_v3 = Instant::now();
+        self.cnur_v3_backoff_until
+            .retain(|_, until| *until > now_v3);
+        let cnur_v3_backed_off_fps: HashSet<[u8; SHA384_BYTES]> =
+            self.cnur_v3_backoff_until.keys().copied().collect();
+        let now_unix_v3_cache = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0_i64, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        if self.sdr_relay_map_v3.as_ref().is_some_and(|m| {
+            m.expires_at <= now_unix_v3_cache.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS)
+        }) {
+            // `R1-P0-02`: drop expired `VerifiedSdrRelayMapV3` and fall back cleanly to CNUR v2.
+            self.sdr_relay_map_v3 = None;
+        }
+        let udp_relay_blocked = self.udp_relay_blocked;
         let cloud_ctx = self.passport.as_ref().and_then(|pass| {
             let rm = self.relay_map.clone()?;
             Some(Arc::new(DialCloudContext {
                 self_device_id: self.local_device_id,
                 passport: pass.clone(),
                 relay_map: rm,
+                sdr_relay_map_v3: self.sdr_relay_map_v3.clone(),
                 lan_discovery_key: self.lan_discovery_key,
                 allow_dev,
+                udp_relay_blocked,
+                cnur_v3_backed_off_fps,
+                cooled_down_nodes: cooled_down_nodes.clone(),
             }))
         });
+        let dial_profile_ctx = Arc::new(self.build_dial_profile_ctx());
         let cloud_auth_rejected_flag = Arc::new(AtomicBool::new(false));
         let had_online_compute = cloud_peers
             .as_deref()
@@ -5097,7 +9475,7 @@ impl MobileP2pState {
             || !self.cached_lan_addrs.is_empty()
             || !l0_discovered_lan.is_empty();
         let cloud_relay_available = cloud_ctx.is_some();
-        let targets = build_dial_targets(
+        let mut targets = build_dial_targets(
             primary_lan,
             &extra_lan,
             &self.cached_lan_addrs,
@@ -5105,10 +9483,26 @@ impl MobileP2pState {
             cloud_peers.as_deref(),
             cloud_relay_available,
         );
+        // Only run synchronous `probe_peer_rtt` during multi-PC offline LAN election where
+        // targets lack cloud telemetry; single-target & cloud-known connects return immediately
+        // using `conn.rtt()` and refresh peer telemetry asynchronously in the background (§4.3).
+        if targets.len() > 1 {
+            for t in &mut targets {
+                if !t.has_cloud_telemetry {
+                    t.needs_sync_probe = true;
+                }
+            }
+        }
         let target_telems: Vec<Arc<DialAttemptTelemetry>> = (0..targets.len())
             .map(|_| Arc::new(DialAttemptTelemetry::default()))
             .collect();
         let trusted_meta = Arc::clone(&self.trusted_meta);
+        let local_nic_race = Arc::new(
+            self.local_filtered_ips
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
+        );
         let client_v4 = Arc::clone(&self.client_v4);
         let client_v6 = self.client_v6.clone();
         let shared_stun: Arc<tokio::sync::OnceCell<DualStunResult>> =
@@ -5122,17 +9516,17 @@ impl MobileP2pState {
         let stun_override_arc = stun_probe_override.map(Arc::new);
         let rt = self.rt()?;
 
-        let (winner, was_cancelled) = rt.block_on({
+        let (winner, secondary_candidate, was_cancelled) = rt.block_on({
             let cloud_auth_rejected_flag = Arc::clone(&cloud_auth_rejected_flag);
             let target_telems = target_telems.clone();
             let shared_stun_race = Arc::clone(&shared_stun);
             let mut cancel_rx_race = cancel_rx.clone();
             async move {
                 if *cancel_rx_race.borrow() != start_cancel_gen {
-                    return (None, true);
+                    return (None, None, true);
                 }
                 if targets.is_empty() {
-                    return (None, false);
+                    return (None, None, false);
                 }
                 let total_targets = targets.len();
                 let (tx, mut rx) =
@@ -5143,7 +9537,9 @@ impl MobileP2pState {
                     let c4 = Arc::clone(&client_v4);
                     let c6 = client_v6.clone();
                     let cctx = cloud_ctx.clone();
+                    let dp_i = Arc::clone(&dial_profile_ctx);
                     let tm = Arc::clone(&trusted_meta);
+                    let nic_i = Arc::clone(&local_nic_race);
                     let auth_rej_i = Arc::clone(&cloud_auth_rejected_flag);
                     let stun_cell_i = Arc::clone(&shared_stun_race);
                     let stun_ov_i = stun_override_arc.clone();
@@ -5154,7 +9550,9 @@ impl MobileP2pState {
                             c4,
                             c6,
                             cctx,
+                            dp_i,
                             tm,
+                            nic_i,
                             auth_rej_i,
                             telem_i,
                             stun_cell_i,
@@ -5233,15 +9631,43 @@ impl MobileP2pState {
                 }
                 if cancelled || *cancel_rx_race.borrow() != start_cancel_gen {
                     close_probed_candidates(collected, b"wakeup-cancelled");
-                    return (None, true);
+                    return (None, None, true);
                 }
-                (select_probed_winner(collected), false)
+                let (win, sec) = select_probed_winner_with_secondary(collected);
+                (win, sec, false)
             }
         });
 
         if let Some(&fresh_stun) = shared_stun.get() {
             self.last_nat_type = fresh_stun.nat_type;
             self.self_stun_cache = Some((Instant::now(), fresh_stun));
+        }
+
+        let now_after_race = Instant::now();
+        let mut any_udp_relay_blocked = false;
+        for t in &target_telems {
+            if t.udp_relay_blocked.load(Ordering::Acquire) {
+                any_udp_relay_blocked = true;
+            }
+            if let Ok(mut fps) = t.cnur_v3_peer_timeout_fps.lock() {
+                for fp in fps.drain(..) {
+                    self.cnur_v3_backoff_until
+                        .insert(fp, now_after_race + CNUR_V3_BACKOFF_TTL);
+                }
+            }
+            if let Ok(mut guard) = t.node_cooldowns.lock() {
+                for (nid, dur, reason) in guard.drain(..) {
+                    self.record_node_cooldown(nid, dur, reason, now_after_race);
+                }
+            }
+        }
+        if any_udp_relay_blocked {
+            self.udp_relay_blocked = true;
+            self.udp_relay_blocked_until = Some(now_after_race + UDP_RELAY_BLOCKED_TTL);
+            let now_ms = self.orchestrator_now_ms();
+            self.orchestrator
+                .handle_input(now_ms, PathInput::UdpRelayBlocked);
+            let _ = self.orchestrator.drain_outputs();
         }
 
         if was_cancelled {
@@ -5253,7 +9679,8 @@ impl MobileP2pState {
         // Zero-trust rule: if any cloud node rejected our Passport (`401`/`4002`/`4003`/`1008`),
         // verify authoritatively with `imehub /passport/refresh` (ONLY `imehub` 401 revokes Hub!).
         let mut refreshed_after_cloud_401 = false;
-        let winner = if cloud_auth_rejected_flag.load(Ordering::Acquire) {
+        let (winner, mut secondary_candidate) = if cloud_auth_rejected_flag.load(Ordering::Acquire)
+        {
             if self.device_token.is_some() {
                 refreshed_after_cloud_401 = self
                     .refresh_passport_from_imehub(
@@ -5263,35 +9690,64 @@ impl MobileP2pState {
                     )
                     .unwrap_or(false);
             }
-            match winner {
-                Some(mut probed) => {
-                    let is_relay = probed.info.channel == "RELAY";
-                    let hub_revoked = self.device_token.is_none();
-                    let still_pinned = !(is_relay && hub_revoked)
-                        && self.trust_state.lock().ok().is_some_and(|guard| {
-                            extract_peer_mldsa87_pubkey(&probed.conn)
-                                .is_ok_and(|pk| guard.pinned_pubkeys.iter().any(|k| k == &pk))
-                        });
-                    if still_pinned {
-                        Some(probed)
-                    } else {
-                        probed.conn.close(0u32.into(), b"hub-revoked");
-                        if let Some(mut relay) = probed.relay.take() {
-                            relay.shutdown();
+            let hub_revoked = self.device_token.is_none();
+            let validate_after_401 = |cand_opt: Option<ProbedCandidate>| -> Option<ProbedCandidate> {
+                match cand_opt {
+                    Some(mut probed) => {
+                        let is_relay = is_relay_channel(&probed.info.channel);
+                        let still_pinned = !(is_relay && hub_revoked)
+                            && self.trust_state.lock().ok().is_some_and(|guard| {
+                                let Some(fp) = probed.peer_fp48.or_else(|| {
+                                    extract_peer_mldsa87_pubkey(&probed.conn)
+                                        .ok()
+                                        .map(|pk| sha384_bytes(&pk))
+                                }) else {
+                                    return false;
+                                };
+                                if !guard.pinned_pubkeys.iter().any(|k| sha384_bytes(k) == fp) {
+                                    return false;
+                                }
+                                if probed.negotiated_profile == CryptoProfileId::HybridBalanced {
+                                    return self
+                                        .peer_ed25519_pubkeys
+                                        .lock()
+                                        .ok()
+                                        .is_some_and(|m| m.contains_key(&fp));
+                                }
+                                true
+                            });
+                        if still_pinned {
+                            Some(probed)
+                        } else {
+                            probed.conn.close(0u32.into(), b"hub-revoked");
+                            if let Some(mut relay) = probed.relay.take() {
+                                relay.shutdown();
+                            }
+                            None
                         }
-                        None
                     }
+                    None => None,
                 }
-                None => None,
-            }
+            };
+            // `R2-P1-01`: validate BOTH `winner` AND `secondary_candidate` after Hub 401!
+            (
+                validate_after_401(winner),
+                validate_after_401(secondary_candidate),
+            )
         } else {
-            winner
+            (winner, secondary_candidate)
         };
 
         if *cancel_rx.borrow() != start_cancel_gen {
             if let Some(mut probed) = winner {
                 probed.conn.close(0u32.into(), b"wakeup-cancelled");
                 if let Some(mut relay) = probed.relay.take() {
+                    relay.shutdown();
+                }
+            }
+            if let Some(mut sec) = secondary_candidate.take() {
+                sec.conn.close(0u32.into(), b"wakeup-cancelled");
+                if let Some(mut relay) = sec.relay.take() {
                     relay.shutdown();
                 }
             }
@@ -5303,16 +9759,81 @@ impl MobileP2pState {
             && allow_auth_retry
             && Instant::now() + Duration::from_millis(250) < overall_deadline
         {
+            if let Some(mut sec) = secondary_candidate.take() {
+                sec.conn.close(0u32.into(), b"wakeup-retry");
+                if let Some(mut relay) = sec.relay.take() {
+                    relay.shutdown();
+                }
+            }
             // Cloud node rejected stale/superseded Passport during `/punch` or `/relay/open`,
             // and `imehub` just issued a fresh Passport: retry ONCE inline without cooldown!
             self.cached_cloud_peers = None;
-            return self.elect_and_connect_inner(true, stun_override_for_retry, false);
+            return self.elect_and_connect_inner(
+                true,
+                stun_override_for_retry,
+                false,
+                make_before_break,
+            );
         }
 
         match winner {
-            Some(probed) => self.install_probed_winner(probed),
+            Some(probed) => {
+                let res = self.install_probed_winner_with_mbb(probed, make_before_break);
+                if res.is_ok() {
+                    if let Some(sec) = secondary_candidate.take() {
+                        let sec_hard_exp = sec.relay.as_ref().map_or(0, |r| r.hard_expire_in_ms);
+                        let _ = self.attach_secondary_leg(
+                            sec.conn,
+                            sec.info.channel,
+                            sec.negotiated_profile,
+                            sec.relay,
+                            sec.cutoff_guard,
+                            sec_hard_exp,
+                        );
+                    }
+                    if self.secondary_conn.is_none() {
+                        self.maybe_spawn_background_secondary_leg();
+                    }
+                } else if let Some(mut sec) = secondary_candidate.take() {
+                    sec.conn.close(0u32.into(), b"primary-install-failed");
+                    if let Some(mut relay) = sec.relay.take() {
+                        relay.shutdown();
+                    }
+                }
+                res
+            }
             None => {
+                if let Some(mut sec) = secondary_candidate.take() {
+                    sec.conn.close(0u32.into(), b"no-winner");
+                    if let Some(mut relay) = sec.relay.take() {
+                        relay.shutdown();
+                    }
+                }
                 self.cached_cloud_peers = None;
+                let any_cooled_proto = self.node_cooldowns.values().any(|(u, r)| {
+                    *u > now_after_race
+                        && *r == Some(DirectFailReason::ProtocolVersionMismatch.as_str())
+                });
+                let any_cooled_fuse = self.node_cooldowns.values().any(|(u, r)| {
+                    *u > now_after_race && *r == Some(LOCAL_FAIL_MONTHLY_FUSE_TRIPPED)
+                });
+                let any_cooled_quota = self.node_cooldowns.values().any(|(u, r)| {
+                    *u > now_after_race && *r == Some(LOCAL_FAIL_DAILY_QUOTA_EXCEEDED)
+                });
+                let any_proto_mismatch = any_cooled_proto
+                    || self.last_direct_fail_reason
+                        == DirectFailReason::ProtocolVersionMismatch.as_str()
+                    || target_telems
+                        .iter()
+                        .any(|t| t.protocol_mismatch.load(Ordering::Acquire));
+                let any_monthly_fuse = any_cooled_fuse
+                    || target_telems
+                        .iter()
+                        .any(|t| t.monthly_fuse_tripped.load(Ordering::Acquire));
+                let any_daily_quota = any_cooled_quota
+                    || target_telems
+                        .iter()
+                        .any(|t| t.daily_quota_exceeded.load(Ordering::Acquire));
                 let any_relay_timeout = target_telems
                     .iter()
                     .any(|t| t.relay_pair_timeout.load(Ordering::Acquire));
@@ -5328,7 +9849,13 @@ impl MobileP2pState {
                 let any_sym_skip = target_telems
                     .iter()
                     .any(|t| t.skipped_symmetric_nat.load(Ordering::Acquire));
-                self.last_direct_fail_reason = if !had_online_compute && !has_local_lan {
+                self.last_direct_fail_reason = if any_proto_mismatch {
+                    DirectFailReason::ProtocolVersionMismatch.as_str()
+                } else if any_monthly_fuse {
+                    LOCAL_FAIL_MONTHLY_FUSE_TRIPPED
+                } else if any_daily_quota {
+                    LOCAL_FAIL_DAILY_QUOTA_EXCEEDED
+                } else if !had_online_compute && !has_local_lan {
                     "peer_offline"
                 } else if any_relay_timeout {
                     "relay_pair_timeout"
@@ -5355,6 +9882,7 @@ impl Drop for MobileP2pState {
     fn drop(&mut self) {
         self.close_active_conn(b"drop");
         self.close_all_relay_slots();
+        self.session_pool.clear();
         self.client_v4.close();
         if let Some(c6) = self.client_v6.take() {
             c6.close();
@@ -5456,9 +9984,14 @@ pub struct MobileImeSession {
     /// Cached exact T9 candidate syllable spans from the latest `decode_t9_constrained` call so
     /// `query_t9_slot_options` can order attested same-interval syllables in < 0.3ms without re-decoding.
     last_t9_exact_spans: Mutex<LastT9ExactSpans>,
-    p2p: Mutex<Option<MobileP2pState>>,
+    p2p: Arc<Mutex<Option<MobileP2pState>>>,
+    local_filtered_ips: Arc<Mutex<LocalNicSnapshot>>,
     p2p_cancel_tx: Arc<tokio::sync::watch::Sender<u64>>,
     rank_cancel_tx: Arc<tokio::sync::watch::Sender<u64>>,
+    sensitive_epoch: Arc<AtomicU64>,
+    sensitive_active: Arc<AtomicBool>,
+    sensitive_cutoff: SensitiveCutoffHandle,
+    clipboard_tombstone_guard: Arc<Mutex<ImeClipboardTombstoneGuard>>,
     has_p2p_peer: AtomicBool,
     traditional_output: AtomicBool,
     fuzzy_initials: AtomicBool,
@@ -5501,9 +10034,14 @@ impl MobileImeSession {
             user_data: RwLock::new(MobileUserDataState::default()),
             last_decode_meta: Mutex::new(HashMap::new()),
             last_t9_exact_spans: Mutex::new(LastT9ExactSpans::default()),
-            p2p: Mutex::new(None),
+            p2p: Arc::new(Mutex::new(None)),
+            local_filtered_ips: Arc::new(Mutex::new(LocalNicSnapshot::default())),
             p2p_cancel_tx: Arc::new(p2p_cancel_tx),
             rank_cancel_tx: Arc::new(rank_cancel_tx),
+            sensitive_epoch: Arc::new(AtomicU64::new(0)),
+            sensitive_active: Arc::new(AtomicBool::new(false)),
+            sensitive_cutoff: SensitiveCutoffHandle::new(),
+            clipboard_tombstone_guard: Arc::new(Mutex::new(ImeClipboardTombstoneGuard::new())),
             has_p2p_peer: AtomicBool::new(false),
             traditional_output: AtomicBool::new(false),
             fuzzy_initials: AtomicBool::new(false),
@@ -5663,6 +10201,9 @@ impl MobileImeSession {
         let mut local_pinned_pubkeys = Vec::new();
         let mut local_trusted_meta = Vec::new();
         let mut peer_directory_peers = Vec::new();
+        let mut peer_ed25519_pubkeys = HashMap::new();
+        let mut peer_caps = HashMap::new();
+        let mut peer_force_cnsa2_strict = HashMap::new();
         for peer in &blob.trusted_peers {
             peer.validate().map_err(|e| FfiError::Engine(e.to_string()))?;
             let pk: [u8; MLDSA87_PUBKEY_BYTES] = peer
@@ -5677,6 +10218,23 @@ impl MobileImeSession {
                 .map_err(|_| FfiError::Engine("invalid peer SHA-384 fingerprint size".to_owned()))?;
             if revoked_peer_ids.contains(&peer.device_id) || revoked_pubkey_sha384.contains(&fp) {
                 continue;
+            }
+            if let Some(ed_pk) = peer.ed25519_pubkey {
+                let tombstoned_by_other = blob.revoked_ed25519_tombstones.iter().any(|t| {
+                    t.ed25519_pubkey == ed_pk && t.owner_pubkey_sha384.as_slice() != fp.as_slice()
+                });
+                let bound_by_other = peer_ed25519_pubkeys
+                    .iter()
+                    .any(|(&other_fp, &other_ed)| other_fp != fp && other_ed == ed_pk);
+                if !tombstoned_by_other && !bound_by_other {
+                    peer_ed25519_pubkeys.insert(fp, ed_pk);
+                }
+            }
+            if !peer.peer_caps.is_empty() {
+                peer_caps.insert(fp, sanitize_caps(peer.peer_caps.clone()));
+            }
+            if peer.force_cnsa2_strict {
+                peer_force_cnsa2_strict.insert(fp, true);
             }
             trusted_meta.push((fp, peer.device_id, peer.device_name.clone()));
             trusted_keys.push(pk);
@@ -5728,6 +10286,7 @@ impl MobileImeSession {
             pinned_pubkeys: trusted_keys,
             active_pairing: None,
         }));
+        let session_pool = PeerSessionStorePool::new();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -5735,16 +10294,18 @@ impl MobileImeSession {
             .map_err(|e| FfiError::Engine(format!("tokio runtime: {e}")))?;
         let (client_v4, client_v6) = {
             let _guard = runtime.enter();
-            let c4 = P2pClient::new(
+            let c4 = P2pClient::new_with_session_pool(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
                 &identity,
                 TrustPolicy::DynamicServer(Arc::clone(&trust_state)),
+                Some(session_pool.clone()),
             )
             .map_err(|e| FfiError::Engine(e.to_string()))?;
-            let c6 = P2pClient::new(
+            let c6 = P2pClient::new_with_session_pool(
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
                 &identity,
                 TrustPolicy::DynamicServer(Arc::clone(&trust_state)),
+                Some(session_pool.clone()),
             )
             .ok();
             (c4, c6)
@@ -5760,6 +10321,18 @@ impl MobileImeSession {
         let client_keys = Arc::new(ClientKeySet::embedded());
         let allow_dev = is_dev_loopback_hub_url(&hub_base_url);
         let verified_relay_map = load_active_relay_map(&blob, &client_keys, allow_dev).ok();
+        let now_unix_cfg = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
+        let verified_sdr_relay_map_v3 =
+            load_cached_sdr_relay_map_v3(&blob, &client_keys, now_unix_cfg, allow_dev);
+        let mut muxes_for_cutoff = vec![client_v4.stun_mux().clone()];
+        if let Some(ref c6) = client_v6 {
+            muxes_for_cutoff.push(c6.stun_mux().clone());
+        }
+        self.sensitive_cutoff.replace_relay_muxes(muxes_for_cutoff);
 
         let active_peer_ids: HashSet<[u8; 16]> = trusted_meta.iter().map(|(_, id, _)| *id).collect();
         let cached_lan_addrs: Vec<CachedLanPeerAddrs> = blob
@@ -5769,23 +10342,31 @@ impl MobileImeSession {
             .cloned()
             .collect();
 
+        let client_instance_nonce =
+            generate_device_id().map_err(|e| FfiError::Engine(e.to_string()))?;
+        let orchestrator = PathOrchestrator::new(client_instance_nonce);
         self.cancel_p2p_wakeup();
         let mut slot = self
             .p2p
             .lock()
             .map_err(|_| FfiError::Engine("p2p mutex poisoned".to_owned()))?;
         *slot = Some(MobileP2pState {
+            self_slot: Arc::downgrade(&self.p2p),
             runtime: Some(Arc::new(runtime)),
             local_device_id: blob.device_id,
             local_device_id_hex: encode_hex(&blob.device_id),
             identity_seed: blob.mldsa87_seed,
             revoked_peer_ids,
             revoked_pubkey_sha384,
+            revoked_ed25519_tombstones: Arc::new(Mutex::new(
+                blob.revoked_ed25519_tombstones.clone(),
+            )),
             local_pinned_pubkeys,
             local_trusted_meta,
             peer_directory_peers,
             trust_state,
             trusted_meta: Arc::new(trusted_meta),
+            session_pool,
             client_v4: Arc::new(client_v4),
             client_v6: client_v6.map(Arc::new),
             peer_addr: target,
@@ -5808,17 +10389,60 @@ impl MobileImeSession {
             relay_map_envelope: blob.relay_map_envelope.clone(),
             relay_map_seq: blob.relay_map_seq,
             relay_map_sha384: blob.relay_map_sha384.clone(),
+            sdr_relay_map_v3_seq: verified_sdr_relay_map_v3
+                .as_ref()
+                .map(|m| m.map_seq)
+                .unwrap_or_else(|| i64::try_from(blob.sdr_relay_map_v3_seq).unwrap_or(0)),
+            sdr_relay_map_v3_sha384: verified_sdr_relay_map_v3
+                .as_ref()
+                .map(|m| m.content_sha384.to_vec())
+                .or_else(|| blob.sdr_relay_map_v3_sha384.clone()),
+            sdr_relay_map_v3_hub_url: blob.sdr_relay_map_v3_hub_url.clone(),
+            sdr_relay_map_v3: verified_sdr_relay_map_v3,
+            peer_ed25519_pubkeys: Arc::new(Mutex::new(peer_ed25519_pubkeys)),
+            peer_caps: Arc::new(Mutex::new(peer_caps)),
+            peer_force_cnsa2_strict,
+            sensitive_cutoff: self.sensitive_cutoff.clone(),
+            cutoff_conn_guard: None,
             conn: None,
+            secondary_conn: None,
+            secondary_cutoff_guard: None,
+            secondary_relay: None,
+            secondary_listener_task: None,
+            secondary_datagram_rx_task: None,
+            secondary_dial_task: None,
+            secondary_dial_cutoff_id: None,
+            secondary_channel: None,
+            secondary_profile: None,
+            active_wire_mode: SdrWireMode::LegacyCnimeV2,
+            active_profile: CryptoProfileId::Cnsa2Strict,
+            active_peer_fp48: None,
+            subkey_confirmed: Arc::new(AtomicBool::new(false)),
+            sdr_session: Arc::new(Mutex::new(PeerSdrClientSession::new())),
+            subkey_bind_task: None,
+            session_nonce: 0,
+            client_instance_nonce,
+            promote_generation: Arc::new(AtomicU64::new(0)),
+            orchestrator,
+            orchestrator_origin: Instant::now(),
+            draining_conns: Vec::new(),
+            cold_promote_task: None,
+            local_filtered_ips: Arc::clone(&self.local_filtered_ips),
             active_relay: None,
             active_peer: None,
             peer_max_rank_candidate_chars: None,
+            active_peer_bg_update: Arc::new(Mutex::new(None)),
             active_relay_node_url: None,
+            udp_relay_blocked: false,
+            udp_relay_blocked_until: None,
+            cnur_v3_backoff_until: HashMap::new(),
             last_nat_type: NatType::Unknown,
             self_stun_cache: None,
             consecutive_timeouts: 0,
             consecutive_dial_failures: 0,
             last_election_at: None,
             cooldown_until: None,
+            node_cooldowns: HashMap::new(),
             cached_cloud_peers: None,
             last_direct_fail_reason: String::new(),
             hub_unauthorized_token_sha384: Arc::clone(&self.hub_unauthorized_token_sha384),
@@ -5830,7 +10454,9 @@ impl MobileImeSession {
             incoming_clipboard: Arc::clone(&self.incoming_clipboard),
             listener_task: None,
             datagram_rx_task: None,
+            telemetry_probe_task: None,
             datagram_waiters: Arc::new(Mutex::new(HashMap::new())),
+            datagram_rx_routers: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             enable_l0_lan_probe_in_test: false,
             #[cfg(test)]
@@ -5838,6 +10464,155 @@ impl MobileImeSession {
         });
         self.has_p2p_peer.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Accepts OS-enumerated network interfaces (e.g., Android `ConnectivityManager.getLinkProperties()`
+    /// + `NetworkCapabilities.TRANSPORT_VPN`) and executes Rust-side strict `TUN AND` Overlay &
+    /// virtual-bridge filtering so cellular CGNAT `100.64.0.0/10` is never misclassified as Overlay.
+    pub fn update_local_network_interfaces(&self, interfaces: Vec<LocalNetworkInterfaceFfi>) {
+        let descs: Vec<LocalNicDescriptor> = interfaces
+            .into_iter()
+            .map(|iface| LocalNicDescriptor {
+                name: iface.name,
+                is_vpn_or_tun: iface.is_vpn_or_tun,
+                addrs: iface
+                    .ip_addrs
+                    .into_iter()
+                    .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+                    .collect(),
+            })
+            .collect();
+        let filtered = filter_and_rank_local_interfaces(&descs);
+        if let Ok(mut guard) = self.local_filtered_ips.lock() {
+            guard.reported = true;
+            guard.filtered = filtered;
+        }
+    }
+
+    /// Notifies the P2P orchestrator that the keyboard entered `IdleBackground` (stops direct
+    /// reprobes immediately and starts the 15s idle keep-alive cutoff timer).
+    pub fn notify_keyboard_hidden(&self) {
+        if let Ok(mut slot) = self.p2p.lock() {
+            if let Some(state) = slot.as_mut() {
+                state.abort_secondary_dial_task();
+                let now = state.orchestrator_now_ms();
+                state
+                    .orchestrator
+                    .handle_input(now, PathInput::LifecycleChanged(LifecycleMode::IdleBackground));
+                let _ = state.orchestrator.drain_outputs();
+            }
+        }
+    }
+
+    /// Notifies the P2P orchestrator that the keyboard became active on `input_class`.
+    /// On `Password`, immediately activates `SAFE-001` sensitive cutoff with neutral `b"idle"`.
+    pub fn notify_keyboard_shown(&self, input_class: InputFieldClass) {
+        // On `Normal`, never clears `sensitive_active` (clearing is exclusively owned by
+        // synchronous `set_sensitive_input_context(false)` on the UI thread to prevent
+        // background-executor races).
+        if input_class == InputFieldClass::Password {
+            self.set_sensitive_input_context(true);
+            return;
+        }
+        if self.sensitive_active.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut slot) = self.p2p.lock() {
+            if self.sensitive_active.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(state) = slot.as_mut() {
+                let now = state.orchestrator_now_ms();
+                state
+                    .orchestrator
+                    .handle_input(now, PathInput::LifecycleChanged(LifecycleMode::Active));
+                let _ = state.orchestrator.drain_outputs();
+            }
+        }
+    }
+
+    /// Advances the Sans-IO `PathOrchestrator` clock; if `IdleBackground` has elapsed >= 15s with
+    /// no CRDT sync in flight, closes the active QUIC connection with neutral `b"idle"` (halting
+    /// Quinn keep-alive packets) and returns `true`.
+    pub fn tick_p2p_idle_cutoff(&self) -> bool {
+        let Ok(mut slot) = self.p2p.lock() else {
+            return false;
+        };
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        if self.sensitive_active.load(Ordering::Acquire) {
+            let had_any = state.conn.is_some() || !state.draining_conns.is_empty();
+            state.enter_sensitive_cutoff();
+            return had_any;
+        }
+        let now = state.orchestrator_now_ms();
+        state.orchestrator.handle_input(now, PathInput::Tick);
+        let outputs = state.orchestrator.drain_outputs();
+        state.apply_orchestrator_close_outputs(outputs)
+    }
+
+    /// Sends `path.promote.v2` (`client_instance_nonce`, monotonic `promote_generation`) over the
+    /// live active connection so the PC marks it as the eviction-immune primary connection.
+    pub fn promote_active_connection(&self) -> bool {
+        if self.sensitive_active.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(mut slot) = self.p2p.lock() else {
+            return false;
+        };
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        if let Some(prev_promote) = state.cold_promote_task.take() {
+            prev_promote.abort();
+        }
+        let Some(conn) = state
+            .conn
+            .as_ref()
+            .filter(|c| c.close_reason().is_none())
+            .cloned()
+        else {
+            return false;
+        };
+        let Ok(rt) = state.rt_arc() else {
+            return false;
+        };
+        let next_gen = state
+            .promote_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+            .max(1);
+        let req = PathPromoteV2::from_nonce(&state.client_instance_nonce, next_gen);
+        let wire_mode = state.active_wire_mode;
+        let ok = rt
+            .block_on(send_path_promote_for_mode(
+                &conn,
+                wire_mode,
+                &req,
+                Duration::from_millis(800),
+            ))
+            .is_ok_and(|ack| ack.accepted);
+        if ok {
+            let now_ms = state.orchestrator_now_ms();
+            let cid = conn.stable_id() as u64;
+            let (kind, rtt_ms) = state
+                .active_peer
+                .as_ref()
+                .map(|p| (MobileP2pState::channel_to_path_kind(&p.channel), p.rtt_ms.max(1)))
+                .unwrap_or((PathKind::Lan, 1));
+            state.orchestrator.sync_promoted_primary(
+                now_ms,
+                PathCandidate {
+                    conn_id: cid,
+                    kind,
+                    initial_rtt_ms: rtt_ms,
+                },
+                next_gen,
+                false,
+            );
+        }
+        ok
     }
 
     pub fn add_lan_peer_candidates(&self, addrs: Vec<String>) {
@@ -5858,8 +10633,9 @@ impl MobileImeSession {
     }
 
     pub fn active_peer_info(&self) -> Option<ActivePeerInfoFfi> {
-        self.p2p.lock().ok().and_then(|slot| {
-            slot.as_ref().and_then(|s| {
+        self.p2p.lock().ok().and_then(|mut slot| {
+            slot.as_mut().and_then(|s| {
+                s.apply_bg_telemetry_if_ready();
                 s.conn
                     .as_ref()
                     .is_some_and(|c| c.close_reason().is_none())
@@ -5883,10 +10659,14 @@ impl MobileImeSession {
     }
 
     pub fn drift_reelect_peer(&self) -> bool {
+        if self.sensitive_active.load(Ordering::Acquire) {
+            return false;
+        }
         let mode = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
         if mode == RunMode::LocalOnly {
             return false;
         }
+        let start_epoch = self.sensitive_epoch.load(Ordering::Acquire);
         let Ok(mut slot) = self.p2p.lock() else {
             return false;
         };
@@ -5897,7 +10677,19 @@ impl MobileImeSession {
         state.consecutive_dial_failures = 0;
         state.cooldown_until = None;
         state.cached_cloud_peers = None;
-        state.elect_and_connect(true).is_ok()
+        let has_live_conn = state
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.close_reason().is_none());
+        let ok = state.elect_and_connect_with_mbb(true, has_live_conn).is_ok();
+        if ok
+            && (self.sensitive_epoch.load(Ordering::Acquire) != start_epoch
+                || self.sensitive_active.load(Ordering::Acquire))
+        {
+            state.enter_sensitive_cutoff();
+            return false;
+        }
+        ok
     }
 
     pub fn has_configured_peer(&self) -> bool {
@@ -5918,27 +10710,90 @@ impl MobileImeSession {
             .send_modify(|gen| *gen = gen.wrapping_add(1));
     }
 
+    /// Enters or exits sensitive input context (`SAFE-001`, e.g. password / PIN field on
+    /// `onStartInput` / `onStartInputView`). Entering immediately bumps `sensitive_epoch`,
+    /// cancels any in-flight prewarm/wakeup/rerank lock-free, and closes any live P2P session
+    /// with the neutral reason `b"idle"` so peers never learn a password field is focused.
+    pub fn set_sensitive_input_context(&self, is_sensitive: bool) {
+        if is_sensitive {
+            self.sensitive_active.store(true, Ordering::Release);
+            self.sensitive_epoch.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut g) = self.clipboard_tombstone_guard.lock() {
+                g.set_sensitive_active(true);
+            }
+            // Leaf-locked instant cutoff (`190 §5.1`, `RT190-R2-02`): preempts mid-dial and live
+            // connections + relay slots WITHOUT ever waiting on `self.p2p` or calling `Endpoint::close()`.
+            self.sensitive_cutoff.enter_sensitive();
+            self.cancel_p2p_wakeup();
+            self.cancel_remote_rerank();
+            if let Ok(mut slot) = self.p2p.try_lock() {
+                if let Some(state) = slot.as_mut() {
+                    state.enter_sensitive_cutoff();
+                }
+            }
+        } else {
+            self.sensitive_cutoff.exit_sensitive();
+            if let Ok(mut g) = self.clipboard_tombstone_guard.lock() {
+                g.set_sensitive_active(false);
+            }
+            self.sensitive_active.store(false, Ordering::Release);
+        }
+    }
+
+    /// Keyboard-show 1-RTT PQC prewarm (`onStartInput` / `onStartInputView`, §4.2):
+    /// - If `input_class == Password` or `sensitive_active`, enters sensitive cutoff immediately
+    ///   with zero network traffic.
+    /// - Otherwise captures `sensitive_epoch` before dialing; if a sensitive field is focused
+    ///   while the handshake is in flight, the newly established connection is immediately closed
+    ///   with neutral `b"idle"` and never installed/retained.
+    pub fn prewarm_p2p_for_input(&self, input_class: InputFieldClass) -> bool {
+        if input_class == InputFieldClass::Password {
+            self.set_sensitive_input_context(true);
+            return false;
+        }
+        if self.sensitive_active.load(Ordering::Acquire) {
+            return false;
+        }
+        self.wakeup_peer()
+    }
+
     pub fn wakeup_peer(&self) -> bool {
+        if self.sensitive_active.load(Ordering::Acquire) {
+            return false;
+        }
         let mode = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
         if mode == RunMode::LocalOnly {
             return false;
         }
+        let start_epoch = self.sensitive_epoch.load(Ordering::Acquire);
         let Ok(mut slot) = self.p2p.lock() else {
             return false;
         };
         let Some(state) = slot.as_mut() else {
             return false;
         };
-        state.ensure_connected(false).is_ok()
+        let ok = state.ensure_connected(false).is_ok();
+        if ok
+            && (self.sensitive_epoch.load(Ordering::Acquire) != start_epoch
+                || self.sensitive_active.load(Ordering::Acquire))
+        {
+            state.enter_sensitive_cutoff();
+            return false;
+        }
+        ok
     }
 
     /// User-triggered immediate reconnect: bypasses reconnect cooldown backoff, invalidates cached
     /// Hub peer snapshots, resets consecutive dial failures, and dials immediately.
     pub fn wakeup_peer_force(&self) -> bool {
+        if self.sensitive_active.load(Ordering::Acquire) {
+            return false;
+        }
         let mode = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
         if mode == RunMode::LocalOnly {
             return false;
         }
+        let start_epoch = self.sensitive_epoch.load(Ordering::Acquire);
         let Ok(mut slot) = self.p2p.lock() else {
             return false;
         };
@@ -5950,12 +10805,27 @@ impl MobileImeSession {
             .as_ref()
             .is_some_and(|existing| existing.close_reason().is_none())
         {
+            if self.sensitive_epoch.load(Ordering::Acquire) != start_epoch
+                || self.sensitive_active.load(Ordering::Acquire)
+            {
+                state.enter_sensitive_cutoff();
+                return false;
+            }
             return true;
         }
         state.cooldown_until = None;
         state.consecutive_dial_failures = 0;
         state.cached_cloud_peers = None;
-        state.ensure_connected(true).is_ok()
+        let ok = state.ensure_connected(true).is_ok();
+        if ok
+            && (self.sensitive_epoch.load(Ordering::Acquire) != start_epoch
+                || self.sensitive_active.load(Ordering::Acquire))
+        {
+            state.close_active_conn(b"idle");
+            state.close_all_relay_slots();
+            return false;
+        }
+        ok
     }
 
     /// Remaining milliseconds in the active P2P reconnect backoff window (0 if ready to dial now).
@@ -6001,7 +10871,8 @@ impl MobileImeSession {
         state: String,
         direct_fail_reason: String,
     ) -> bool {
-        if input_class == InputFieldClass::Password {
+        if input_class == InputFieldClass::Password || self.sensitive_active.load(Ordering::Acquire)
+        {
             return false;
         }
         let mode = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
@@ -6065,7 +10936,7 @@ impl MobileImeSession {
             let trimmed_reason = direct_fail_reason.trim();
             let reason = if !trimmed_reason.is_empty() {
                 trimmed_reason.to_owned()
-            } else if (clean_state == "connected" && channel != "RELAY")
+            } else if (clean_state == "connected" && !is_relay_channel(&channel))
                 || clean_state == "sleeping"
             {
                 String::new()
@@ -6077,13 +10948,14 @@ impl MobileImeSession {
         };
 
         let (node_client, passport, target_id, channel, rtt_ms, reason, nat_type) = snapshot;
+        let beacon_reason = map_beacon_direct_fail_reason(&reason);
         match node_client.report_link_state(
             &passport,
             target_id.as_ref(),
             clean_state,
             &channel,
             rtt_ms,
-            &reason,
+            beacon_reason,
             nat_type,
         ) {
             Ok(()) => true,
@@ -6111,6 +10983,7 @@ impl MobileImeSession {
             if let Some(state) = slot.as_mut() {
                 state.cooldown_until = None;
                 state.consecutive_dial_failures = 0;
+                state.node_cooldowns.clear();
                 state.cached_cloud_peers = None;
                 state.last_direct_fail_reason.clear();
                 state.rebind_sockets();
@@ -6119,40 +10992,19 @@ impl MobileImeSession {
     }
 
     pub fn sync_user_data_now(&self) -> Result<bool, FfiError> {
+        if self.sensitive_active.load(Ordering::Acquire) {
+            return Err(FfiError::Engine(
+                "sensitive input context disables P2P user data sync".to_owned(),
+            ));
+        }
         let mode = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
         if mode == RunMode::LocalOnly {
             return Err(FfiError::Engine(
                 "local-only mode disables P2P user data sync".to_owned(),
             ));
         }
-
-        let chunks_b64 = self.export_local_crdt_chunks_b64()?;
-
-        let (remote_changed, incoming) = {
-            let mut slot = self
-                .p2p
-                .lock()
-                .map_err(|_| FfiError::Engine("p2p mutex poisoned".to_owned()))?;
-            let state = slot
-                .as_mut()
-                .ok_or_else(|| FfiError::Engine("P2P peer not configured".to_owned()))?;
-            let conn = state.ensure_connected(true)?;
-            let rt = state.rt()?;
-            match perform_crdt_sync_bi_stream(rt, &conn, &chunks_b64) {
-                Ok(Ok(res)) => res,
-                Ok(Err(msg)) => {
-                    state.close_active_conn(b"sync-error");
-                    return Err(FfiError::Engine(msg));
-                }
-                Err(()) => {
-                    state.close_active_conn(b"sync-timeout");
-                    return Err(FfiError::Engine("user data sync timeout".to_owned()));
-                }
-            }
-        };
-
-        let local_changed = self.apply_incoming_crdt_chunks(&incoming)?;
-        Ok(local_changed || remote_changed)
+        self.run_crdt_sync_v3_rounds(false, || {})
+            .map(|outcome| outcome == AutoCrdtSyncOutcomeFfi::SyncedChanged)
     }
 
     /// Background automatic CRDT sync entry point (called from `onFinishInputView`).
@@ -6169,6 +11021,11 @@ impl MobileImeSession {
         from_device_name: String,
         script: String,
     ) -> Result<(), FfiError> {
+        if self.sensitive_active.load(Ordering::Acquire) {
+            return Err(FfiError::Engine(
+                "sensitive input context disables P2P Lua proposal".to_owned(),
+            ));
+        }
         let mode = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
         if mode == RunMode::LocalOnly {
             return Err(FfiError::Engine(
@@ -6190,6 +11047,7 @@ impl MobileImeSession {
         })
         .map_err(|e| FfiError::Engine(e.to_string()))?;
 
+        let start_epoch = self.sensitive_epoch.load(Ordering::Acquire);
         let mut slot = self
             .p2p
             .lock()
@@ -6197,36 +11055,77 @@ impl MobileImeSession {
         let state = slot
             .as_mut()
             .ok_or_else(|| FfiError::Engine("P2P peer not configured".to_owned()))?;
+        if self.is_sensitive_interrupted(start_epoch) {
+            state.close_active_conn(b"idle");
+            state.close_all_relay_slots();
+            return Err(FfiError::Engine(
+                "sensitive input context disables P2P Lua proposal".to_owned(),
+            ));
+        }
         let conn = state.ensure_connected(true)?;
+        if self.is_sensitive_interrupted(start_epoch) {
+            state.close_active_conn(b"idle");
+            state.close_all_relay_slots();
+            return Err(FfiError::Engine(
+                "sensitive input context disables P2P Lua proposal".to_owned(),
+            ));
+        }
         let rt = state.rt()?;
+        let wire_mode = state.active_wire_mode;
+        let mut cancel_rx = state.cancel_tx.subscribe();
+        let start_cancel_gen = *cancel_rx.borrow();
         let resp_env = rt
             .block_on(async {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    let (mut send, mut recv) = conn
-                        .open_bi()
+                tokio::select! {
+                    biased;
+                    _ = wait_cancel_gen(&mut cancel_rx, start_cancel_gen) => {
+                        Err("Lua proposal cancelled".to_owned())
+                    }
+                    res = tokio::time::timeout(Duration::from_secs(5), async {
+                        let (mut send, mut recv) = conn
+                            .open_bi()
+                            .await
+                            .map_err(|e| format!("open lua stream: {e}"))?;
+                        let mut send_preamble_sent = false;
+                        let mut recv_preamble_read = false;
+                        write_client_envelope(
+                            &mut send,
+                            wire_mode,
+                            ChannelKind::ControlBiStream,
+                            &mut send_preamble_sent,
+                            &SyncEnvelope {
+                                kind: "sync.lua.propose.v1".to_owned(),
+                                revision: 1,
+                                body,
+                            },
+                            MAX_SYNC_ENVELOPE_BYTES,
+                        )
                         .await
-                        .map_err(|e| format!("open lua stream: {e}"))?;
-                    write_envelope_frame_with_limit(
-                        &mut send,
-                        &SyncEnvelope {
-                            kind: "sync.lua.propose.v1".to_owned(),
-                            revision: 1,
-                            body,
-                        },
-                        MAX_SYNC_ENVELOPE_BYTES,
-                    )
-                    .await
-                    .map_err(|e| format!("send lua proposal: {e}"))?;
-                    send.finish()
-                        .map_err(|e| format!("finish lua stream: {e}"))?;
-                    read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES)
+                        .map_err(|e| format!("send lua proposal: {e}"))?;
+                        send.finish()
+                            .map_err(|e| format!("finish lua stream: {e}"))?;
+                        read_client_envelope(
+                            &mut recv,
+                            wire_mode,
+                            &mut recv_preamble_read,
+                            MAX_SYNC_ENVELOPE_BYTES,
+                        )
                         .await
                         .map_err(|e| format!("read lua ack: {e}"))
-                })
-                .await
-            })
-            .map_err(|_| FfiError::Engine("Lua proposal timeout".to_owned()))?
-            .map_err(FfiError::Engine)?;
+                    }) => match res {
+                        Ok(inner) => inner,
+                        Err(_) => Err("Lua proposal timeout".to_owned()),
+                    }
+                }
+            });
+        if self.is_sensitive_interrupted(start_epoch) {
+            state.close_active_conn(b"idle");
+            state.close_all_relay_slots();
+            return Err(FfiError::Engine(
+                "sensitive input context aborted P2P Lua proposal".to_owned(),
+            ));
+        }
+        let resp_env = resp_env.map_err(FfiError::Engine)?;
 
         if resp_env.kind != "sync.lua.queued.v1" {
             return Err(FfiError::Engine(format!(
@@ -6302,7 +11201,7 @@ impl MobileImeSession {
         self.cancel_p2p_wakeup();
         if let Ok(mut slot) = self.p2p.lock() {
             if let Some(state) = slot.as_mut() {
-                state.close_active_conn(b"idle-sleep");
+                state.close_active_conn(b"idle");
                 state.close_all_relay_slots();
             }
         }
@@ -6339,9 +11238,19 @@ impl MobileImeSession {
         local_device_name: String,
         text: String,
     ) -> Result<bool, FfiError> {
-        if input_class == InputFieldClass::Password
-            || !self.clipboard_sync_enabled.load(Ordering::Acquire)
+        // Tombstone BEFORE any `Password` early return (`190 §5.1(2)`): if user copies a secret
+        // inside a password field and immediately focuses a normal field, the CRLF-normalized
+        // SHA-384 tombstone prevents a subsequent push of the same secret!
+        if input_class == InputFieldClass::Password || self.sensitive_active.load(Ordering::Acquire)
         {
+            if !text.is_empty() {
+                if let Ok(mut g) = self.clipboard_tombstone_guard.lock() {
+                    g.tombstone_sensitive_bytes(text.as_bytes());
+                }
+            }
+            return Ok(false);
+        }
+        if !self.clipboard_sync_enabled.load(Ordering::Acquire) {
             return Ok(false);
         }
         let mode = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
@@ -6351,7 +11260,17 @@ impl MobileImeSession {
         if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return Ok(false);
         }
+        if let Ok(mut g) = self.clipboard_tombstone_guard.lock() {
+            if !g.should_sync_clipboard_bytes(text.as_bytes()) {
+                return Ok(false);
+            }
+        }
 
+        let start_epoch = self.sensitive_epoch.load(Ordering::Acquire);
+        let cutoff_epoch = self.sensitive_cutoff.current_epoch();
+        if self.sensitive_cutoff.ensure_unsealed(cutoff_epoch).is_err() {
+            return Ok(false);
+        }
         let mut slot = self
             .p2p
             .lock()
@@ -6363,6 +11282,12 @@ impl MobileImeSession {
             Ok(c) => c,
             Err(_) => return Ok(false),
         };
+        if self.is_sensitive_interrupted(start_epoch)
+            || self.sensitive_cutoff.ensure_unsealed(cutoff_epoch).is_err()
+        {
+            state.enter_sensitive_cutoff();
+            return Ok(false);
+        }
         let created_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -6381,26 +11306,59 @@ impl MobileImeSession {
             revision: 1,
             body,
         };
+        let wire_mode = state.active_wire_mode;
         let rt = state.rt()?;
+        let mut cancel_rx = state.cancel_tx.subscribe();
+        let start_cancel_gen = *cancel_rx.borrow();
+        let cutoff = self.sensitive_cutoff.clone();
         let reply = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(3), async {
-                let (mut send, mut recv) = conn
-                    .open_bi()
-                    .await
-                    .map_err(|e| format!("open clipboard stream: {e}"))?;
-                write_envelope_frame_with_limit(&mut send, &env, MAX_CLIPBOARD_ENVELOPE_BYTES)
+            tokio::select! {
+                biased;
+                _ = wait_cancel_gen(&mut cancel_rx, start_cancel_gen) => Err("cancelled".to_owned()),
+                res = tokio::time::timeout(Duration::from_secs(3), async {
+                    let (mut send, mut recv) = conn
+                        .open_bi()
+                        .await
+                        .map_err(|e| format!("open clipboard stream: {e}"))?;
+                    if cutoff.ensure_unsealed(cutoff_epoch).is_err() {
+                        return Err("sensitive cutoff".to_owned());
+                    }
+                    let mut send_preamble_sent = false;
+                    let mut recv_preamble_read = false;
+                    write_client_envelope(
+                        &mut send,
+                        wire_mode,
+                        ChannelKind::ClipboardBiStream,
+                        &mut send_preamble_sent,
+                        &env,
+                        MAX_CLIPBOARD_ENVELOPE_BYTES,
+                    )
                     .await
                     .map_err(|e| format!("send clipboard item: {e}"))?;
-                send.finish()
-                    .map_err(|e| format!("finish clipboard stream: {e}"))?;
-                read_envelope_frame(&mut recv, MAX_PROBE_ENVELOPE_BYTES)
+                    send.finish()
+                        .map_err(|e| format!("finish clipboard stream: {e}"))?;
+                    read_client_envelope(
+                        &mut recv,
+                        wire_mode,
+                        &mut recv_preamble_read,
+                        MAX_PROBE_ENVELOPE_BYTES,
+                    )
                     .await
                     .map_err(|e| format!("read clipboard ack: {e}"))
-            })
-            .await
+                }) => match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err("timeout".to_owned()),
+                }
+            }
         });
+        if self.is_sensitive_interrupted(start_epoch)
+            || self.sensitive_cutoff.ensure_unsealed(cutoff_epoch).is_err()
+        {
+            state.enter_sensitive_cutoff();
+            return Ok(false);
+        }
         match reply {
-            Ok(Ok(ack)) => Ok(ack.kind == CLIPBOARD_ACK_KIND),
+            Ok(ack) => Ok(ack.kind == CLIPBOARD_ACK_KIND),
             _ => Ok(false),
         }
     }
@@ -6413,12 +11371,18 @@ impl MobileImeSession {
         last_seen_sha384_hex: String,
     ) -> Result<Option<ClipboardSyncItemFfi>, FfiError> {
         if input_class == InputFieldClass::Password
+            || self.sensitive_active.load(Ordering::Acquire)
             || !self.clipboard_sync_enabled.load(Ordering::Acquire)
         {
             return Ok(None);
         }
         let mode = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
         if mode == RunMode::LocalOnly {
+            return Ok(None);
+        }
+        let start_epoch = self.sensitive_epoch.load(Ordering::Acquire);
+        let cutoff_epoch = self.sensitive_cutoff.current_epoch();
+        if self.sensitive_cutoff.ensure_unsealed(cutoff_epoch).is_err() {
             return Ok(None);
         }
         let mut slot = self
@@ -6428,6 +11392,12 @@ impl MobileImeSession {
         let Some(state) = slot.as_mut() else {
             return Ok(None);
         };
+        if self.is_sensitive_interrupted(start_epoch)
+            || self.sensitive_cutoff.ensure_unsealed(cutoff_epoch).is_err()
+        {
+            state.enter_sensitive_cutoff();
+            return Ok(None);
+        }
         let conn = match state.conn.as_ref() {
             Some(existing) if existing.close_reason().is_none() => existing.clone(),
             _ => return Ok(None),
@@ -6441,25 +11411,58 @@ impl MobileImeSession {
             revision: 1,
             body,
         };
+        let wire_mode = state.active_wire_mode;
         let rt = state.rt()?;
+        let mut cancel_rx = state.cancel_tx.subscribe();
+        let start_cancel_gen = *cancel_rx.borrow();
+        let cutoff = self.sensitive_cutoff.clone();
         let reply = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                let (mut send, mut recv) = conn
-                    .open_bi()
-                    .await
-                    .map_err(|e| format!("open clipboard latest stream: {e}"))?;
-                write_envelope_frame_with_limit(&mut send, &env, MAX_PROBE_ENVELOPE_BYTES)
+            tokio::select! {
+                biased;
+                _ = wait_cancel_gen(&mut cancel_rx, start_cancel_gen) => Err("cancelled".to_owned()),
+                res = tokio::time::timeout(Duration::from_secs(2), async {
+                    let (mut send, mut recv) = conn
+                        .open_bi()
+                        .await
+                        .map_err(|e| format!("open clipboard latest stream: {e}"))?;
+                    if cutoff.ensure_unsealed(cutoff_epoch).is_err() {
+                        return Err("sensitive cutoff".to_owned());
+                    }
+                    let mut send_preamble_sent = false;
+                    let mut recv_preamble_read = false;
+                    write_client_envelope(
+                        &mut send,
+                        wire_mode,
+                        ChannelKind::ClipboardBiStream,
+                        &mut send_preamble_sent,
+                        &env,
+                        MAX_PROBE_ENVELOPE_BYTES,
+                    )
                     .await
                     .map_err(|e| format!("send clipboard latest req: {e}"))?;
-                send.finish()
-                    .map_err(|e| format!("finish clipboard latest stream: {e}"))?;
-                read_envelope_frame(&mut recv, MAX_CLIPBOARD_ENVELOPE_BYTES)
+                    send.finish()
+                        .map_err(|e| format!("finish clipboard latest stream: {e}"))?;
+                    read_client_envelope(
+                        &mut recv,
+                        wire_mode,
+                        &mut recv_preamble_read,
+                        MAX_CLIPBOARD_ENVELOPE_BYTES,
+                    )
                     .await
                     .map_err(|e| format!("read clipboard latest resp: {e}"))
-            })
-            .await
+                }) => match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err("timeout".to_owned()),
+                }
+            }
         });
-        let Ok(Ok(resp)) = reply else {
+        if self.is_sensitive_interrupted(start_epoch)
+            || self.sensitive_cutoff.ensure_unsealed(cutoff_epoch).is_err()
+        {
+            state.enter_sensitive_cutoff();
+            return Ok(None);
+        }
+        let Ok(resp) = reply else {
             return Ok(None);
         };
         if resp.kind != CLIPBOARD_SYNC_KIND {
@@ -7358,6 +12361,51 @@ impl MobileImeSession {
             .collect())
     }
 
+    /// Configures the independent `sync-watermarks-v2.json` path (for Android Keystore-encrypted
+    /// `user-data.enc` mode where Kotlin persists encrypted snapshots via `export_user_data_snapshot`
+    /// + `mark_user_data_saved` and Rust only commits `sync-watermarks-v2.json` AFTER snapshot save).
+    pub fn set_sync_watermarks_path(&self, path: String) -> Result<(), FfiError> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(FfiError::Engine("watermarks path cannot be empty".to_owned()));
+        }
+        let wm_path = PathBuf::from(trimmed);
+        let mut guard = self
+            .user_data
+            .write()
+            .map_err(|_| FfiError::Engine("user_data lock poisoned".to_owned()))?;
+        let store_id_hex = guard.data.store_id_hex();
+        guard.watermarks = SyncWatermarksV2::load_for_store(&wm_path, &store_id_hex);
+        guard.watermarks_path = Some(wm_path);
+        guard.pending_watermark_commit = None;
+        Ok(())
+    }
+
+    /// Configures a direct Rust-managed snapshot file path and derives the sibling
+    /// `sync-watermarks-v2.json` path in the same directory so CRDT v3 sync atomically persists
+    /// the snapshot BEFORE advancing watermarks.
+    pub fn set_user_data_snapshot_path(&self, snapshot_path: String) -> Result<(), FfiError> {
+        let trimmed = snapshot_path.trim();
+        if trimmed.is_empty() {
+            return Err(FfiError::Engine("snapshot path cannot be empty".to_owned()));
+        }
+        let snap_path = PathBuf::from(trimmed);
+        let wm_path = snap_path
+            .parent()
+            .map(|p| p.join(SYNC_WATERMARKS_V2_FILENAME))
+            .unwrap_or_else(|| PathBuf::from(SYNC_WATERMARKS_V2_FILENAME));
+        let mut guard = self
+            .user_data
+            .write()
+            .map_err(|_| FfiError::Engine("user_data lock poisoned".to_owned()))?;
+        let store_id_hex = guard.data.store_id_hex();
+        guard.watermarks = SyncWatermarksV2::load_for_store(&wm_path, &store_id_hex);
+        guard.snapshot_path = Some(snap_path);
+        guard.watermarks_path = Some(wm_path);
+        guard.pending_watermark_commit = None;
+        Ok(())
+    }
+
     pub fn load_user_data_bytes(&self, snapshot_bytes: Vec<u8>) -> Result<(), FfiError> {
         let mut data = UserData::decode_snapshot(&snapshot_bytes)
             .map_err(|e| FfiError::Engine(format!("decode user data: {e}")))?;
@@ -7365,16 +12413,23 @@ impl MobileImeSession {
             .user_data
             .write()
             .map_err(|_| FfiError::Engine("user_data lock poisoned".to_owned()))?;
-        let mut dirty_seq = 0_u64;
+        let mut dirty_seq = if data.needs_snapshot_persist() { 1_u64 } else { 0_u64 };
         if let Some(node_id) = guard.local_node_id {
             if data.node_id() != node_id {
                 data.set_node_id(node_id);
                 dirty_seq = 1;
             }
         }
+        let store_id_hex = data.store_id_hex();
         guard.data = data;
         guard.dirty_seq = dirty_seq;
         guard.saved_seq = 0;
+        guard.pending_watermark_commit = None;
+        if let Some(ref wm_path) = guard.watermarks_path {
+            guard.watermarks = SyncWatermarksV2::load_for_store(wm_path, &store_id_hex);
+        } else {
+            guard.watermarks.validate_or_reset_for_store(&store_id_hex);
+        }
         Ok(())
     }
 
@@ -7401,6 +12456,23 @@ impl MobileImeSession {
     pub fn mark_user_data_saved(&self, seq: u64) {
         if let Ok(mut guard) = self.user_data.write() {
             guard.saved_seq = guard.saved_seq.max(seq);
+            if guard.saved_seq >= guard.dirty_seq {
+                guard.data.mark_persisted();
+            }
+            let ready_to_commit = guard
+                .pending_watermark_commit
+                .as_ref()
+                .is_some_and(|(_, _, req_seq)| guard.saved_seq >= *req_seq);
+            if ready_to_commit {
+                if let Some((peer_key, wm, _)) = guard.pending_watermark_commit.take() {
+                    let store_id_hex = guard.data.store_id_hex();
+                    guard.watermarks.validate_or_reset_for_store(&store_id_hex);
+                    guard.watermarks.peers.insert(peer_key, wm);
+                    if let Some(ref wm_path) = guard.watermarks_path {
+                        let _ = guard.watermarks.save_atomic(wm_path);
+                    }
+                }
+            }
         }
     }
 
@@ -7424,6 +12496,12 @@ impl MobileImeSession {
         if let Ok(mut guard) = self.user_data.write() {
             guard.data.clear_all();
             guard.dirty_seq = guard.dirty_seq.saturating_add(1);
+            guard.pending_watermark_commit = None;
+            let store_id_hex = guard.data.store_id_hex();
+            guard.watermarks.validate_or_reset_for_store(&store_id_hex);
+            if let Some(ref wm_path) = guard.watermarks_path {
+                let _ = guard.watermarks.save_atomic(wm_path);
+            }
         }
     }
 
@@ -7802,7 +12880,6 @@ impl MobileImeSession {
         let (frame, elapsed_ms, cancel_rx, start_cancel_gen) = match self.send_and_await_datagram(
             &req_frame,
             MessageKind::NextWordResponse,
-            generation,
             timeout_ms,
         ) {
             DatagramOutcome::Received {
@@ -7858,7 +12935,7 @@ impl MobileImeSession {
         if frame_bytes.len() < HEADER_BYTES {
             return Err(FfiError::Engine("truncated CNIP RankResponse frame".to_owned()));
         }
-        let header = FrameHeader::decode(&frame_bytes[..HEADER_BYTES])
+        let header = FrameHeader::decode_p2p_v2(&frame_bytes[..HEADER_BYTES])
             .map_err(|e| FfiError::Engine(e.to_string()))?;
         if header.kind != MessageKind::RankResponse {
             return Err(FfiError::Engine("unexpected CNIP message kind".to_owned()));
@@ -8068,97 +13145,544 @@ impl MobileImeSession {
         &self,
         after_export_hook: F,
     ) -> Result<AutoCrdtSyncOutcomeFfi, FfiError> {
+        if self.sensitive_active.load(Ordering::Acquire) {
+            return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
+        }
         let mode = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
         if mode == RunMode::LocalOnly {
             return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
         }
+        self.run_crdt_sync_v3_rounds(true, after_export_hook)
+    }
 
-        // First lock check: short-circuit before exporting/serializing CRDT chunks.
-        {
+    fn is_sensitive_interrupted(&self, start_epoch: u64) -> bool {
+        self.sensitive_active.load(Ordering::Acquire)
+            || self.sensitive_epoch.load(Ordering::Acquire) != start_epoch
+    }
+
+    fn run_crdt_sync_v3_rounds<F: FnOnce()>(
+        &self,
+        direct_only: bool,
+        after_export_hook: F,
+    ) -> Result<AutoCrdtSyncOutcomeFfi, FfiError> {
+        struct CrdtBackgroundGuard<'a> {
+            p2p: &'a Mutex<Option<MobileP2pState>>,
+            armed: bool,
+        }
+        impl<'a> CrdtBackgroundGuard<'a> {
+            fn enter(p2p: &'a Mutex<Option<MobileP2pState>>) -> Self {
+                let mut armed = false;
+                if let Ok(mut slot) = p2p.lock() {
+                    if let Some(state) = slot.as_mut() {
+                        let now = state.orchestrator_now_ms();
+                        let _ = state.orchestrator.acquire_background_guard(now);
+                        let _ = state.orchestrator.drain_outputs();
+                        armed = true;
+                    }
+                }
+                Self { p2p, armed }
+            }
+        }
+        impl Drop for CrdtBackgroundGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Ok(mut slot) = self.p2p.lock() {
+                    if let Some(state) = slot.as_mut() {
+                        let now = state.orchestrator_now_ms();
+                        let _ = state.orchestrator.release_background_guard(now);
+                        let outputs = state.orchestrator.drain_outputs();
+                        let _ = state.apply_orchestrator_close_outputs(outputs);
+                    }
+                }
+            }
+        }
+
+        let start_epoch = self.sensitive_epoch.load(Ordering::Acquire);
+        if self.is_sensitive_interrupted(start_epoch) {
+            return if direct_only {
+                Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect)
+            } else {
+                Err(FfiError::Engine(
+                    "sensitive input context disables P2P user data sync".to_owned(),
+                ))
+            };
+        }
+        let guard_deadline = Instant::now() + CRDT_BACKGROUND_GUARD_MAX_WAIT;
+        let _sync_in_flight_guard = CrdtBackgroundGuard::enter(&self.p2p);
+        let mut hook = Some(after_export_hook);
+        let mut any_changed = false;
+        let mut need_full_retries = 0_u8;
+        let mut in_flight_wm: Option<PeerSyncWatermarkV2> = None;
+
+        // Resolve peer identifier and ensure connection before round 0 export.
+        let initial_peer_key = {
             let mut slot = self
                 .p2p
                 .lock()
                 .map_err(|_| FfiError::Engine("p2p mutex poisoned".to_owned()))?;
             let Some(state) = slot.as_mut() else {
-                return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
+                return if direct_only {
+                    Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect)
+                } else {
+                    Err(FfiError::Engine("P2P peer not configured".to_owned()))
+                };
             };
-            if state.live_direct_connection().is_none() {
-                return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
+            if self.is_sensitive_interrupted(start_epoch) {
+                state.close_active_conn(b"idle");
+                state.close_all_relay_slots();
+                return if direct_only {
+                    Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect)
+                } else {
+                    Err(FfiError::Engine(
+                        "sensitive input context aborted user data sync".to_owned(),
+                    ))
+                };
             }
-        }
-
-        let chunks_b64 = self.export_local_crdt_chunks_b64()?;
-        after_export_hook();
-
-        // Second lock check: guard against switching into LOCAL_ONLY, rerouting to RELAY,
-        // or disconnecting during CRDT chunk export.
-        let mode_after_export = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
-        if mode_after_export == RunMode::LocalOnly {
-            return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
-        }
-        let (remote_changed, incoming) = {
-            let mut slot = self
-                .p2p
-                .lock()
-                .map_err(|_| FfiError::Engine("p2p mutex poisoned".to_owned()))?;
-            let Some(state) = slot.as_mut() else {
-                return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
+            let conn = if direct_only {
+                let Some(c) = state.live_direct_connection() else {
+                    return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
+                };
+                c
+            } else {
+                state.ensure_connected(true)?
             };
-            let Some(conn) = state.live_direct_connection() else {
-                return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
-            };
-            let rt = state.rt()?;
-            match perform_crdt_sync_bi_stream(rt, &conn, &chunks_b64) {
-                Ok(Ok(res)) => res,
-                Ok(Err(msg)) => {
-                    state.close_active_conn(b"sync-error");
-                    return Err(FfiError::Engine(msg));
-                }
-                Err(()) => {
-                    state.close_active_conn(b"sync-timeout");
-                    return Err(FfiError::Engine("user data sync timeout".to_owned()));
-                }
+            if self.is_sensitive_interrupted(start_epoch) {
+                state.close_active_conn(b"idle");
+                state.close_all_relay_slots();
+                return if direct_only {
+                    Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect)
+                } else {
+                    Err(FfiError::Engine(
+                        "sensitive input context aborted user data sync".to_owned(),
+                    ))
+                };
             }
+            state
+                .active_peer
+                .as_ref()
+                .map(|p| p.device_id_hex.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| state.active_peer_fp48.map(|fp| encode_hex(&fp)))
+                .unwrap_or_else(|| {
+                    extract_peer_mldsa87_pubkey(&conn)
+                        .map(|pk| encode_hex(&sha384_bytes(&pk)))
+                        .unwrap_or_else(|_| "peer".to_owned())
+                })
         };
 
-        let local_changed = self.apply_incoming_crdt_chunks(&incoming)?;
-        if local_changed || remote_changed {
+        for _round in 0..MAX_SYNC_PAGINATION_ROUNDS {
+            if self.is_sensitive_interrupted(start_epoch) {
+                if let Ok(mut slot) = self.p2p.lock() {
+                    if let Some(state) = slot.as_mut() {
+                        state.close_active_conn(b"idle");
+                        state.close_all_relay_slots();
+                    }
+                }
+                return if direct_only {
+                    Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect)
+                } else {
+                    Err(FfiError::Engine(
+                        "sensitive input context aborted user data sync".to_owned(),
+                    ))
+                };
+            }
+
+            // 1. Flush unpersisted local mutations / v4->v5 upgrades (when direct Rust
+            //    snapshot_path is configured) and export one causal `CNIMEUDZ` page.
+            let (
+                local_digest_before,
+                base_wm,
+                chunks_b64,
+                exported_batch_max_seq,
+                exported_has_more,
+                done_req,
+            ) = {
+                let mut guard = self
+                    .user_data
+                    .write()
+                    .map_err(|_| FfiError::Engine("user_data lock poisoned".to_owned()))?;
+                let store_id_hex = guard.data.store_id_hex();
+                let was_reset = guard.watermarks.validate_or_reset_for_store(&store_id_hex);
+                if was_reset {
+                    guard.pending_watermark_commit = None;
+                    if let Some(ref wm_path) = guard.watermarks_path {
+                        let _ = guard.watermarks.save_atomic(wm_path);
+                    }
+                }
+                if let Some(snap_path) = guard.snapshot_path.clone() {
+                    if guard.data.needs_snapshot_persist() {
+                        guard
+                            .data
+                            .write_snapshot_and_mark_persisted(&snap_path)
+                            .map_err(|e| FfiError::Engine(format!("persist user data: {e}")))?;
+                        guard.saved_seq = guard.dirty_seq;
+                    }
+                } else if guard.watermarks_path.is_none() {
+                    // Pure in-memory session (no disk persistence configured): allow exporting
+                    // in-memory mutations directly.
+                    guard.data.mark_persisted();
+                }
+                let wm = in_flight_wm
+                    .clone()
+                    .or_else(|| guard.watermarks.peers.get(&initial_peer_key).cloned())
+                    .unwrap_or_default();
+                let digest = guard.data.sync_digest_v2();
+                let batch = guard
+                    .data
+                    .export_sync_chunks_v2(
+                        wm.local_sent_seq,
+                        Some(&digest.store_id_hex),
+                        Some(digest.clear_epoch),
+                        Some(digest.clear_all_epoch),
+                        SYNC_EXPORT_CHUNK_BYTES,
+                    )
+                    .map_err(|e| FfiError::Engine(format!("export sync chunks v2: {e}")))?;
+                let chunks_b64: Vec<String> = batch
+                    .chunks
+                    .iter()
+                    .map(|c| BASE64_STD.encode(c))
+                    .collect();
+                let expected_store = (!wm.peer_store_id_hex.is_empty())
+                    .then_some(wm.peer_store_id_hex.clone());
+                let done_req = UserDataSyncDoneV3 {
+                    chunk_count: u32::try_from(chunks_b64.len()).unwrap_or(u32::MAX),
+                    since_seq: wm.peer_acked_seq,
+                    expected_store_id_hex: expected_store.clone(),
+                    expected_clear_epoch: expected_store.as_ref().map(|_| wm.peer_clear_epoch),
+                    expected_clear_all_epoch: expected_store
+                        .as_ref()
+                        .map(|_| wm.peer_clear_all_epoch),
+                };
+                (
+                    digest,
+                    wm,
+                    chunks_b64,
+                    batch.batch_max_seq,
+                    batch.has_more,
+                    done_req,
+                )
+            };
+
+            if let Some(h) = hook.take() {
+                h();
+            }
+
+            if direct_only {
+                let mode_after_export = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
+                if mode_after_export == RunMode::LocalOnly
+                    || self.is_sensitive_interrupted(start_epoch)
+                {
+                    if self.is_sensitive_interrupted(start_epoch) {
+                        if let Ok(mut slot) = self.p2p.lock() {
+                            if let Some(state) = slot.as_mut() {
+                                state.close_active_conn(b"idle");
+                                state.close_all_relay_slots();
+                            }
+                        }
+                    }
+                    return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
+                }
+            }
+
+            // 2. Execute CRDT v3 BiDi stream round (cancel-aware on `p2p_cancel_tx` + post-I/O
+            //    `sensitive_epoch` re-check before releasing `self.p2p` lock).
+            let reply = {
+                let mut slot = self
+                    .p2p
+                    .lock()
+                    .map_err(|_| FfiError::Engine("p2p mutex poisoned".to_owned()))?;
+                let Some(state) = slot.as_mut() else {
+                    return if direct_only {
+                        Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect)
+                    } else {
+                        Err(FfiError::Engine("P2P peer not configured".to_owned()))
+                    };
+                };
+                if self.is_sensitive_interrupted(start_epoch) {
+                    state.close_active_conn(b"idle");
+                    state.close_all_relay_slots();
+                    return if direct_only {
+                        Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect)
+                    } else {
+                        Err(FfiError::Engine(
+                            "sensitive input context aborted user data sync".to_owned(),
+                        ))
+                    };
+                }
+                let mut retried_hybrid_subkey = false;
+                loop {
+                    let conn = if direct_only {
+                        let Some(c) = state.live_direct_connection() else {
+                            return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
+                        };
+                        c
+                    } else {
+                        state.ensure_connected(true)?
+                    };
+                    if self.is_sensitive_interrupted(start_epoch) {
+                        state.close_active_conn(b"idle");
+                        state.close_all_relay_slots();
+                        return if direct_only {
+                            Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect)
+                        } else {
+                            Err(FfiError::Engine(
+                                "sensitive input context aborted user data sync".to_owned(),
+                            ))
+                        };
+                    }
+                    let remaining_guard = guard_deadline.saturating_duration_since(Instant::now());
+                    if remaining_guard.is_zero() {
+                        state.close_active_conn(b"sync-timeout");
+                        return Err(FfiError::Engine("user data sync 60s guard cap reached".to_owned()));
+                    }
+                    let round_timeout = remaining_guard.min(Duration::from_secs(15));
+                    let wire_mode = state.active_wire_mode;
+                    let rt = state.rt()?;
+                    let mut cancel_rx = state.cancel_tx.subscribe();
+                    let start_cancel_gen = *cancel_rx.borrow();
+                    let stream_res = perform_crdt_sync_bi_stream_v3(
+                        rt,
+                        &conn,
+                        wire_mode,
+                        &chunks_b64,
+                        &done_req,
+                        &mut cancel_rx,
+                        start_cancel_gen,
+                        round_timeout,
+                    );
+                    if self.is_sensitive_interrupted(start_epoch) {
+                        state.close_active_conn(b"idle");
+                        state.close_all_relay_slots();
+                        return if direct_only {
+                            Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect)
+                        } else {
+                            Err(FfiError::Engine(
+                                "sensitive input context aborted user data sync".to_owned(),
+                            ))
+                        };
+                    }
+                    match stream_res {
+                        Ok(Ok(res)) => break res,
+                        Ok(Err(msg)) => {
+                            let should_fallback_cnsa2 = !retried_hybrid_subkey
+                                && state.active_profile == CryptoProfileId::HybridBalanced
+                                && !state.subkey_confirmed.load(Ordering::Acquire)
+                                && conn
+                                    .close_reason()
+                                    .as_ref()
+                                    .is_some_and(is_hybrid_subkey_rejection_error);
+                            if should_fallback_cnsa2 {
+                                retried_hybrid_subkey = true;
+                                if let Some(fp48) = state.active_peer_fp48 {
+                                    if let Ok(mut map) = state.peer_ed25519_pubkeys.lock() {
+                                        map.remove(&fp48);
+                                    }
+                                    for p in &mut state.peer_directory_peers {
+                                        if p.pubkey_sha384.as_slice() == fp48.as_slice() {
+                                            p.ed25519_pubkey = None;
+                                        }
+                                    }
+                                    state.client_v4.session_pool().evict_peer(&fp48);
+                                    if let Some(ref c6) = state.client_v6 {
+                                        c6.session_pool().evict_peer(&fp48);
+                                    }
+                                    let mut upd = HubCredentialsUpdate::default();
+                                    upd.bound_ed25519_subkeys.push(BoundEd25519SubkeyDelta {
+                                        canonical_fp_sha384: fp48.to_vec(),
+                                        ed25519_pubkey: None,
+                                        clear_ed25519_pubkey: true,
+                                        peer_caps: Vec::new(),
+                                    });
+                                    state.emit_credentials_update(&upd);
+                                }
+                                state.close_active_conn(b"subkey-rebind");
+                                state.cooldown_until = None;
+                                state.consecutive_dial_failures = 0;
+                                if !direct_only && state.ensure_connected(true).is_ok() {
+                                    continue;
+                                }
+                            }
+                            state.close_active_conn(b"sync-error");
+                            return Err(FfiError::Engine(msg));
+                        }
+                        Err(CrdtStreamAbort::Cancelled) => {
+                            state.close_active_conn(b"idle");
+                            state.close_all_relay_slots();
+                            return if direct_only {
+                                Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect)
+                            } else {
+                                Err(FfiError::Engine("user data sync cancelled".to_owned()))
+                            };
+                        }
+                        Err(CrdtStreamAbort::Timeout) => {
+                            state.close_active_conn(b"sync-timeout");
+                            return Err(FfiError::Engine("user data sync timeout".to_owned()));
+                        }
+                    }
+                }
+            };
+
+            match reply {
+                CrdtSyncRoundReplyV3::NeedFull(_nf) => {
+                    if need_full_retries >= 1 {
+                        return Err(FfiError::Engine(
+                            "CRDT v3 sync rejected with repeated need_full".to_owned(),
+                        ));
+                    }
+                    need_full_retries += 1;
+                    let mut reset_wm = base_wm;
+                    reset_wm.peer_store_id_hex.clear();
+                    reset_wm.peer_clear_epoch = 0;
+                    reset_wm.peer_clear_all_epoch = 0;
+                    reset_wm.peer_acked_seq = 0;
+                    in_flight_wm = Some(reset_wm.clone());
+                    if let Ok(mut guard) = self.user_data.write() {
+                        guard.pending_watermark_commit = None;
+                        guard
+                            .watermarks
+                            .peers
+                            .insert(initial_peer_key.clone(), reset_wm);
+                        if let Some(ref wm_path) = guard.watermarks_path {
+                            let _ = guard.watermarks.save_atomic(wm_path);
+                        }
+                    }
+                    continue;
+                }
+                CrdtSyncRoundReplyV3::Ack {
+                    done: ack_done,
+                    incoming_chunks_v2,
+                } => {
+                    let mut guard = self
+                        .user_data
+                        .write()
+                        .map_err(|_| FfiError::Engine("user_data lock poisoned".to_owned()))?;
+                    let round_local_changed = if incoming_chunks_v2.is_empty() {
+                        false
+                    } else {
+                        guard
+                            .data
+                            .apply_sync_chunks_v2(&incoming_chunks_v2)
+                            .map_err(|e| FfiError::Engine(format!("apply sync chunks v2: {e}")))?
+                    };
+                    if round_local_changed {
+                        guard.dirty_seq = guard.dirty_seq.saturating_add(1);
+                    }
+                    let digest_after = guard.data.sync_digest_v2();
+                    let local_identity_unchanged = digest_after.store_id_hex
+                        == local_digest_before.store_id_hex
+                        && digest_after.clear_epoch == local_digest_before.clear_epoch
+                        && digest_after.clear_all_epoch == local_digest_before.clear_all_epoch;
+                    let next_wm = PeerSyncWatermarkV2 {
+                        peer_store_id_hex: ack_done.store_id_hex.clone(),
+                        peer_clear_epoch: ack_done.clear_epoch,
+                        peer_clear_all_epoch: ack_done.clear_all_epoch,
+                        peer_acked_seq: ack_done.batch_max_seq,
+                        local_sent_seq: if local_identity_unchanged {
+                            base_wm.local_sent_seq.max(exported_batch_max_seq)
+                        } else {
+                            0
+                        },
+                    };
+
+                    // Crash-safe commit order:
+                    // 1) If Rust owns `snapshot_path`, atomically persist the snapshot FIRST;
+                    //    only after snapshot persistence succeeds, persist `sync-watermarks-v2.json`.
+                    // 2) If Kotlin owns encrypted snapshot persistence (`snapshot_path == None`,
+                    //    `watermarks_path == Some`), defer disk commit of `sync-watermarks-v2.json`
+                    //    until `mark_user_data_saved()` whenever any round mutated local data,
+                    //    unpersisted snapshot changes exist, or a prior round deferred commit!
+                    // 3) If neither path is set (in-memory tests), commit in memory.
+                    if let Some(snap_path) = guard.snapshot_path.clone() {
+                        if round_local_changed || guard.data.needs_snapshot_persist() {
+                            guard
+                                .data
+                                .write_snapshot_and_mark_persisted(&snap_path)
+                                .map_err(|e| {
+                                    FfiError::Engine(format!("persist user data snapshot: {e}"))
+                                })?;
+                            guard.saved_seq = guard.dirty_seq;
+                        }
+                        guard
+                            .watermarks
+                            .validate_or_reset_for_store(&digest_after.store_id_hex);
+                        guard
+                            .watermarks
+                            .peers
+                            .insert(initial_peer_key.clone(), next_wm.clone());
+                        if let Some(ref wm_path) = guard.watermarks_path {
+                            guard.watermarks.save_atomic(wm_path).map_err(|e| {
+                                FfiError::Engine(format!("persist sync watermarks: {e}"))
+                            })?;
+                        }
+                    } else if let Some(wm_path) = guard.watermarks_path.clone() {
+                        if round_local_changed
+                            || guard.dirty_seq > guard.saved_seq
+                            || guard.pending_watermark_commit.is_some()
+                            || guard.data.needs_snapshot_persist()
+                        {
+                            let req_seq = guard.dirty_seq.max(
+                                guard
+                                    .pending_watermark_commit
+                                    .as_ref()
+                                    .map_or(0, |(_, _, s)| *s),
+                            );
+                            guard.pending_watermark_commit =
+                                Some((initial_peer_key.clone(), next_wm.clone(), req_seq));
+                        } else {
+                            guard
+                                .watermarks
+                                .validate_or_reset_for_store(&digest_after.store_id_hex);
+                            guard
+                                .watermarks
+                                .peers
+                                .insert(initial_peer_key.clone(), next_wm.clone());
+                            guard.watermarks.save_atomic(&wm_path).map_err(|e| {
+                                FfiError::Engine(format!("persist sync watermarks: {e}"))
+                            })?;
+                        }
+                    } else {
+                        guard.data.mark_persisted();
+                        guard
+                            .watermarks
+                            .validate_or_reset_for_store(&digest_after.store_id_hex);
+                        guard
+                            .watermarks
+                            .peers
+                            .insert(initial_peer_key.clone(), next_wm.clone());
+                    }
+                    in_flight_wm = Some(next_wm);
+                    any_changed |= round_local_changed || ack_done.changed;
+                    if !exported_has_more && !ack_done.has_more {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if self.is_sensitive_interrupted(start_epoch) {
+            if let Ok(mut slot) = self.p2p.lock() {
+                if let Some(state) = slot.as_mut() {
+                    state.close_active_conn(b"idle");
+                    state.close_all_relay_slots();
+                }
+            }
+        }
+
+        if any_changed {
             Ok(AutoCrdtSyncOutcomeFfi::SyncedChanged)
         } else {
             Ok(AutoCrdtSyncOutcomeFfi::SyncedUnchanged)
         }
     }
 
-    fn export_local_crdt_chunks_b64(&self) -> Result<Vec<String>, FfiError> {
-        let guard = self
-            .user_data
-            .read()
-            .map_err(|_| FfiError::Engine("user_data lock poisoned".to_owned()))?;
-        Ok(guard
-            .data
-            .export_sync_chunks(0, SYNC_EXPORT_CHUNK_BYTES)
-            .map_err(|e| FfiError::Engine(format!("export sync chunks: {e}")))?
-            .into_iter()
-            .map(|c| BASE64_STD.encode(c))
-            .collect())
-    }
-
-    fn apply_incoming_crdt_chunks(&self, incoming: &[Vec<u8>]) -> Result<bool, FfiError> {
-        if incoming.is_empty() {
-            return Ok(false);
-        }
-        let mut guard = self
-            .user_data
-            .write()
-            .map_err(|_| FfiError::Engine("user_data lock poisoned".to_owned()))?;
-        let updated = guard
-            .data
-            .apply_sync_chunks(incoming)
-            .map_err(|e| FfiError::Engine(format!("apply sync chunks: {e}")))?;
-        if updated {
-            guard.dirty_seq = guard.dirty_seq.saturating_add(1);
-        }
-        Ok(updated)
+    fn current_p2p_session_nonce(&self) -> u64 {
+        self.p2p
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|s| s.session_nonce.max(1)))
+            .unwrap_or(1)
     }
 
     fn fuse_with_expected_epoch_gen(
@@ -8244,27 +13768,81 @@ impl MobileImeSession {
         &self,
         req_frame: &Frame,
         expected_kind: MessageKind,
-        generation: u64,
         timeout_ms: u32,
     ) -> DatagramOutcome {
+        self.send_and_await_datagram_inner(req_frame, expected_kind, timeout_ms, false)
+    }
+
+    fn send_and_await_datagram_inner(
+        &self,
+        req_frame: &Frame,
+        expected_kind: MessageKind,
+        timeout_ms: u32,
+        already_retried_subkey_fallback: bool,
+    ) -> DatagramOutcome {
+        if self.sensitive_active.load(Ordering::Acquire) {
+            return DatagramOutcome::NotSentOrCancelled;
+        }
+        let cutoff_epoch = self.sensitive_cutoff.current_epoch();
+        if self.sensitive_cutoff.ensure_unsealed(cutoff_epoch).is_err() {
+            return DatagramOutcome::NotSentOrCancelled;
+        }
         let budget_ms = u64::from(timeout_ms.clamp(5, 120));
         let started = Instant::now();
-        let waiter_key = (expected_kind as u8, generation);
+        let waiter_key = req_frame.header.request_id;
         let waiter_seq = DATAGRAM_WAITER_SEQ.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = tokio::sync::oneshot::channel::<Frame>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<DatagramWaitResult>();
 
-        let (conn, rt, waiters, mut rank_cancel_rx, start_cancel_gen) = {
+        let (
+            conn,
+            secondary_conn,
+            wire_mode,
+            active_profile,
+            active_peer_fp48,
+            subkey_confirmed,
+            sdr_session,
+            rt,
+            waiters,
+            mut rank_cancel_rx,
+            start_cancel_gen,
+        ) = {
             let Ok(slot) = self.p2p.lock() else {
                 return DatagramOutcome::NotSentOrCancelled;
             };
             let Some(state) = slot.as_ref() else {
                 return DatagramOutcome::NotSentOrCancelled;
             };
+            let live_secondary = state
+                .secondary_conn
+                .as_ref()
+                .filter(|c| c.close_reason().is_none())
+                .cloned();
             // Never trigger a cold multi-second reconnect on the interactive typing hot path;
             // reconnects run asynchronously via `wakeup_peer` / `sync_user_data_now`.
-            let conn = match state.conn.as_ref() {
-                Some(existing) if existing.close_reason().is_none() => existing.clone(),
-                _ => return DatagramOutcome::NotSentOrCancelled,
+            // Exception (`190 §3.2(5)`, `RT190-R3-01`): if a freshly dialed unconfirmed
+            // `HybridBalanced` connection was ALREADY closed by the host with a TLS Alert
+            // (`ConnectionClosed(0x0100..=0x01FF)`) or `APP_ERR_HYBRID_SUBKEY_UNKNOWN` before the
+            // first keystroke arrived, return it so the upward fallback path below immediately
+            // clears the stale subkey binding, reconnects via `Cnsa2Strict`, and resends!
+            let (conn, secondary_conn) = match state.conn.as_ref() {
+                Some(existing) if existing.close_reason().is_none() => {
+                    (existing.clone(), live_secondary)
+                }
+                Some(existing)
+                    if !already_retried_subkey_fallback
+                        && state.active_profile == CryptoProfileId::HybridBalanced
+                        && !state.subkey_confirmed.load(Ordering::Acquire)
+                        && existing
+                            .close_reason()
+                            .as_ref()
+                            .is_some_and(is_hybrid_subkey_rejection_error) =>
+                {
+                    (existing.clone(), None)
+                }
+                _ => match live_secondary {
+                    Some(sec) => (sec, None),
+                    None => return DatagramOutcome::NotSentOrCancelled,
+                },
             };
             let Ok(rt) = state.rt_arc() else {
                 return DatagramOutcome::NotSentOrCancelled;
@@ -8274,31 +13852,330 @@ impl MobileImeSession {
                 let Ok(mut map) = waiters.lock() else {
                     return DatagramOutcome::NotSentOrCancelled;
                 };
-                map.retain(|_, (_, sender)| !sender.is_closed());
+                map.retain(|_, entry| !entry.tx.is_closed());
                 if map.len() >= MAX_DATAGRAM_WAITERS {
-                    if let Some(oldest_key) = map.keys().min_by_key(|k| k.1).copied() {
+                    if let Some(oldest_key) = map
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.waiter_seq)
+                        .map(|(&k, _)| k)
+                    {
                         map.remove(&oldest_key);
                     }
                 }
-                map.insert(waiter_key, (waiter_seq, tx));
+                map.insert(
+                    waiter_key,
+                    DatagramWaiterEntry {
+                        expected_resp_kind: expected_kind,
+                        expected_req_kind: req_frame.header.kind,
+                        waiter_seq,
+                        tx,
+                    },
+                );
             }
             let cancel_rx = state.rank_cancel_tx.subscribe();
             let start_gen = *cancel_rx.borrow();
-            (conn, rt, waiters, cancel_rx, start_gen)
+            (
+                conn,
+                secondary_conn,
+                state.active_wire_mode,
+                state.active_profile,
+                state.active_peer_fp48,
+                Arc::clone(&state.subkey_confirmed),
+                Arc::clone(&state.sdr_session),
+                rt,
+                waiters,
+                cancel_rx,
+                start_gen,
+            )
         };
 
         let remove_my_waiter = || {
             if let Ok(mut map) = waiters.lock() {
                 if map
                     .get(&waiter_key)
-                    .is_some_and(|(seq, _)| *seq == waiter_seq)
+                    .is_some_and(|entry| entry.waiter_seq == waiter_seq)
                 {
                     map.remove(&waiter_key);
                 }
             }
         };
 
-        if let Err(err) = send_cnip_datagram(&conn, req_frame) {
+        let try_hybrid_subkey_fallback_and_resend =
+            |err_opt: Option<quinn::ConnectionError>,
+             cancel_rx: &tokio::sync::watch::Receiver<u64>|
+             -> Option<DatagramOutcome> {
+                if already_retried_subkey_fallback
+                    || active_profile != CryptoProfileId::HybridBalanced
+                    || subkey_confirmed.load(Ordering::Acquire)
+                {
+                    return None;
+                }
+                let ce = err_opt.or_else(|| conn.close_reason())?;
+                if !is_hybrid_subkey_rejection_error(&ce) {
+                    return None;
+                }
+                if *cancel_rx.borrow() != start_cancel_gen
+                    || self.sensitive_cutoff.ensure_unsealed(cutoff_epoch).is_err()
+                {
+                    return Some(DatagramOutcome::NotSentOrCancelled);
+                }
+                let reconnected = {
+                    let Ok(mut slot) = self.p2p.lock() else {
+                        return Some(DatagramOutcome::TimedOut);
+                    };
+                    let Some(state) = slot.as_mut() else {
+                        return Some(DatagramOutcome::NotSentOrCancelled);
+                    };
+                    if let Some(fp48) = active_peer_fp48 {
+                        if let Ok(mut map) = state.peer_ed25519_pubkeys.lock() {
+                            map.remove(&fp48);
+                        }
+                        for p in &mut state.peer_directory_peers {
+                            if p.pubkey_sha384.as_slice() == fp48.as_slice() {
+                                p.ed25519_pubkey = None;
+                            }
+                        }
+                        state.client_v4.session_pool().evict_peer(&fp48);
+                        if let Some(ref c6) = state.client_v6 {
+                            c6.session_pool().evict_peer(&fp48);
+                        }
+                        let mut upd = HubCredentialsUpdate::default();
+                        upd.bound_ed25519_subkeys.push(BoundEd25519SubkeyDelta {
+                            canonical_fp_sha384: fp48.to_vec(),
+                            ed25519_pubkey: None,
+                            clear_ed25519_pubkey: true,
+                            peer_caps: Vec::new(),
+                        });
+                        state.emit_credentials_update(&upd);
+                    }
+                    state.close_active_conn(b"subkey-rebind");
+                    state.cooldown_until = None;
+                    state.consecutive_dial_failures = 0;
+                    state.ensure_connected(true).is_ok()
+                };
+                if !reconnected {
+                    return Some(DatagramOutcome::TimedOut);
+                }
+                if *cancel_rx.borrow() != start_cancel_gen
+                    || self.sensitive_cutoff.ensure_unsealed(cutoff_epoch).is_err()
+                {
+                    return Some(DatagramOutcome::NotSentOrCancelled);
+                }
+                Some(self.send_and_await_datagram_inner(
+                    req_frame,
+                    expected_kind,
+                    timeout_ms,
+                    true,
+                ))
+            };
+
+        if self.sensitive_cutoff.ensure_unsealed(cutoff_epoch).is_err() {
+            remove_my_waiter();
+            return DatagramOutcome::NotSentOrCancelled;
+        }
+
+        // Spillover path (`190 §6.3(1)`): under `SdrNativeV1`, CNIP payloads > 1,056 B ride over
+        // `0x04` reliable BiStream (`sdr.ime.rank_bistream.v1`) instead of dropping.
+        if wire_mode == SdrWireMode::SdrNativeV1 {
+            let Ok(raw_cnip) = req_frame.encode_p2p_v2() else {
+                remove_my_waiter();
+                return DatagramOutcome::NotSentOrCancelled;
+            };
+            if raw_cnip.len() > MAX_SDR_IME_BURST_CNIP_BYTES {
+                remove_my_waiter();
+                let Ok(body) = serde_json::to_string(&RankBiStreamPayloadV1 {
+                    frame_b64: encode_b64url(&raw_cnip),
+                }) else {
+                    return DatagramOutcome::NotSentOrCancelled;
+                };
+                let req_env = SyncEnvelope {
+                    kind: RANK_BISTREAM_REQ_KIND.to_owned(),
+                    revision: 1,
+                    body,
+                };
+                let bi_res = rt.block_on(async {
+                    tokio::select! {
+                        _ = wait_cancel_gen(&mut rank_cancel_rx, start_cancel_gen) => Err(DatagramWaitError::Cancelled),
+                        res = tokio::time::timeout(Duration::from_millis(budget_ms), async {
+                            let (mut send, mut recv) = conn
+                                .open_bi()
+                                .await
+                                .map_err(|_| DatagramWaitError::Closed)?;
+                            let mut sent_pre = false;
+                            let mut read_pre = false;
+                            write_client_envelope(
+                                &mut send,
+                                wire_mode,
+                                ChannelKind::ControlBiStream,
+                                &mut sent_pre,
+                                &req_env,
+                                MAX_SYNC_ENVELOPE_BYTES,
+                            )
+                            .await
+                            .map_err(|_| DatagramWaitError::Closed)?;
+                            send.finish().map_err(|_| DatagramWaitError::Closed)?;
+                            let ack = read_client_envelope(
+                                &mut recv,
+                                wire_mode,
+                                &mut read_pre,
+                                MAX_SYNC_ENVELOPE_BYTES,
+                            )
+                            .await
+                            .map_err(|_| DatagramWaitError::Closed)?;
+                            if ack.kind != RANK_BISTREAM_ACK_KIND {
+                                return Err(DatagramWaitError::Closed);
+                            }
+                            let payload: RankBiStreamPayloadV1 = serde_json::from_str(&ack.body)
+                                .map_err(|_| DatagramWaitError::Closed)?;
+                            let raw_resp = decode_strict_b64url(&payload.frame_b64)
+                                .map_err(|_| DatagramWaitError::Closed)?;
+                            if raw_resp.len() < HEADER_BYTES {
+                                return Err(DatagramWaitError::Closed);
+                            }
+                            let hdr = FrameHeader::decode_p2p_v2(&raw_resp[..HEADER_BYTES])
+                                .map_err(|_| DatagramWaitError::Closed)?;
+                            let frame = Frame::new_p2p_v2(
+                                hdr.kind,
+                                raw_resp[HEADER_BYTES..].to_vec(),
+                                hdr.session_nonce,
+                                hdr.request_id,
+                                hdr.context_id,
+                                hdr.generation,
+                            )
+                            .map_err(|_| DatagramWaitError::Closed)?;
+                            Ok(frame)
+                        }) => match res {
+                            Ok(inner) => inner,
+                            Err(_) => Err(DatagramWaitError::Timeout),
+                        }
+                    }
+                });
+                return match bi_res {
+                    Ok(frame) => {
+                        subkey_confirmed.store(true, Ordering::Release);
+                        if *rank_cancel_rx.borrow() != start_cancel_gen {
+                            return DatagramOutcome::NotSentOrCancelled;
+                        }
+                        let elapsed_ms = started.elapsed().as_millis() as u32;
+                        DatagramOutcome::Received {
+                            frame,
+                            elapsed_ms,
+                            cancel_rx: rank_cancel_rx,
+                            start_cancel_gen,
+                        }
+                    }
+                    Err(DatagramWaitError::Cancelled) => DatagramOutcome::NotSentOrCancelled,
+                    Err(DatagramWaitError::Closed) => {
+                        if let Some(fallback_out) =
+                            try_hybrid_subkey_fallback_and_resend(None, &rank_cancel_rx)
+                        {
+                            return fallback_out;
+                        }
+                        DatagramOutcome::TimedOut
+                    }
+                    Err(DatagramWaitError::Timeout) => {
+                        if let Some(fallback_out) =
+                            try_hybrid_subkey_fallback_and_resend(None, &rank_cancel_rx)
+                        {
+                            return fallback_out;
+                        }
+                        DatagramOutcome::TimedOut
+                    }
+                };
+            }
+
+            // `<= 1,056 B` over `0x0A` `SmallBurstFecSender` (0% loss -> 0 parity bytes).
+            let burst_packets = {
+                let Ok(mut sess) = sdr_session.lock() else {
+                    remove_my_waiter();
+                    return DatagramOutcome::NotSentOrCancelled;
+                };
+                let mono_us = u64::try_from(sess.session_origin.elapsed().as_micros())
+                    .unwrap_or(u64::MAX);
+                let inner_hdr = ImeBurstInnerHeaderV1 {
+                    boot_epoch_id: sess.boot_epoch_id,
+                    sender_mono_us: mono_us,
+                };
+                let Ok(msg) = encode_ime_burst_message(inner_hdr, &raw_cnip) else {
+                    remove_my_waiter();
+                    return DatagramOutcome::NotSentOrCancelled;
+                };
+                let tier = sess.adaptive_fec.tier();
+                let max_dgram = conn.max_datagram_size().unwrap_or(1120).min(1120);
+                match sess.fec_sender.encode_burst(
+                    ChannelKind::ImeBurstDatagram,
+                    tier,
+                    max_dgram,
+                    &[msg],
+                ) {
+                    Ok((pkts, parity_bytes)) => {
+                        if parity_bytes > 0 {
+                            sess.adaptive_fec.record_parity_bytes_sent(parity_bytes);
+                        }
+                        pkts
+                    }
+                    Err(_) => {
+                        remove_my_waiter();
+                        return DatagramOutcome::NotSentOrCancelled;
+                    }
+                }
+            };
+            // Mirror byte-identical `0x0A` packets across `[primary, secondary]` legs
+            // (`ActiveActiveDuplicate`, `190 §6.3(2)`, `R1-P1-04`).
+            let mut legs: Vec<&P2pConnection> = vec![&conn];
+            if let Some(ref sec) = secondary_conn {
+                legs.push(sec);
+            }
+            for pkt in burst_packets {
+                if self.sensitive_cutoff.ensure_unsealed(cutoff_epoch).is_err() {
+                    remove_my_waiter();
+                    return DatagramOutcome::NotSentOrCancelled;
+                }
+                let mut sent_any = false;
+                let mut first_lost_err: Option<quinn::ConnectionError> = None;
+                for leg_conn in &legs {
+                    match leg_conn.send_datagram(pkt.clone()) {
+                        Ok(()) => {
+                            sent_any = true;
+                        }
+                        Err(quinn::SendDatagramError::ConnectionLost(c)) => {
+                            if first_lost_err.is_none() {
+                                first_lost_err = Some(c);
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if !sent_any {
+                    remove_my_waiter();
+                    if let Some(fallback_out) =
+                        try_hybrid_subkey_fallback_and_resend(first_lost_err, &rank_cancel_rx)
+                    {
+                        return fallback_out;
+                    }
+                    let mut same_conn = false;
+                    if let Ok(mut slot) = self.p2p.lock() {
+                        if let Some(state) = slot.as_mut() {
+                            if state
+                                .conn
+                                .as_ref()
+                                .is_some_and(|c| c.stable_id() == conn.stable_id())
+                            {
+                                same_conn = true;
+                                state.consecutive_timeouts =
+                                    state.consecutive_timeouts.saturating_add(1);
+                                state.close_active_conn(b"datagram-send-err");
+                            }
+                        }
+                    }
+                    return if same_conn {
+                        DatagramOutcome::TimedOut
+                    } else {
+                        DatagramOutcome::NotSentOrCancelled
+                    };
+                }
+            }
+        } else if let Err(err) = send_cnip_datagram(&conn, req_frame) {
             remove_my_waiter();
             if matches!(err, TransportError::FrameTooLarge { .. }) {
                 return DatagramOutcome::NotSentOrCancelled;
@@ -8328,7 +14205,8 @@ impl MobileImeSession {
             tokio::select! {
                 _ = wait_cancel_gen(&mut rank_cancel_rx, start_cancel_gen) => Err(DatagramWaitError::Cancelled),
                 res = tokio::time::timeout(Duration::from_millis(budget_ms), rx) => match res {
-                    Ok(Ok(frame)) => Ok(frame),
+                    Ok(Ok(DatagramWaitResult::Frame(frame))) => Ok(frame),
+                    Ok(Ok(DatagramWaitResult::Cancelled)) => Err(DatagramWaitError::Cancelled),
                     Ok(Err(_)) => Err(DatagramWaitError::Closed),
                     Err(_) => Err(DatagramWaitError::Timeout),
                 }
@@ -8343,10 +14221,19 @@ impl MobileImeSession {
                 let elapsed_ms = started.elapsed().as_millis() as u32;
                 if let Ok(mut slot) = self.p2p.lock() {
                     if let Some(state) = slot.as_mut() {
+                        // `R2-P0-02`: if primary closed mid-request while secondary delivered the
+                        // reply at 0 ms, promote the healthy secondary to primary preserving `boot_epoch_id`.
                         if state
                             .conn
                             .as_ref()
-                            .is_some_and(|c| c.stable_id() == conn.stable_id())
+                            .is_some_and(|c| c.close_reason().is_some())
+                        {
+                            let _ = state.promote_secondary_to_primary(b"primary-closed");
+                        }
+                        if state
+                            .conn
+                            .as_ref()
+                            .is_some_and(|c| c.stable_id() == conn.stable_id() || c.close_reason().is_none())
                         {
                             if elapsed_ms > COLLAB_TIER_THRESHOLD_MS {
                                 state.consecutive_timeouts =
@@ -8372,18 +14259,26 @@ impl MobileImeSession {
                 match wait_err {
                     DatagramWaitError::Cancelled => DatagramOutcome::NotSentOrCancelled,
                     DatagramWaitError::Closed => {
+                        if let Some(fallback_out) =
+                            try_hybrid_subkey_fallback_and_resend(None, &rank_cancel_rx)
+                        {
+                            return fallback_out;
+                        }
                         let mut same_conn = false;
                         if let Ok(mut slot) = self.p2p.lock() {
                             if let Some(state) = slot.as_mut() {
-                                if state
-                                    .conn
-                                    .as_ref()
-                                    .is_some_and(|c| c.stable_id() == conn.stable_id())
-                                {
+                                // `R2-P0-02`: never close a healthy primary; if primary is closed
+                                // and secondary is alive, promote secondary instead of closing both!
+                                if state.conn.as_ref().is_some_and(|c| {
+                                    c.stable_id() == conn.stable_id()
+                                        && c.close_reason().is_some()
+                                }) {
                                     same_conn = true;
                                     state.consecutive_timeouts =
                                         state.consecutive_timeouts.saturating_add(1);
-                                    state.close_active_conn(b"datagram-rx-closed");
+                                    if !state.promote_secondary_to_primary(b"datagram-rx-closed") {
+                                        state.close_active_conn(b"datagram-rx-closed");
+                                    }
                                 }
                             }
                         }
@@ -8394,6 +14289,11 @@ impl MobileImeSession {
                         }
                     }
                     DatagramWaitError::Timeout => {
+                        if let Some(fallback_out) =
+                            try_hybrid_subkey_fallback_and_resend(None, &rank_cancel_rx)
+                        {
+                            return fallback_out;
+                        }
                         if let Ok(mut slot) = self.p2p.lock() {
                             if let Some(state) = slot.as_mut() {
                                 if state
@@ -8416,14 +14316,14 @@ impl MobileImeSession {
     fn execute_remote_rank_frame(
         &self,
         req_bytes: &[u8],
-        generation: u64,
+        _generation: u64,
         local_candidates: &[String],
         timeout_ms: u32,
     ) -> Result<Result<Option<(DecodedRankResponse, u32)>, ()>, FfiError> {
         let req_frame = {
-            let hdr = FrameHeader::decode(&req_bytes[..HEADER_BYTES])
+            let hdr = FrameHeader::decode_p2p_v2(&req_bytes[..HEADER_BYTES])
                 .map_err(|e| FfiError::Engine(e.to_string()))?;
-            Frame::new(
+            Frame::new_p2p_v2(
                 hdr.kind,
                 req_bytes[HEADER_BYTES..].to_vec(),
                 hdr.session_nonce,
@@ -8436,7 +14336,6 @@ impl MobileImeSession {
         let (frame, elapsed_ms, cancel_rx, start_cancel_gen) = match self.send_and_await_datagram(
             &req_frame,
             MessageKind::RankResponse,
-            generation,
             timeout_ms,
         ) {
             DatagramOutcome::Received {
@@ -8448,7 +14347,7 @@ impl MobileImeSession {
             DatagramOutcome::TimedOut => return Ok(Err(())),
             DatagramOutcome::NotSentOrCancelled => return Ok(Ok(None)),
         };
-        let Ok(resp_bytes) = frame.encode() else {
+        let Ok(resp_bytes) = frame.encode_p2p_v2() else {
             return Ok(Ok(None));
         };
         let Ok(decoded) =
@@ -8471,7 +14370,7 @@ impl MobileImeSession {
                 "truncated CNIP RankResponse frame".to_owned(),
             ));
         }
-        let header = FrameHeader::decode(&frame_bytes[..HEADER_BYTES])
+        let header = FrameHeader::decode_p2p_v2(&frame_bytes[..HEADER_BYTES])
             .map_err(|e| FfiError::Engine(e.to_string()))?;
         if header.kind != MessageKind::RankResponse {
             return Err(FfiError::Engine("unexpected CNIP message kind".to_owned()));
@@ -8506,14 +14405,14 @@ impl MobileImeSession {
     fn execute_remote_rank_frame_detailed(
         &self,
         req_bytes: &[u8],
-        generation: u64,
+        _generation: u64,
         local_candidates: &[String],
         timeout_ms: u32,
     ) -> Result<Result<Option<(DetailedRankResponse, u32)>, ()>, FfiError> {
         let req_frame = {
-            let hdr = FrameHeader::decode(&req_bytes[..HEADER_BYTES])
+            let hdr = FrameHeader::decode_p2p_v2(&req_bytes[..HEADER_BYTES])
                 .map_err(|e| FfiError::Engine(e.to_string()))?;
-            Frame::new(
+            Frame::new_p2p_v2(
                 hdr.kind,
                 req_bytes[HEADER_BYTES..].to_vec(),
                 hdr.session_nonce,
@@ -8526,7 +14425,6 @@ impl MobileImeSession {
         let (frame, elapsed_ms, cancel_rx, start_cancel_gen) = match self.send_and_await_datagram(
             &req_frame,
             MessageKind::RankResponse,
-            generation,
             timeout_ms,
         ) {
             DatagramOutcome::Received {
@@ -8538,7 +14436,7 @@ impl MobileImeSession {
             DatagramOutcome::TimedOut => return Ok(Err(())),
             DatagramOutcome::NotSentOrCancelled => return Ok(Ok(None)),
         };
-        let Ok(resp_bytes) = frame.encode() else {
+        let Ok(resp_bytes) = frame.encode_p2p_v2() else {
             return Ok(Ok(None));
         };
         let Ok(decoded) =
@@ -8736,8 +14634,9 @@ impl MobileImeSession {
 
     fn effective_peer_max_rank_candidate_chars(&self) -> usize {
         let local_cap = MAX_RANK_CANDIDATE_CHARS.max(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS);
-        if let Ok(slot) = self.p2p.lock() {
-            if let Some(state) = slot.as_ref() {
+        if let Ok(mut slot) = self.p2p.lock() {
+            if let Some(state) = slot.as_mut() {
+                state.apply_bg_telemetry_if_ready();
                 if let Some(peer_cap) = state.peer_max_rank_candidate_chars {
                     return peer_cap.clamp(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS, local_cap);
                 }
@@ -8783,7 +14682,8 @@ impl MobileImeSession {
         base_scores: Option<&[f32]>,
         allow_top1_replace: bool,
     ) -> Result<Option<PreparedRemoteRankRequest>, FfiError> {
-        if input_class == InputFieldClass::Password {
+        if input_class == InputFieldClass::Password || self.sensitive_active.load(Ordering::Acquire)
+        {
             return Ok(None);
         }
         let mode = self
@@ -8886,6 +14786,8 @@ impl MobileImeSession {
             return Ok(None);
         }
 
+        let session_nonce = self.current_p2p_session_nonce();
+        let request_id = NEXT_REMOTE_REQ_ID.fetch_add(1, Ordering::Relaxed);
         loop {
             let payload = RankRequestPayload {
                 context_epoch,
@@ -8899,17 +14801,17 @@ impl MobileImeSession {
             let encoded_payload = payload
                 .encode()
                 .map_err(|e| FfiError::Engine(e.to_string()))?;
-            let frame = Frame::new(
+            let frame = Frame::new_p2p_v2(
                 MessageKind::RankRequest,
                 encoded_payload,
-                1,
-                generation,
-                1,
+                session_nonce,
+                request_id,
+                context_epoch,
                 generation,
             )
             .map_err(|e| FfiError::Engine(e.to_string()))?;
             let bytes = frame
-                .encode()
+                .encode_p2p_v2()
                 .map_err(|e| FfiError::Engine(e.to_string()))?;
             if bytes.len() <= MAX_DATAGRAM_FRAME_BYTES {
                 let sent_base_scores: HashMap<usize, f32> = rank_cands
@@ -8941,7 +14843,8 @@ impl MobileImeSession {
         prev1: &str,
         local_candidates: &[String],
     ) -> Result<Option<Frame>, FfiError> {
-        if input_class == InputFieldClass::Password {
+        if input_class == InputFieldClass::Password || self.sensitive_active.load(Ordering::Acquire)
+        {
             return Ok(None);
         }
         let mode = self
@@ -9002,6 +14905,8 @@ impl MobileImeSession {
         if req_cands.len() < 2 {
             return Ok(None);
         }
+        let session_nonce = self.current_p2p_session_nonce();
+        let request_id = NEXT_REMOTE_REQ_ID.fetch_add(1, Ordering::Relaxed);
         loop {
             let payload = NextWordRequestPayload {
                 context_epoch,
@@ -9017,12 +14922,12 @@ impl MobileImeSession {
             let encoded = payload
                 .encode()
                 .map_err(|e| FfiError::Engine(e.to_string()))?;
-            let frame = Frame::new(
+            let frame = Frame::new_p2p_v2(
                 MessageKind::NextWordRequest,
                 encoded,
-                1,
-                generation,
-                1,
+                session_nonce,
+                request_id,
+                context_epoch,
                 generation,
             )
             .map_err(|e| FfiError::Engine(e.to_string()))?;
@@ -9558,7 +15463,7 @@ mod tests {
                             }
                             .encode()
                             .expect("encode resp");
-                            let reply = Frame::new(
+                            let reply = Frame::new_p2p_v2(
                                 MessageKind::RankResponse,
                                 resp_payload,
                                 frame.header.session_nonce,
@@ -9585,6 +15490,10 @@ mod tests {
             mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         });
         session
             .configure_p2p_peer(blob.to_json_bytes().expect("json"), server_addr.to_string())
@@ -9911,6 +15820,7 @@ mod tests {
         }
         .to_uri();
 
+        let mdns_secret = [0x6A_u8; 32];
         let trust_srv = Arc::clone(&trust_state);
         let server_sas_holder = Arc::new(Mutex::new(String::new()));
         let server_sas_srv = Arc::clone(&server_sas_holder);
@@ -9924,7 +15834,9 @@ mod tests {
                 let env = read_envelope_frame(&mut recv, MAX_PAIRING_ENVELOPE_BYTES)
                     .await
                     .unwrap();
-                let req: PairRequestV2 = serde_json::from_str(&env.body).unwrap();
+                assert_eq!(env.kind, PAIR_REQUEST_KIND);
+                let req: PairRequestV3 = serde_json::from_str(&env.body).unwrap();
+                assert_eq!(req.protocol_version, CNIME_NET_PROTOCOL_VERSION);
                 assert_eq!(req.device_name, "SH-51C");
 
                 let ekm = export_pairing_ekm(&peer.conn, &nonce).unwrap();
@@ -9942,20 +15854,21 @@ mod tests {
                 drop(permit);
 
                 let ack_proof = compute_pair_ack_proof(&nonce, &ekm, &pc_fp, &mob_fp);
-                let ack = PairAckV2 {
+                let ack = PairAckV3 {
                     accepted: true,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
                     pc_device_id_hex: "bc".repeat(16),
                     pc_device_name: "Home-Win11".to_owned(),
                     pc_platform: PlatformKind::Windows,
                     ack_proof_b64: encode_proof_b64(&ack_proof),
                     reason: None,
-                    mdns_secret_b64: None,
+                    mdns_secret_b64: Some(ime_p2p_quic::encode_mdns_secret_b64(&mdns_secret)),
                 };
                 write_envelope_frame(
                     &mut send,
                     &SyncEnvelope {
-                        kind: "pair.ack.v2".to_owned(),
-                        revision: 2,
+                        kind: PAIR_ACK_KIND.to_owned(),
+                        revision: 3,
                         body: serde_json::to_string(&ack).unwrap(),
                     },
                 )
@@ -9980,15 +15893,29 @@ mod tests {
         assert_eq!(peers[0].device_name, "Home-Win11");
         assert_eq!(peers[0].platform, "Windows");
 
-        let tag_now = ime_p2p_quic::compute_mdns_tag16(
-            &pc_id.public_key_array(),
+        let tag_now = ime_p2p_quic::compute_mdns_tag16_from_secret(
+            &mdns_secret,
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
         );
         assert_eq!(
-            match_mdns_peer_tag(outcome.updated_credentials_json.clone(), tag_now),
+            match_mdns_peer_tag_v2(
+                outcome.updated_credentials_json.clone(),
+                Some("3".to_owned()),
+                Some("2".to_owned()),
+                tag_now.clone(),
+            ),
             Some("bc".repeat(16))
+        );
+        assert_eq!(
+            match_mdns_peer_tag_v2(
+                outcome.updated_credentials_json.clone(),
+                Some("3".to_owned()),
+                Some("99".to_owned()),
+                tag_now,
+            ),
+            None
         );
 
         let cleared = remove_trusted_peer(
@@ -10121,6 +16048,10 @@ mod tests {
             mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         });
         let configured_creds = mobile_blob.to_json_bytes().expect("configured creds");
 
@@ -10162,7 +16093,7 @@ mod tests {
                 let Ok(Some(conn)) = server.accept().await else {
                     panic!("accept failed");
                 };
-                // Wait for three streaming CRDT sync streams (answering probe.ping.v1 along the way)
+                // Wait for three streaming CRDT v3 sync streams (answering probe.ping.v1 along the way)
                 // and then push a Lua proposal from PC -> phone.
                 let mut sync_rounds = 0_usize;
                 while sync_rounds < 3 {
@@ -10170,7 +16101,7 @@ mod tests {
                         break;
                     };
                     let mut incoming: Vec<Vec<u8>> = Vec::new();
-                    let mut since_bucket = 0_u32;
+                    let mut done_v3: Option<UserDataSyncDoneV3> = None;
                     let mut is_probe = false;
                     loop {
                         let Ok(env) = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES).await
@@ -10202,38 +16133,52 @@ mod tests {
                             .await;
                             let _ = send.finish();
                             break;
-                        } else if env.kind == "sync.userdata.chunk.v2" {
-                            let item: UserDataSyncChunkV2 =
+                        } else if env.kind == ime_p2p_quic::PATH_PROMOTE_KIND
+                            || env.kind == SUBKEY_BIND_REQ_KIND
+                            || env.kind == CAPS_HELLO_KIND
+                        {
+                            is_probe = true;
+                            let _ = send.finish();
+                            break;
+                        } else if env.kind == SYNC_USERDATA_CHUNK_V3 {
+                            let item: UserDataSyncChunkV3 =
                                 serde_json::from_str(&env.body).unwrap();
-                            since_bucket = item.since_bucket;
                             incoming.push(BASE64_STD.decode(item.chunk_b64).unwrap());
-                        } else if env.kind == "sync.userdata.done.v2" {
-                            let done: UserDataSyncDoneV2 = serde_json::from_str(&env.body).unwrap();
+                        } else if env.kind == SYNC_USERDATA_DONE_V3 {
+                            let done: UserDataSyncDoneV3 = serde_json::from_str(&env.body).unwrap();
                             assert_eq!(incoming.len(), done.chunk_count as usize);
-                            since_bucket = done.since_bucket;
+                            done_v3 = Some(done);
                             break;
                         }
                     }
                     if is_probe {
                         continue;
                     }
+                    let done = done_v3.expect("sync done v3");
                     sync_rounds += 1;
-                    let (changed, outgoing) = {
+                    let (changed, batch) = {
                         let mut g = pc_ud_srv.lock().unwrap();
-                        let ch = g.apply_sync_chunks(&incoming).unwrap();
+                        let ch = g.apply_sync_chunks_v2(&incoming).unwrap();
+                        g.mark_persisted();
                         let out = g
-                            .export_sync_chunks(since_bucket, SYNC_EXPORT_CHUNK_BYTES)
+                            .export_sync_chunks_v2(
+                                done.since_seq,
+                                done.expected_store_id_hex.as_deref(),
+                                done.expected_clear_epoch,
+                                done.expected_clear_all_epoch,
+                                SYNC_EXPORT_CHUNK_BYTES,
+                            )
                             .unwrap();
                         (ch, out)
                     };
-                    let out_count = outgoing.len() as u32;
-                    for chunk in outgoing {
+                    let out_count = batch.chunks.len() as u32;
+                    for chunk in batch.chunks {
                         write_envelope_frame_with_limit(
                             &mut send,
                             &SyncEnvelope {
-                                kind: "sync.userdata.ack_chunk.v2".to_owned(),
-                                revision: 2,
-                                body: serde_json::to_string(&UserDataSyncAckChunkV2 {
+                                kind: SYNC_USERDATA_ACK_CHUNK_V3.to_owned(),
+                                revision: 3,
+                                body: serde_json::to_string(&UserDataSyncAckChunkV3 {
                                     chunk_b64: BASE64_STD.encode(chunk),
                                 })
                                 .unwrap(),
@@ -10246,11 +16191,16 @@ mod tests {
                     write_envelope_frame_with_limit(
                         &mut send,
                         &SyncEnvelope {
-                            kind: "sync.userdata.ack_done.v2".to_owned(),
-                            revision: 2,
-                            body: serde_json::to_string(&UserDataSyncAckDoneV2 {
+                            kind: SYNC_USERDATA_ACK_DONE_V3.to_owned(),
+                            revision: 3,
+                            body: serde_json::to_string(&UserDataSyncAckDoneV3 {
                                 changed,
                                 chunk_count: out_count,
+                                store_id_hex: batch.digest.store_id_hex,
+                                clear_epoch: batch.digest.clear_epoch,
+                                clear_all_epoch: batch.digest.clear_all_epoch,
+                                batch_max_seq: batch.batch_max_seq,
+                                has_more: batch.has_more,
                             })
                             .unwrap(),
                         },
@@ -10563,6 +16513,10 @@ mod tests {
             pubkey_sha384: id.fingerprint_sha384().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         };
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x99; 16], &mobile_id);
         blob.trusted_peers = vec![
@@ -10751,7 +16705,7 @@ mod tests {
                             inference_us: 1200,
                             entries,
                         };
-                        let reply = Frame::new(
+                        let reply = Frame::new_p2p_v2(
                             MessageKind::NextWordResponse,
                             resp.encode().unwrap(),
                             frame.header.session_nonce,
@@ -10780,6 +16734,10 @@ mod tests {
             pubkey_sha384: pc_id.fingerprint_sha384().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         }];
 
         let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
@@ -10879,8 +16837,9 @@ mod tests {
                     let pc_item_latest = pc_item.clone();
                     let conn_push = conn.clone();
 
-                    // Accept probe + push + latest from mobile.
-                    for _ in 0..3 {
+                    // Accept probe + push + latest from mobile (ignoring background path.promote.v2).
+                    let mut handled = 0_usize;
+                    while handled < 3 {
                         let Ok(Ok((mut send, mut recv))) =
                             tokio::time::timeout(Duration::from_secs(3), conn.accept_bi()).await
                         else {
@@ -10891,6 +16850,14 @@ mod tests {
                         else {
                             continue;
                         };
+                        if env.kind == ime_p2p_quic::PATH_PROMOTE_KIND
+                            || env.kind == SUBKEY_BIND_REQ_KIND
+                            || env.kind == CAPS_HELLO_KIND
+                        {
+                            let _ = send.finish();
+                            continue;
+                        }
+                        handled += 1;
                         match env.kind.as_str() {
                             PROBE_PING_KIND => {
                                 let ping: ProbePingV1 = serde_json::from_str(&env.body).unwrap();
@@ -11008,6 +16975,10 @@ mod tests {
             pubkey_sha384: pc_id.fingerprint_sha384().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         }];
 
         let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
@@ -11268,10 +17239,12 @@ mod tests {
     }
 
     fn test_make_passport(tag: &str, exp_unix: i64) -> String {
+        let pk_b64 = ime_p2p_quic::encode_b64url(&[0xAB_u8; 48]);
         let payload = format!(
-            r#"{{"v":1,"kid":"rk-1","uid":"{}","did":"{}","srv":false,"ep":1,"gen":1,"iat":{},"exp":{}}}"#,
+            r#"{{"v":2,"pv":2,"kid":"rk-1","uid":"{}","did":"{}","pk":"{}","srv":false,"ue":1,"gen":1,"iat":{},"exp":{}}}"#,
             format_uuid(&[0x09; 16]),
             format_uuid(&[0x01; 16]),
+            pk_b64,
             exp_unix.saturating_sub(86_400),
             exp_unix
         );
@@ -11280,7 +17253,7 @@ mod tests {
             sig[i] ^= *b;
         }
         format!(
-            "v1.rk-1.{}.{}",
+            "v2.rk-1.{}.{}",
             ime_p2p_quic::encode_b64url(payload.as_bytes()),
             ime_p2p_quic::encode_b64url(&sig)
         )
@@ -11294,7 +17267,8 @@ mod tests {
     ) -> (VerifiedRelayMap, SignedEnvelope) {
         let ws_base = http_base_url.replacen("http://", "ws://", 1);
         let wire = ime_p2p_quic::RelayMapWire {
-            v: 1,
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
             map_seq,
             generated_at: now_unix_secs(),
             nodes: vec![ime_p2p_quic::RelayMapNode {
@@ -11302,8 +17276,10 @@ mod tests {
                 region: "test-local".to_owned(),
                 signal_base_url: http_base_url.to_owned(),
                 relay_ws_base_url: ws_base,
+                udp_relay_addr: String::new(),
                 stun_addrs: Vec::new(),
                 priority: 100,
+                protocol_version: CNIME_NET_PROTOCOL_VERSION,
             }],
         };
         let env = ime_p2p_quic::sign_envelope(ime_p2p_quic::DOMAIN_RELAY_MAP, &wire, &[sk]).unwrap();
@@ -11354,6 +17330,10 @@ mod tests {
             mldsa87_pubkey: qr_pc.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         });
         blob.trusted_peers.push(TrustedPeer {
             device_id: hub_uuid,
@@ -11364,6 +17344,10 @@ mod tests {
             mldsa87_pubkey: hub_pc.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: true,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         });
         blob.trusted_peers.push(TrustedPeer {
             device_id: rev_uuid,
@@ -11374,6 +17358,10 @@ mod tests {
             mldsa87_pubkey: rev_pc.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         });
 
         // Removing rev_pc records both device_id AND pubkey_sha384.
@@ -11402,6 +17390,7 @@ mod tests {
             relay_id: "jp-test-1".to_owned(),
             signal_ready: true,
             updated_at: "2026-12-28T00:00:00Z".to_owned(),
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
         };
         let revoked_online = CloudOnlinePeer {
             device_id: rev_uuid,
@@ -11470,7 +17459,8 @@ mod tests {
         let (_rm, rm_env) = test_make_signed_relay_map(&sk, "jp-test-1", &hub_url, 1);
         let next_passport = test_make_passport("fresh-p2", now_unix_secs() + 86_400 * 10);
         let dir_wire = ime_p2p_quic::PeerDirectoryWire {
-            v: 1,
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
             uid: format_uuid(&[0x09; 16]),
             user_epoch: 1,
             dir_seq: 2,
@@ -11484,6 +17474,7 @@ mod tests {
                 mldsa87_pubkey_b64: BASE64_STD.encode(mob_id.public_key_bytes()),
                 pubkey_sha384_hex: encode_hex(&mob_id.fingerprint_sha384()),
                 passport_gen: 1,
+                protocol_version: CNIME_NET_PROTOCOL_VERSION,
             }],
         };
         let dir_env =
@@ -11689,6 +17680,10 @@ mod tests {
             mldsa87_pubkey: kp.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         };
 
         let spawn_401_hub = |expected_path: &'static str| {
@@ -12056,6 +18051,10 @@ mod tests {
             mldsa87_pubkey: kp.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         }
     }
 
@@ -12603,7 +18602,7 @@ mod tests {
                             if req.contains("/api/v1/ime/relay/open") {
                                 if open_status == "200 OK" {
                                     let body = format!(
-                                        r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                        r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","transport":"wss","protocol_version":2,"ws_path":"/api/v1/ime/relay?session={session_id}","expires_in_s":60,"max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
                                     );
                                     write_mock_http_response(&mut stream, "200 OK", &body);
                                 } else {
@@ -12971,7 +18970,7 @@ mod tests {
                             let is_online = online_srv.load(Ordering::Acquire);
                             let peers_json = if is_online {
                                 format!(
-                                    r#"[{{"device_id":"{pc_id_str}","lan_addrs":["{srv_lan_str}"],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":4,"on_ac_power":true,"relay_id":"jp-test-1","signal_ready":true,"updated_at":"2026-12-28T00:00:00Z"}}]"#
+                                    r#"[{{"device_id":"{pc_id_str}","lan_addrs":["{srv_lan_str}"],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":4,"on_ac_power":true,"relay_id":"jp-test-1","signal_ready":true,"updated_at":"2026-12-28T00:00:00Z","protocol_version":2}}]"#
                                 )
                             } else {
                                 "[]".to_owned()
@@ -13065,7 +19064,7 @@ mod tests {
                             let (hdrs, _) = read_async_http_headers(&mut stream).await;
                             if hdrs.contains("/api/v1/ime/relay/open") {
                                 let body = format!(
-                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","transport":"wss","protocol_version":2,"ws_path":"/api/v1/ime/relay?session={session_id}","expires_in_s":60,"max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
                                 );
                                 let resp = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -13207,6 +19206,8 @@ mod tests {
         {
             let mut slot = session_b.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
+            st.peer_addr = None;
+            st.cached_lan_addrs.clear();
             st.cached_cloud_peers = None;
             assert!(st.elect_and_connect(true).is_err());
             assert!(st.conn.is_some());
@@ -13276,11 +19277,15 @@ mod tests {
                             let (hdrs, _) = read_async_http_headers(&mut stream).await;
                             if hdrs.contains("/api/v1/ime/relay/open") {
                                 assert!(
-                                    hdrs.lines().any(|l| l.to_ascii_lowercase().starts_with("authorization: bearer v1.rk-1.")),
+                                    hdrs.lines().any(|l| l.to_ascii_lowercase().starts_with("authorization: bearer v2.rk-1.")),
                                     "missing Passport bearer token on /relay/open"
                                 );
+                                assert!(
+                                    hdrs.lines().any(|l| l.to_ascii_lowercase() == "x-cnime-proto: 2"),
+                                    "missing X-CNIME-Proto: 2 header on /relay/open"
+                                );
                                 let body = format!(
-                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","transport":"wss","protocol_version":2,"ws_path":"/api/v1/ime/relay?session={session_id}","expires_in_s":60,"max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
                                 );
                                 let resp = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -13450,7 +19455,7 @@ mod tests {
                         }
                         .encode()
                         .unwrap();
-                        let reply = Frame::new(
+                        let reply = Frame::new_p2p_v2(
                             MessageKind::RankResponse,
                             resp_payload,
                             frame.header.session_nonce,
@@ -13507,6 +19512,10 @@ mod tests {
         assert_eq!(active.channel, "RELAY");
         assert!(!active.is_lan);
         assert_eq!(active.device_name, "Relay-PC");
+        let wait_accept = Instant::now() + Duration::from_millis(500);
+        while !saw_virtual_peer.load(Ordering::Acquire) && Instant::now() < wait_accept {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(saw_virtual_peer.load(Ordering::Acquire));
         assert_eq!(mob_mux.active_relay_slots(), 1);
 
@@ -13612,7 +19621,7 @@ mod tests {
                             let (hdrs, _) = read_async_http_headers(&mut stream).await;
                             if hdrs.contains("/api/v1/ime/relay/open") {
                                 let body = format!(
-                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","transport":"wss","protocol_version":2,"ws_path":"/api/v1/ime/relay?session={session_id}","expires_in_s":60,"max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
                                 );
                                 let resp = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -13963,7 +19972,7 @@ mod tests {
                             let (hdrs, _) = read_async_http_headers(&mut stream).await;
                             if hdrs.contains("/api/v1/ime/relay/open") {
                                 let body = format!(
-                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","transport":"wss","protocol_version":2,"ws_path":"/api/v1/ime/relay?session={session_id}","expires_in_s":60,"max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
                                 );
                                 let resp = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -14071,9 +20080,12 @@ mod tests {
             });
             let mut res = ActiveRelayResources {
                 cancel_tx: tx,
-                bridge_handle: bridge,
+                bridge_handle: Some(bridge),
+                cnur_v3_owner: None,
                 mux: mob_mux.clone(),
                 virtual_addr: vaddr,
+                cutoff_abort_id: None,
+                hard_expire_in_ms: 0,
                 closed: false,
             };
             assert_eq!(mob_mux.active_relay_slots(), 1);
@@ -14545,7 +20557,7 @@ mod tests {
                                     }
                                     .encode()
                                     .unwrap();
-                                    let reply = Frame::new(
+                                    let reply = Frame::new_p2p_v2(
                                         MessageKind::RankResponse,
                                         payload,
                                         frame.header.session_nonce,
@@ -14578,7 +20590,7 @@ mod tests {
                                     }
                                     .encode()
                                     .unwrap();
-                                    let reply = Frame::new(
+                                    let reply = Frame::new_p2p_v2(
                                         MessageKind::NextWordResponse,
                                         payload,
                                         frame.header.session_nonce,
@@ -14609,6 +20621,10 @@ mod tests {
             mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         });
         session
             .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
@@ -14854,7 +20870,7 @@ mod tests {
                                 }
                                 .encode()
                                 .unwrap();
-                                let reply = Frame::new(
+                                let reply = Frame::new_p2p_v2(
                                     MessageKind::RankResponse,
                                     payload,
                                     frame.header.session_nonce,
@@ -14886,7 +20902,7 @@ mod tests {
                                 }
                                 .encode()
                                 .unwrap();
-                                let reply = Frame::new(
+                                let reply = Frame::new_p2p_v2(
                                     MessageKind::NextWordResponse,
                                     payload,
                                     frame.header.session_nonce,
@@ -14916,6 +20932,10 @@ mod tests {
             mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         });
         session
             .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
@@ -15044,6 +21064,10 @@ mod tests {
             mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         });
         session
             .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
@@ -15397,7 +21421,7 @@ mod tests {
         hub_thread.join().unwrap();
 
         let captured = bodies.lock().unwrap();
-        assert!(captured[0].contains("Bearer v1.rk-1."));
+        assert!(captured[0].contains("Bearer v2.rk-1."));
         assert!(captured[0].contains("\"state\":\"offline\""));
         assert!(captured[0].contains("\"direct_fail_reason\":\"peer_offline\""));
         assert!(captured[0].contains("\"nat_type\":"));
@@ -16181,16 +22205,16 @@ mod tests {
                 let Some(mob_v4) = mob_v4_opt else {
                     return;
                 };
-                // 1) Attacker sends forged CNHP v1 and forged CNHP v2 (wrong key & swapped IDs).
-                let forged_v1 = ime_p2p_quic::encode_punch_packet();
+                // 1) Attacker sends forged CNHP v1 and forged CNHP v3 (wrong key & swapped IDs).
+                let forged_v1 = *b"CNHP\x01\x00\x00\x00";
                 let now_s = now_unix_secs() as u64;
-                let forged_v2_wrong_key =
-                    ime_p2p_quic::encode_punch_packet_v2(&wrong_key, &pc_uuid, &mob_uuid, now_s);
-                let forged_v2_wrong_sender =
-                    ime_p2p_quic::encode_punch_packet_v2(&lan_key, &[0xFF; 16], &mob_uuid, now_s);
+                let forged_v3_wrong_key =
+                    ime_p2p_quic::encode_punch_packet_v3(&wrong_key, &pc_uuid, &mob_uuid, now_s);
+                let forged_v3_wrong_sender =
+                    ime_p2p_quic::encode_punch_packet_v3(&lan_key, &[0xFF; 16], &mob_uuid, now_s);
                 let _ = attacker_sock.send_to(&forged_v1, mob_v4).await;
-                let _ = attacker_sock.send_to(&forged_v2_wrong_key, mob_v4).await;
-                let _ = attacker_sock.send_to(&forged_v2_wrong_sender, mob_v4).await;
+                let _ = attacker_sock.send_to(&forged_v3_wrong_key, mob_v4).await;
+                let _ = attacker_sock.send_to(&forged_v3_wrong_sender, mob_v4).await;
 
                 // Spawn background sniffer on attacker_sock to prove Phone NEVER dials forged sender.
                 let mut stop_att = stop_rx.clone();
@@ -16215,9 +22239,9 @@ mod tests {
                 let sym_out = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let sym_in = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 assert_ne!(sym_out.local_addr().unwrap(), stale_pc_stun_addr);
-                let valid_v2 =
-                    ime_p2p_quic::encode_punch_packet_v2(&lan_key, &pc_uuid, &mob_uuid, now_s);
-                let _ = sym_out.send_to(&valid_v2, mob_v4).await;
+                let valid_v3 =
+                    ime_p2p_quic::encode_punch_packet_v3(&lan_key, &pc_uuid, &mob_uuid, now_s);
+                let _ = sym_out.send_to(&valid_v3, mob_v4).await;
 
                 let mut buf_m = [0_u8; 2048];
                 let mut buf_p = [0_u8; 2048];
@@ -16403,7 +22427,7 @@ mod tests {
                             // which opens the stateful firewall pinhole for `mob_v6`!
                             allowed_peer = Some(mob_v6);
                             fw_pinhole_opened_bg.store(true, Ordering::Release);
-                            let pkt = ime_p2p_quic::encode_punch_packet_v2(
+                            let pkt = ime_p2p_quic::encode_punch_packet_v3(
                                 &lan_key,
                                 &pc_uuid,
                                 &mob_uuid,
@@ -16963,7 +22987,7 @@ mod tests {
                         Ok((mut stream, _)) = live_cloud.accept() => {
                             let _ = read_async_http_headers(&mut stream).await;
                             let body = format!(
-                                r#"{{"self_device_id":"{mob_id_str}","node_id":"jp-live-2","peers":[{{"device_id":"{pc_id_str}","lan_addrs":["{pc_quic_str}"],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":2,"on_ac_power":true,"relay_id":"jp-live-2","signal_ready":true,"updated_at":"2026-12-28T00:00:00Z"}}]}}"#
+                                r#"{{"self_device_id":"{mob_id_str}","node_id":"jp-live-2","peers":[{{"device_id":"{pc_id_str}","lan_addrs":["{pc_quic_str}"],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":2,"on_ac_power":true,"relay_id":"jp-live-2","signal_ready":true,"updated_at":"2026-12-28T00:00:00Z","protocol_version":2}}]}}"#
                             );
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -17155,7 +23179,8 @@ mod tests {
         let base_ts = now_unix_secs().saturating_sub(86_400 * 2);
         let make_dir = |issued_at: i64| {
             let wire = ime_p2p_quic::PeerDirectoryWire {
-                v: 1,
+                v: 2,
+                pv: CNIME_NET_PROTOCOL_VERSION,
                 uid: format_uuid(&uid),
                 user_epoch: 1,
                 dir_seq: 5,
@@ -17170,6 +23195,7 @@ mod tests {
                         mldsa87_pubkey_b64: base64::engine::general_purpose::STANDARD.encode(mob_id.public_key_bytes()),
                         pubkey_sha384_hex: mob_id.fingerprint_sha384().iter().map(|b| format!("{b:02x}")).collect::<String>(),
                         passport_gen: 1,
+                        protocol_version: CNIME_NET_PROTOCOL_VERSION,
                     },
                     ime_p2p_quic::PeerDirectoryDeviceWire {
                         device_id: format_uuid(&pc_uuid),
@@ -17179,6 +23205,7 @@ mod tests {
                         mldsa87_pubkey_b64: base64::engine::general_purpose::STANDARD.encode(pc_id.public_key_bytes()),
                         pubkey_sha384_hex: pc_id.fingerprint_sha384().iter().map(|b| format!("{b:02x}")).collect::<String>(),
                         passport_gen: 1,
+                        protocol_version: CNIME_NET_PROTOCOL_VERSION,
                     },
                 ],
             };
@@ -17188,7 +23215,8 @@ mod tests {
         };
         let make_rm = |generated_at: i64| {
             let wire = ime_p2p_quic::RelayMapWire {
-                v: 1,
+                v: 2,
+                pv: CNIME_NET_PROTOCOL_VERSION,
                 map_seq: 2,
                 generated_at,
                 nodes: vec![ime_p2p_quic::RelayMapNode {
@@ -17196,8 +23224,10 @@ mod tests {
                     region: "test-local".to_owned(),
                     signal_base_url: hub_url.clone(),
                     relay_ws_base_url: hub_url.replacen("http://", "ws://", 1),
+                    udp_relay_addr: String::new(),
                     stun_addrs: Vec::new(),
                     priority: 100,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
                 }],
             };
             let env = ime_p2p_quic::sign_envelope(ime_p2p_quic::DOMAIN_RELAY_MAP, &wire, &[&sk]).unwrap();
@@ -17234,7 +23264,7 @@ mod tests {
                                 .to_string()
                             } else if first_line.contains("/api/v1/ime/peers") {
                                 format!(
-                                    r#"{{"self_device_id":"{mob_id_str}","node_id":"jp-merge-1","peers":[{{"device_id":"{pc_id_str}","lan_addrs":["{pc_quic_str}"],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":2,"on_ac_power":true,"relay_id":"jp-merge-1","signal_ready":true,"updated_at":"2026-12-28T00:00:00Z"}}]}}"#
+                                    r#"{{"self_device_id":"{mob_id_str}","node_id":"jp-merge-1","peers":[{{"device_id":"{pc_id_str}","lan_addrs":["{pc_quic_str}"],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":2,"on_ac_power":true,"relay_id":"jp-merge-1","signal_ready":true,"updated_at":"2026-12-28T00:00:00Z","protocol_version":2}}]}}"#
                                 )
                             } else {
                                 "{}".to_owned()
@@ -17740,6 +23770,8 @@ mod tests {
                 stun_v4: None,
                 fallback_infer_ms: 4,
                 fallback_on_ac: true,
+                has_cloud_telemetry: false,
+                needs_sync_probe: false,
             };
             let t0 = Instant::now();
             let cand = rt.block_on(dial_single_target(
@@ -17747,7 +23779,9 @@ mod tests {
                 Arc::clone(&c4),
                 c6.clone(),
                 None,
+                Arc::new(PeerDialProfileContext::default()),
                 Arc::clone(&tm),
+                Arc::new(LocalNicSnapshot::default()),
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(DialAttemptTelemetry::default()),
                 Arc::new(tokio::sync::OnceCell::new()),
@@ -17776,6 +23810,8 @@ mod tests {
                 stun_v4: None,
                 fallback_infer_ms: 4,
                 fallback_on_ac: true,
+                has_cloud_telemetry: false,
+                needs_sync_probe: false,
             };
             let t_dead = Instant::now();
             let dead_res = rt.block_on(dial_single_target(
@@ -17783,7 +23819,9 @@ mod tests {
                 c4,
                 c6,
                 None,
+                Arc::new(PeerDialProfileContext::default()),
                 tm,
+                Arc::new(LocalNicSnapshot::default()),
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(DialAttemptTelemetry::default()),
                 Arc::new(tokio::sync::OnceCell::new()),
@@ -17958,7 +23996,8 @@ mod tests {
         let refresh_hits_srv = Arc::clone(&refresh_hits);
 
         let dir_wire = ime_p2p_quic::PeerDirectoryWire {
-            v: 1,
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
             uid: format_uuid(&uid),
             user_epoch: 1,
             dir_seq: 6,
@@ -17978,6 +24017,7 @@ mod tests {
                         .map(|b| format!("{b:02x}"))
                         .collect::<String>(),
                     passport_gen: 1,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
                 },
                 ime_p2p_quic::PeerDirectoryDeviceWire {
                     device_id: format_uuid(&pc_uuid),
@@ -17992,6 +24032,7 @@ mod tests {
                         .map(|b| format!("{b:02x}"))
                         .collect::<String>(),
                     passport_gen: 1,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
                 },
             ],
         };
@@ -18279,10 +24320,10 @@ mod tests {
         // 6) `merge_hub_credentials_update` must NOT roll back a newer Passport expiry.
         let mut pass_blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
         pass_blob.device_token = Some([0x33; DEVICE_TOKEN_BYTES]);
-        pass_blob.passport = Some("v1.rk.newer.sig".to_owned());
+        pass_blob.passport = Some("v2.rk.newer.sig".to_owned());
         pass_blob.passport_expires_at_unix = 2_000_000_000;
         let mut stale_pass_upd = HubCredentialsUpdate::default();
-        stale_pass_upd.passport = Some("v1.rk.older.sig".to_owned());
+        stale_pass_upd.passport = Some("v2.rk.older.sig".to_owned());
         stale_pass_upd.passport_expires_at_unix = Some(1_900_000_000);
         assert!(
             merge_hub_credentials_update(
@@ -18344,6 +24385,7 @@ mod tests {
                         _ = stop_rx.changed() => break,
                         Ok(Some(conn)) = pc_a_server.accept() => {
                             pc_a_accepts_bg.fetch_add(1, Ordering::AcqRel);
+                            pc_a_probed_bg.notify_waiters();
                             let probed_notify = Arc::clone(&pc_a_probed_bg);
                             tokio::spawn(async move {
                                 if let Ok(Ok((mut send, mut recv))) =
@@ -18446,10 +24488,10 @@ mod tests {
                         Ok((n, from)) = l0_sock.recv_from(&mut buf) => {
                             if let Some((tag, nonce)) = ime_p2p_quic::decode_lan_probe(&buf[..n]) {
                                 let now_s = now_unix_secs() as u64;
-                                if ime_p2p_quic::verify_lan_discovery_tag8(&old_lan_key, &pc_a_uuid, &tag, now_s) {
+                                if ime_p2p_quic::verify_lan_discovery_tag8(&old_lan_key, &pc_a_uuid, &tag, &nonce, now_s) {
                                     let reply = ime_p2p_quic::encode_lan_response(&old_lan_key, &pc_a_uuid, &nonce, pc_a_addr.port());
                                     let _ = l0_sock.send_to(&reply, from).await;
-                                } else if ime_p2p_quic::verify_lan_discovery_tag8(&new_lan_key, &pc_b_uuid, &tag, now_s) {
+                                } else if ime_p2p_quic::verify_lan_discovery_tag8(&new_lan_key, &pc_b_uuid, &tag, &nonce, now_s) {
                                     let reply = ime_p2p_quic::encode_lan_response(&new_lan_key, &pc_b_uuid, &nonce, pc_b_addr.port());
                                     let _ = l0_sock.send_to(&reply, from).await;
                                 }
@@ -18478,6 +24520,7 @@ mod tests {
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>(),
                 passport_gen: 1,
+                protocol_version: CNIME_NET_PROTOCOL_VERSION,
             }
         };
 
@@ -18485,7 +24528,8 @@ mod tests {
         let dir_revoke_a = ime_p2p_quic::sign_envelope(
             ime_p2p_quic::DOMAIN_PEER_DIRECTORY,
             &ime_p2p_quic::PeerDirectoryWire {
-                v: 1,
+                v: 2,
+                pv: CNIME_NET_PROTOCOL_VERSION,
                 uid: format_uuid(&uid),
                 user_epoch: 1,
                 dir_seq: 9,
@@ -18915,7 +24959,7 @@ mod tests {
                         _ = stop_rx.changed() => break,
                         Ok((n, _from)) = pc_stun_sock.recv_from(&mut buf) => {
                             let now_s = now_unix_secs() as u64;
-                            if ime_p2p_quic::verify_punch_packet_v2(
+                            if ime_p2p_quic::verify_punch_packet_v3(
                                 &buf[..n],
                                 &lan_key,
                                 &mob_uuid,
@@ -19009,7 +25053,7 @@ mod tests {
                 let sym_out = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let sym_in = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 assert_ne!(sym_out.local_addr().unwrap(), pc_stun_addr);
-                let pkt = ime_p2p_quic::encode_punch_packet_v2(
+                let pkt = ime_p2p_quic::encode_punch_packet_v3(
                     &lan_key,
                     &pc_uuid,
                     &mob_uuid,
@@ -19247,7 +25291,8 @@ mod tests {
         let auth_url = format!("http://{}", auth_listener.local_addr().unwrap());
         let (_, rm_env_auth) = test_make_signed_relay_map(&sk, "jp-auth-1", &auth_url, 2);
         let dir_wire_auth = ime_p2p_quic::PeerDirectoryWire {
-            v: 1,
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
             uid: format_uuid(&uid),
             user_epoch: 1,
             dir_seq: 2,
@@ -19262,6 +25307,7 @@ mod tests {
                     mldsa87_pubkey_b64: base64::engine::general_purpose::STANDARD.encode(mob_id.public_key_bytes()),
                     pubkey_sha384_hex: mob_id.fingerprint_sha384().iter().map(|b| format!("{b:02x}")).collect::<String>(),
                     passport_gen: 2,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
                 },
                 ime_p2p_quic::PeerDirectoryDeviceWire {
                     device_id: format_uuid(&pc_uuid),
@@ -19271,6 +25317,7 @@ mod tests {
                     mldsa87_pubkey_b64: base64::engine::general_purpose::STANDARD.encode(pc_id.public_key_bytes()),
                     pubkey_sha384_hex: pc_id.fingerprint_sha384().iter().map(|b| format!("{b:02x}")).collect::<String>(),
                     passport_gen: 2,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
                 },
             ],
         };
@@ -19321,7 +25368,7 @@ mod tests {
                                 (
                                     "200 OK",
                                     format!(
-                                        r#"{{"self_device_id":"{mob_id_str}","node_id":"jp-auth-1","peers":[{{"device_id":"{pc_id_str}","lan_addrs":["{pc_quic_str}"],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":2,"on_ac_power":true,"relay_id":"jp-auth-1","signal_ready":true,"updated_at":"2026-12-28T00:00:00Z"}}]}}"#
+                                        r#"{{"self_device_id":"{mob_id_str}","node_id":"jp-auth-1","peers":[{{"device_id":"{pc_id_str}","lan_addrs":["{pc_quic_str}"],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":2,"on_ac_power":true,"relay_id":"jp-auth-1","signal_ready":true,"updated_at":"2026-12-28T00:00:00Z","protocol_version":2}}]}}"#
                                     ),
                                 )
                             } else {
@@ -19463,15 +25510,15 @@ mod tests {
                             )
                             .await;
                             let _ = send.finish();
-                        } else if env.kind == "sync.userdata.chunk.v2"
-                            || env.kind == "sync.userdata.done.v2"
+                        } else if env.kind == SYNC_USERDATA_CHUNK_V3
+                            || env.kind == SYNC_USERDATA_DONE_V3
                         {
                             crdt_seen.fetch_add(1, Ordering::SeqCst);
                             let mut chunks: Vec<Vec<u8>> = Vec::new();
                             let mut cur = env;
                             loop {
-                                if cur.kind == "sync.userdata.chunk.v2" {
-                                    let item: UserDataSyncChunkV2 =
+                                if cur.kind == SYNC_USERDATA_CHUNK_V3 {
+                                    let item: UserDataSyncChunkV3 =
                                         serde_json::from_str(&cur.body).unwrap();
                                     chunks.push(BASE64_STD.decode(item.chunk_b64.trim()).unwrap());
                                     cur = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES)
@@ -19481,19 +25528,26 @@ mod tests {
                                     break;
                                 }
                             }
-                            let changed = {
+                            let (changed, digest) = {
                                 let mut g = ud.lock().unwrap();
-                                g.apply_sync_chunks(&chunks).unwrap()
+                                let ch = g.apply_sync_chunks_v2(&chunks).unwrap();
+                                g.mark_persisted();
+                                (ch, g.sync_digest_v2())
                             };
-                            let done_ack = UserDataSyncAckDoneV2 {
+                            let done_ack = UserDataSyncAckDoneV3 {
                                 changed,
                                 chunk_count: 0,
+                                store_id_hex: digest.store_id_hex,
+                                clear_epoch: digest.clear_epoch,
+                                clear_all_epoch: digest.clear_all_epoch,
+                                batch_max_seq: digest.persisted_mutation_seq,
+                                has_more: false,
                             };
                             let _ = write_envelope_frame(
                                 &mut send,
                                 &SyncEnvelope {
-                                    kind: "sync.userdata.ack_done.v2".to_owned(),
-                                    revision: 2,
+                                    kind: SYNC_USERDATA_ACK_DONE_V3.to_owned(),
+                                    revision: 3,
                                     body: serde_json::to_string(&done_ack).unwrap(),
                                 },
                             )
@@ -19598,7 +25652,7 @@ mod tests {
                             let (mut hdrs, _) = read_async_http_headers(&mut stream).await;
                             if hdrs.contains("/api/v1/ime/peers") {
                                 let body = format!(
-                                    r#"{{"self_device_id":"11111111-1111-1111-1111-111111111111","node_id":"jp-test-1","peers":[{{"device_id":"{}","lan_addrs":[],"ipv6_addrs":[],"stun_ipv4":"","nat_type":"blocked","infer_benchmark_ms":4,"on_ac_power":true,"relay_id":"jp-test-1","signal_ready":true,"updated_at":"2026-12-29T00:00:00Z"}}]}}"#,
+                                    r#"{{"self_device_id":"11111111-1111-1111-1111-111111111111","node_id":"jp-test-1","peers":[{{"device_id":"{}","lan_addrs":[],"ipv6_addrs":[],"stun_ipv4":"","nat_type":"blocked","infer_benchmark_ms":4,"on_ac_power":true,"relay_id":"jp-test-1","signal_ready":true,"updated_at":"2026-12-29T00:00:00Z","protocol_version":2}}]}}"#,
                                     format_uuid(&pc_uuid)
                                 );
                                 let resp = format!(
@@ -19616,7 +25670,7 @@ mod tests {
                                     "ime-ffi relay_fut must send Connection: keep-alive on /relay/open"
                                 );
                                 let body = format!(
-                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","transport":"wss","protocol_version":2,"ws_path":"/api/v1/ime/relay?session={session_id}","expires_in_s":60,"max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
                                 );
                                 let resp = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -19748,15 +25802,15 @@ mod tests {
                             )
                             .await;
                             let _ = send.finish();
-                        } else if env.kind == "sync.userdata.chunk.v2"
-                            || env.kind == "sync.userdata.done.v2"
+                        } else if env.kind == SYNC_USERDATA_CHUNK_V3
+                            || env.kind == SYNC_USERDATA_DONE_V3
                         {
                             seen.fetch_add(1, Ordering::SeqCst);
                             let mut chunks: Vec<Vec<u8>> = Vec::new();
                             let mut cur = env;
                             loop {
-                                if cur.kind == "sync.userdata.chunk.v2" {
-                                    let item: UserDataSyncChunkV2 =
+                                if cur.kind == SYNC_USERDATA_CHUNK_V3 {
+                                    let item: UserDataSyncChunkV3 =
                                         serde_json::from_str(&cur.body).unwrap();
                                     chunks.push(BASE64_STD.decode(item.chunk_b64.trim()).unwrap());
                                     cur = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES)
@@ -19766,16 +25820,26 @@ mod tests {
                                     break;
                                 }
                             }
-                            let changed = ud.lock().unwrap().apply_sync_chunks(&chunks).unwrap();
-                            let done_ack = UserDataSyncAckDoneV2 {
+                            let (changed, digest) = {
+                                let mut g = ud.lock().unwrap();
+                                let ch = g.apply_sync_chunks_v2(&chunks).unwrap();
+                                g.mark_persisted();
+                                (ch, g.sync_digest_v2())
+                            };
+                            let done_ack = UserDataSyncAckDoneV3 {
                                 changed,
                                 chunk_count: 0,
+                                store_id_hex: digest.store_id_hex,
+                                clear_epoch: digest.clear_epoch,
+                                clear_all_epoch: digest.clear_all_epoch,
+                                batch_max_seq: digest.persisted_mutation_seq,
+                                has_more: false,
                             };
                             let _ = write_envelope_frame(
                                 &mut send,
                                 &SyncEnvelope {
-                                    kind: "sync.userdata.ack_done.v2".to_owned(),
-                                    revision: 2,
+                                    kind: SYNC_USERDATA_ACK_DONE_V3.to_owned(),
+                                    revision: 3,
                                     body: serde_json::to_string(&done_ack).unwrap(),
                                 },
                             )
@@ -20120,6 +26184,10 @@ mod tests {
             mldsa87_pubkey: peer_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         });
         let creds = blob.to_json_bytes().unwrap();
         session
@@ -20514,5 +26582,5912 @@ mod tests {
                 T9SyllableSpan { start_digit: 3, end_digit: 4, syllable: "ku".to_owned() },
             ]
         );
+    }
+
+    #[test]
+    fn wave2a_local_net_protocol_version_and_qr_precheck_zero_network_rejection() {
+        assert_eq!(local_net_protocol_version(), 2);
+
+        let fp_b64 = ime_p2p_quic::encode_b64url(&[0x5A_u8; SHA384_BYTES]);
+        let nonce_b64 = ime_p2p_quic::encode_b64url(&[0xC3_u8; 32]);
+        let valid_v3 = format!(
+            "cnime://pair?v=3&pv=2&fp={fp_b64}&addr=127.0.0.1:41890&nonce={nonce_b64}"
+        );
+        assert_eq!(
+            inspect_pairing_qr_version(valid_v3.clone()),
+            FfiPairingQrVersionStatus::CompatibleV2
+        );
+
+        let legacy_v2 = format!(
+            "cnime://pair?v=2&fp={fp_b64}&addr=127.0.0.1:41890&nonce={nonce_b64}"
+        );
+        assert_eq!(
+            inspect_pairing_qr_version(legacy_v2.clone()),
+            FfiPairingQrVersionStatus::RemoteTooOld {
+                local_pv: 2,
+                remote_pv: Some(1),
+            }
+        );
+
+        let future_v4 = format!(
+            "cnime://pair?v=4&pv=3&fp={fp_b64}&addr=127.0.0.1:41890&nonce={nonce_b64}&future_key=xyz"
+        );
+        assert_eq!(
+            inspect_pairing_qr_version(future_v4.clone()),
+            FfiPairingQrVersionStatus::LocalTooOld {
+                local_pv: 2,
+                remote_pv: 3,
+            }
+        );
+
+        let unknown_key_v3 = format!("{valid_v3}&extra=1");
+        assert!(matches!(
+            inspect_pairing_qr_version(unknown_key_v3),
+            FfiPairingQrVersionStatus::Malformed { .. }
+        ));
+        let leading_zero_v3 = format!(
+            "cnime://pair?v=3&pv=02&fp={fp_b64}&addr=127.0.0.1:41890&nonce={nonce_b64}"
+        );
+        assert!(matches!(
+            inspect_pairing_qr_version(leading_zero_v3),
+            FfiPairingQrVersionStatus::Malformed { .. }
+        ));
+        let fragment_v3 = format!("{valid_v3}#frag");
+        assert!(matches!(
+            inspect_pairing_qr_version(fragment_v3),
+            FfiPairingQrVersionStatus::Malformed { .. }
+        ));
+
+        // Zero-packet pre-check inside `connect_pairing_qr`: bind a real UDP socket and prove
+        // legacy v2 / future v4 URIs are rejected BEFORE any UDP packet is transmitted!
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+        sock.set_nonblocking(true).unwrap();
+        let addr = sock.local_addr().unwrap();
+        let creds = generate_device_credentials().expect("creds");
+
+        let legacy_at_sock =
+            format!("cnime://pair?v=2&fp={fp_b64}&addr={addr}&nonce={nonce_b64}");
+        let err_old = match connect_pairing_qr(legacy_at_sock, creds.clone(), "Phone".to_owned()) {
+            Ok(_) => panic!("legacy v2 QR must fail closed"),
+            Err(e) => e,
+        };
+        assert!(err_old.to_string().contains("v2") || err_old.to_string().contains("旧"));
+
+        let future_at_sock =
+            format!("cnime://pair?v=4&pv=3&fp={fp_b64}&addr={addr}&nonce={nonce_b64}&future=1");
+        let err_new = match connect_pairing_qr(future_at_sock, creds, "Phone".to_owned()) {
+            Ok(_) => panic!("future v4 QR must fail closed"),
+            Err(e) => e,
+        };
+        assert!(err_new.to_string().contains("升级") || err_new.to_string().contains("v3"));
+
+        let mut buf = [0_u8; 64];
+        assert!(
+            matches!(sock.recv_from(&mut buf), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "version-mismatched QR must send ZERO UDP packets"
+        );
+    }
+
+    #[test]
+    fn wave2a_credentials_blob_v1_fail_closed_and_mdns_txt_v2_filter() {
+        let creds = generate_device_credentials().expect("creds");
+        let mut val: serde_json::Value = serde_json::from_slice(&creds).expect("json");
+        assert_eq!(val["version"], 2);
+        val["version"] = serde_json::json!(1);
+        let legacy_v1_bytes = serde_json::to_vec(&val).expect("serialize v1");
+
+        assert!(
+            list_trusted_peers(legacy_v1_bytes.clone()).is_err(),
+            "legacy v1 credentials must fail closed in list_trusted_peers"
+        );
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).expect("session");
+        assert!(
+            session
+                .configure_p2p_peer(legacy_v1_bytes, "127.0.0.1:41890".to_owned())
+                .is_err(),
+            "legacy v1 credentials must fail closed in configure_p2p_peer"
+        );
+
+        let mut blob = DeviceCredentialsBlob::from_json_bytes(&creds).expect("v2 blob");
+        let pc_id = MlDsa87Identity::generate().expect("pc id");
+        let secret = [0x4D_u8; 32];
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0x2A; 16],
+            device_name: "Test-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: pc_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            mdns_secret: Some(secret),
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
+        });
+        let blob_bytes = blob.to_json_bytes().expect("blob json");
+        let base_val: serde_json::Value = serde_json::from_slice(&blob_bytes).expect("blob value");
+
+        // (a) Real legacy v1 blob with a paired PC missing `protocol_version` -> structured v1 error.
+        let mut real_v1 = base_val.clone();
+        real_v1["version"] = serde_json::json!(1);
+        real_v1["trusted_peers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("protocol_version");
+        let err_real_v1 = list_trusted_peers(serde_json::to_vec(&real_v1).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_real_v1.contains("unsupported credentials version 1"),
+            "real v1 paired blob must report structured version 1 error, got: {err_real_v1}"
+        );
+
+        // (b) Future v3 blob with renamed fields -> structured v3 error.
+        let err_v3 = list_trusted_peers(
+            br#"{"version":3,"pqc_seed_v3":[1,2,3],"trusted_peers":{"schema":"v3"}}"#.to_vec(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_v3.contains("unsupported credentials version 3"),
+            "future v3 blob must report structured version 3 error, got: {err_v3}"
+        );
+
+        // (c) v2 blob with peer missing `protocol_version` -> structured peer protocol_version 1 error.
+        let mut v2_missing_pv = base_val.clone();
+        v2_missing_pv["trusted_peers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("protocol_version");
+        let err_missing_pv = list_trusted_peers(serde_json::to_vec(&v2_missing_pv).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_missing_pv.contains("unsupported trusted peer protocol_version 1"),
+            "missing peer protocol_version must report 1, got: {err_missing_pv}"
+        );
+
+        // (d) v2 blob with BOTH a v1 peer and a v3 peer -> future v3 takes precedence!
+        let mut mixed_v2 = base_val;
+        let peer_v3 = mixed_v2["trusted_peers"][0].clone();
+        mixed_v2["trusted_peers"][0]["protocol_version"] = serde_json::json!(1);
+        mixed_v2["trusted_peers"]
+            .as_array_mut()
+            .unwrap()
+            .push(peer_v3);
+        mixed_v2["trusted_peers"][1]["protocol_version"] = serde_json::json!(3);
+        let err_mixed = list_trusted_peers(serde_json::to_vec(&mixed_v2).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_mixed.contains("unsupported trusted peer protocol_version 3"),
+            "future peer v3 must take precedence over v1, got: {err_mixed}"
+        );
+
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let tag = ime_p2p_quic::compute_mdns_tag16_from_secret(&secret, now_s);
+        assert_eq!(
+            match_mdns_peer_tag_v2(
+                blob_bytes.clone(),
+                Some("3".to_owned()),
+                Some("2".to_owned()),
+                tag.clone(),
+            ),
+            Some(encode_hex(&[0x2A; 16]))
+        );
+        assert_eq!(
+            match_mdns_peer_tag_v2(blob_bytes.clone(), Some("2".to_owned()), None, tag.clone()),
+            None
+        );
+        assert_eq!(
+            match_mdns_peer_tag_v2(
+                blob_bytes.clone(),
+                Some("3".to_owned()),
+                Some("1".to_owned()),
+                tag.clone(),
+            ),
+            None
+        );
+        assert_eq!(
+            match_mdns_peer_tag_v2(
+                blob_bytes,
+                Some("3".to_owned()),
+                Some("99".to_owned()),
+                tag,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn wave2a_cloud_peers_filters_non_v2_and_applies_426_protocol_mismatch_node_cooldown() {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-w2a").unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_v2_id = MlDsa87Identity::generate().unwrap();
+        let passport = test_make_passport("w2a-426", now_unix_secs() + 86_400 * 10);
+
+        // Node 1 returns 426 protocol_version_mismatch and counts hits.
+        let l426 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url_426 = format!("http://{}", l426.local_addr().unwrap());
+        let hits_426 = Arc::new(AtomicUsize::new(0));
+        let hits_426_srv = Arc::clone(&hits_426);
+        let saw_proto_hdr = Arc::new(AtomicBool::new(false));
+        let saw_proto_hdr_srv = Arc::clone(&saw_proto_hdr);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_1 = Arc::clone(&done);
+        let h1 = std::thread::spawn(move || {
+            l426.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done_1.load(Ordering::Acquire) && Instant::now() < deadline {
+                match l426.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let req = read_mock_http_request(&mut s);
+                        hits_426_srv.fetch_add(1, Ordering::AcqRel);
+                        if req
+                            .lines()
+                            .any(|l| l.trim().eq_ignore_ascii_case("x-cnime-proto: 2"))
+                        {
+                            saw_proto_hdr_srv.store(true, Ordering::Release);
+                        }
+                        write_mock_http_response(
+                            &mut s,
+                            "426 Upgrade Required",
+                            r#"{"error":{"code":"protocol_version_mismatch","message":"upgrade required","min_protocol_version":2}}"#,
+                        );
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Node 2 returns 200 OK with one v1 peer and one v2 peer -> only v2 peer must survive.
+        let l200 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url_200 = format!("http://{}", l200.local_addr().unwrap());
+        let pc_v1_str = format_uuid(&[0xE1; 16]);
+        let pc_v2_str = format_uuid(&[0xE2; 16]);
+        let done_2 = Arc::clone(&done);
+        let h2 = std::thread::spawn(move || {
+            l200.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done_2.load(Ordering::Acquire) && Instant::now() < deadline {
+                match l200.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = read_mock_http_request(&mut s);
+                        let body = format!(
+                            r#"{{"self_device_id":"01010101-0101-0101-0101-010101010101","node_id":"node-ok","peers":[{{"device_id":"{pc_v1_str}","lan_addrs":[],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":4,"on_ac_power":true,"relay_id":"node-ok","signal_ready":true,"updated_at":"2026-12-29T00:00:00Z","protocol_version":1}},{{"device_id":"{pc_v2_str}","lan_addrs":[],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":4,"on_ac_power":true,"relay_id":"node-ok","signal_ready":true,"updated_at":"2026-12-29T00:00:00Z","protocol_version":2}}]}}"#
+                        );
+                        write_mock_http_response(&mut s, "200 OK", &body);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.hub_base_url = url_426.clone();
+        blob.trusted_peers
+            .push(make_relay_test_peer([0xE2; 16], "V2-PC", &pc_v2_id, false));
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+
+        let (rm_426, _) = test_make_signed_relay_map(&sk, "node-426", &url_426, 1);
+        let (rm_200, _) = test_make_signed_relay_map(&sk, "node-ok", &url_200, 2);
+
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            test_seed_cloud_state(st, &sk, &url_426, &passport);
+            let mut cancel_rx = st.cancel_tx.subscribe();
+            let gen = *cancel_rx.borrow();
+
+            // 1) First query against 426 node puts node-426 into 60m cooldown & records fail reason.
+            let (ok1, auth_rej1, res1) = st
+                .query_multinode_cloud_peers(
+                    &rm_426,
+                    &passport,
+                    &mut cancel_rx,
+                    gen,
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+            assert!(!ok1);
+            assert!(!auth_rej1);
+            assert!(res1.is_empty());
+            assert!(saw_proto_hdr.load(Ordering::Acquire));
+            assert_eq!(hits_426.load(Ordering::Acquire), 1);
+            assert!(st.node_cooldowns.contains_key("node-426"));
+            assert_eq!(
+                st.last_direct_fail_reason,
+                DirectFailReason::ProtocolVersionMismatch.as_str()
+            );
+
+            // 2) Immediate second query skips cooled-down node-426 (zero tight retry loop).
+            let (ok2, _, _) = st
+                .query_multinode_cloud_peers(
+                    &rm_426,
+                    &passport,
+                    &mut cancel_rx,
+                    gen,
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+            assert!(!ok2);
+            assert_eq!(hits_426.load(Ordering::Acquire), 1);
+
+            // 3) Query against healthy v2 node filters out protocol_version=1 peer cleanly.
+            let (ok3, _, res3) = st
+                .query_multinode_cloud_peers(
+                    &rm_200,
+                    &passport,
+                    &mut cancel_rx,
+                    gen,
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+            assert!(ok3);
+            assert_eq!(res3.len(), 1);
+            assert_eq!(res3[0].3.len(), 1);
+            assert_eq!(res3[0].3[0].device_id, [0xE2; 16]);
+            assert_eq!(res3[0].3[0].protocol_version, 2);
+        }
+
+        done.store(true, Ordering::Release);
+        let _ = h1.join();
+        let _ = h2.join();
+    }
+
+    #[test]
+    fn wave2a_relay_open_429_503_cooldown_manual_retry_and_beacon_mapping() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        assert_eq!(
+            map_beacon_direct_fail_reason(LOCAL_FAIL_DAILY_QUOTA_EXCEEDED),
+            "relay_unreachable"
+        );
+        assert_eq!(
+            map_beacon_direct_fail_reason(LOCAL_FAIL_MONTHLY_FUSE_TRIPPED),
+            "relay_unreachable"
+        );
+        assert_eq!(
+            map_beacon_direct_fail_reason(DirectFailReason::ProtocolVersionMismatch.as_str()),
+            "protocol_version_mismatch"
+        );
+        assert_eq!(map_beacon_direct_fail_reason("unknown_future_slug"), "dial_failed");
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-quota").unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_uuid = [0xD4; 16];
+        let passport = test_make_passport("w2a-quota", now_unix_secs() + 86_400 * 10);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let node_url = format!("http://{}", listener.local_addr().unwrap());
+        let open_hits = Arc::new(AtomicUsize::new(0));
+        let open_hits_srv = Arc::clone(&open_hits);
+        // mode 0 => 429 daily_quota_exceeded; mode 1 => 503 monthly_fuse_tripped
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_srv = Arc::clone(&mode);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let srv = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let req = read_mock_http_request(&mut s);
+                        if req.contains("/api/v1/ime/relay/open") {
+                            open_hits_srv.fetch_add(1, Ordering::AcqRel);
+                            let (status, retry_after, body) = if mode_srv.load(Ordering::Acquire) == 0 {
+                                (
+                                    "429 Too Many Requests",
+                                    "120",
+                                    r#"{"error":{"code":"daily_quota_exceeded","message":"daily quota reached"}}"#,
+                                )
+                            } else {
+                                (
+                                    "503 Service Unavailable",
+                                    "300",
+                                    r#"{"error":{"code":"monthly_fuse_tripped","message":"monthly fuse tripped"}}"#,
+                                )
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nRetry-After: {retry_after}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                            let _ = s.flush();
+                        } else {
+                            write_mock_http_response(
+                                &mut s,
+                                "200 OK",
+                                r#"{"self_device_id":"01010101-0101-0101-0101-010101010101","node_id":"jp-test-1","peers":[]}"#,
+                            );
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.hub_base_url = node_url.clone();
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "Quota-PC", &pc_id, false));
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+
+        let seed_cached = |st: &mut MobileP2pState| {
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "Quota-PC",
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    NatType::Blocked,
+                    &node_url,
+                )],
+            ));
+        };
+
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            test_seed_cloud_state(st, &sk, &node_url, &passport);
+
+            // 1) /relay/open returns 429 daily_quota_exceeded -> records node_cooldowns & fail slug.
+            seed_cached(st);
+            assert!(st.elect_and_connect(false).is_err());
+            assert_eq!(open_hits.load(Ordering::Acquire), 1);
+            assert_eq!(st.last_direct_fail_reason, LOCAL_FAIL_DAILY_QUOTA_EXCEEDED);
+            assert!(st.node_cooldowns.contains_key("jp-test-1"));
+
+            // 2) Subsequent non-bypass attempt (even with general backoff cleared) MUST skip cooled-down node!
+            st.cooldown_until = None;
+            seed_cached(st);
+            assert!(st.elect_and_connect(false).is_err());
+            assert_eq!(
+                open_hits.load(Ordering::Acquire),
+                1,
+                "cooled-down relay node must not be hammered on automatic retries"
+            );
+            assert_eq!(st.last_direct_fail_reason, LOCAL_FAIL_DAILY_QUOTA_EXCEEDED);
+
+            // 2b) Even with cold `cached_cloud_peers == None`, non-bypass retry skips cooled-down
+            //     node and preserves `daily_quota_exceeded` (never degrading to `peer_offline`).
+            st.cooldown_until = None;
+            st.cached_cloud_peers = None;
+            assert!(st.elect_and_connect(false).is_err());
+            assert_eq!(open_hits.load(Ordering::Acquire), 1);
+            assert_eq!(st.last_direct_fail_reason, LOCAL_FAIL_DAILY_QUOTA_EXCEEDED);
+
+            // 3) Manual retry (`bypass_cooldown == true`) MUST clear node_cooldowns and re-probe!
+            mode.store(1, Ordering::Release);
+            seed_cached(st);
+            assert!(st.elect_and_connect(true).is_err());
+            assert_eq!(
+                open_hits.load(Ordering::Acquire),
+                2,
+                "manual retry (bypass_cooldown=true) must clear node_cooldowns and re-probe"
+            );
+            assert_eq!(st.last_direct_fail_reason, LOCAL_FAIL_MONTHLY_FUSE_TRIPPED);
+            assert!(st.node_cooldowns.contains_key("jp-test-1"));
+        }
+
+        done.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn wave3_cancel_datagram_returns_cancelled_without_bumping_consecutive_timeouts() {
+        use ime_ipc_protocol::CANCEL_REASON_SUPERSEDED;
+        use ime_p2p_quic::P2pServer;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_pk = mob_id.public_key_array();
+        let pc_seed = *pc_id.seed();
+
+        let seen_req_ids = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+        let seen_req_ids_srv = Arc::clone(&seen_req_ids);
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let server = P2pServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    TrustPolicy::PinnedPubkeys(vec![mob_pk]),
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                let conn = server.accept().await.unwrap().unwrap();
+                for _ in 0..2 {
+                    let frame = recv_cnip_datagram(&conn).await.unwrap();
+                    seen_req_ids_srv
+                        .lock()
+                        .unwrap()
+                        .push((frame.header.request_id, frame.header.context_id));
+                    assert_eq!(frame.header.kind, MessageKind::RankRequest);
+                    let cancel_payload = CancelPayload {
+                        canceled_request_kind: MessageKind::RankRequest as u16,
+                        reason_code: CANCEL_REASON_SUPERSEDED,
+                    }
+                    .encode();
+                    let cancel_frame = Frame::new_p2p_v2(
+                        MessageKind::Cancel,
+                        cancel_payload.to_vec(),
+                        frame.header.session_nonce,
+                        frame.header.request_id,
+                        frame.header.context_id,
+                        frame.header.generation,
+                    )
+                    .unwrap();
+                    send_cnip_datagram(&conn, &cancel_frame).unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                server.close();
+            });
+        });
+
+        let server_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::PcGeek).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x71; 16], &mob_id);
+        blob.trusted_peers
+            .push(make_relay_test_peer([0x72; 16], "Cancel-PC", &pc_id, false));
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
+            .unwrap();
+        assert!(session.wakeup_peer());
+
+        for idx in 1..=2_u64 {
+            let fused = session
+                .request_remote_rerank(
+                    InputFieldClass::Normal,
+                    40 + idx,
+                    idx,
+                    "ma nong".to_owned(),
+                    String::new(),
+                    vec!["马农".to_owned(), "码农".to_owned()],
+                    100,
+                )
+                .unwrap();
+            assert!(!fused.used_remote);
+            assert!(
+                !fused.timed_out,
+                "explicit 4B Cancel datagram must NOT be classified as timeout"
+            );
+        }
+
+        {
+            let slot = session.p2p.lock().unwrap();
+            assert_eq!(
+                slot.as_ref().unwrap().consecutive_timeouts,
+                0,
+                "explicit Cancel datagram must NOT increment consecutive_timeouts"
+            );
+        }
+        let ids = seen_req_ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 2);
+        assert!(ids[1].0 > ids[0].0, "request_id must be strictly monotonic");
+        assert_eq!(ids[0].1, 41, "context_id must carry real context_epoch");
+        assert_eq!(ids[1].1, 42, "context_id must carry real context_epoch");
+
+        session.sleep_p2p();
+        drop(session);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn wave3_prewarm_sensitive_epoch_and_1rtt_resumption_across_rebind() {
+        use ime_p2p_quic::P2pServer;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_pk = mob_id.public_key_array();
+        let pc_seed = *pc_id.seed();
+
+        let close_reasons = Arc::new(Mutex::new(Vec::<String>::new()));
+        let close_reasons_srv = Arc::clone(&close_reasons);
+        let accepted_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_count_srv = Arc::clone(&accepted_count);
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let server = P2pServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    TrustPolicy::PinnedPubkeys(vec![mob_pk]),
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                for _ in 0..2 {
+                    let Ok(Ok(Some(conn))) =
+                        tokio::time::timeout(Duration::from_secs(5), server.accept()).await
+                    else {
+                        break;
+                    };
+                    accepted_count_srv.fetch_add(1, Ordering::SeqCst);
+                    let reasons = Arc::clone(&close_reasons_srv);
+                    tokio::spawn(async move {
+                        let err = conn.closed().await;
+                        reasons.lock().unwrap().push(err.to_string());
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                server.close();
+            });
+        });
+
+        let server_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x81; 16], &mob_id);
+        blob.trusted_peers
+            .push(make_relay_test_peer([0x82; 16], "Prewarm-PC", &pc_id, false));
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
+            .unwrap();
+
+        // 1) Password field prewarm must immediately return false with zero network connections.
+        assert!(!session.prewarm_p2p_for_input(InputFieldClass::Password));
+        assert!(session.active_peer_info().is_none());
+        assert_eq!(accepted_count.load(Ordering::SeqCst), 0);
+
+        // 2) Leaving sensitive context and prewarming Normal field establishes 1st connection and
+        //    caches a TLS 1.3 PSK ticket in `PeerSessionStorePool`.
+        session.set_sensitive_input_context(false);
+        assert!(session.prewarm_p2p_for_input(InputFieldClass::Normal));
+        assert!(session.active_peer_info().is_some());
+        std::thread::sleep(Duration::from_millis(80));
+
+        // 3) Entering sensitive context closes the active connection with NEUTRAL reason `b"idle"`.
+        session.set_sensitive_input_context(true);
+        assert!(session.active_peer_info().is_none());
+        std::thread::sleep(Duration::from_millis(80));
+
+        // 4) Socket rebind (`notify_network_changed`) keeps `PeerSessionStorePool` intact, so the
+        //    next Normal prewarm redeems the cached ticket for 1-RTT PQC resumption!
+        session.notify_network_changed();
+        session.set_sensitive_input_context(false);
+        assert!(session.prewarm_p2p_for_input(InputFieldClass::Normal));
+        let (stored, taken) = {
+            let slot = session.p2p.lock().unwrap();
+            let pool = &slot.as_ref().unwrap().session_pool;
+            (pool.tickets_stored(), pool.tickets_taken())
+        };
+        assert!(stored >= 1, "expected >=1 TLS 1.3 ticket stored");
+        assert!(
+            taken >= 1,
+            "expected >=1 TLS 1.3 ticket redeemed across socket rebind for 1-RTT resumption"
+        );
+
+        session.set_sensitive_input_context(true);
+        std::thread::sleep(Duration::from_millis(120));
+        drop(session);
+        srv_handle.join().unwrap();
+
+        let reasons = close_reasons.lock().unwrap();
+        assert!(
+            reasons.iter().any(|r| r.contains("idle")),
+            "sensitive context disconnect must use neutral b\"idle\" close reason, got {reasons:?}"
+        );
+        assert!(
+            !reasons
+                .iter()
+                .any(|r| r.to_ascii_lowercase().contains("pass")
+                    || r.to_ascii_lowercase().contains("sens")),
+            "close reason must never leak sensitive/password hint"
+        );
+    }
+
+    #[test]
+    fn wave3_crdt_v3_watermark_persisted_only_after_snapshot_and_handles_need_full_and_pagination() {
+        use ime_p2p_quic::P2pServer;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_pk = mob_id.public_key_array();
+        let pc_seed = *pc_id.seed();
+
+        let pc_ud = Arc::new(Mutex::new(UserData::default()));
+        {
+            let mut g = pc_ud.lock().unwrap();
+            g.set_node_id([0xCC; 8]);
+            g.record_composed_term(100, "电脑增量词一", "dian nao zeng liang ci yi", false);
+            g.record_composed_term(100, "电脑增量词二", "dian nao zeng liang ci er", false);
+            g.mark_persisted();
+        }
+        let pc_ud_srv = Arc::clone(&pc_ud);
+        let force_need_full_once = Arc::new(AtomicBool::new(true));
+        let force_need_full_srv = Arc::clone(&force_need_full_once);
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let server = P2pServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    TrustPolicy::PinnedPubkeys(vec![mob_pk]),
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                let conn = server.accept().await.unwrap().unwrap();
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let mut incoming = Vec::new();
+                    let mut done_v3: Option<UserDataSyncDoneV3> = None;
+                    let mut is_probe = false;
+                    while let Ok(env) = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES).await
+                    {
+                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                            is_probe = true;
+                            let ping: ime_p2p_quic::ProbePingV1 =
+                                serde_json::from_str(&env.body).unwrap();
+                            let pong = ime_p2p_quic::ProbePongV1 {
+                                client_ts_us: ping.client_ts_us,
+                                device_name: "Watermark-PC".to_owned(),
+                                infer_benchmark_ms: 4,
+                                on_ac_power: true,
+                                has_neural: true,
+                                clipboard_sync_enabled: false,
+                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
+                            };
+                            let _ = write_envelope_frame(
+                                &mut send,
+                                &SyncEnvelope {
+                                    kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                    revision: 1,
+                                    body: serde_json::to_string(&pong).unwrap(),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                            break;
+                        } else if env.kind == ime_p2p_quic::PATH_PROMOTE_KIND
+                            || env.kind == SUBKEY_BIND_REQ_KIND
+                            || env.kind == CAPS_HELLO_KIND
+                        {
+                            is_probe = true;
+                            let _ = send.finish();
+                            break;
+                        } else if env.kind == SYNC_USERDATA_CHUNK_V3 {
+                            let item: UserDataSyncChunkV3 =
+                                serde_json::from_str(&env.body).unwrap();
+                            incoming.push(BASE64_STD.decode(item.chunk_b64).unwrap());
+                        } else if env.kind == SYNC_USERDATA_DONE_V3 {
+                            done_v3 = Some(serde_json::from_str(&env.body).unwrap());
+                            break;
+                        }
+                    }
+                    if is_probe {
+                        continue;
+                    }
+                    let Some(done) = done_v3 else {
+                        break;
+                    };
+                    if force_need_full_srv.swap(false, Ordering::SeqCst) {
+                        let d = pc_ud_srv.lock().unwrap().sync_digest_v2();
+                        write_envelope_frame(
+                            &mut send,
+                            &SyncEnvelope {
+                                kind: SYNC_USERDATA_NEED_FULL_V3.to_owned(),
+                                revision: 3,
+                                body: serde_json::to_string(&UserDataSyncNeedFullV3 {
+                                    store_id_hex: d.store_id_hex,
+                                    clear_epoch: d.clear_epoch,
+                                    clear_all_epoch: d.clear_all_epoch,
+                                })
+                                .unwrap(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        let _ = send.finish();
+                        continue;
+                    }
+                    let (changed, batch) = {
+                        let mut g = pc_ud_srv.lock().unwrap();
+                        let ch = g.apply_sync_chunks_v2(&incoming).unwrap();
+                        g.mark_persisted();
+                        let out = g
+                            .export_sync_chunks_v2(
+                                done.since_seq,
+                                done.expected_store_id_hex.as_deref(),
+                                done.expected_clear_epoch,
+                                done.expected_clear_all_epoch,
+                                SYNC_EXPORT_CHUNK_BYTES,
+                            )
+                            .unwrap();
+                        (ch, out)
+                    };
+                    let out_count = batch.chunks.len() as u32;
+                    for chunk in batch.chunks {
+                        write_envelope_frame(
+                            &mut send,
+                            &SyncEnvelope {
+                                kind: SYNC_USERDATA_ACK_CHUNK_V3.to_owned(),
+                                revision: 3,
+                                body: serde_json::to_string(&UserDataSyncAckChunkV3 {
+                                    chunk_b64: BASE64_STD.encode(chunk),
+                                })
+                                .unwrap(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    write_envelope_frame(
+                        &mut send,
+                        &SyncEnvelope {
+                            kind: SYNC_USERDATA_ACK_DONE_V3.to_owned(),
+                            revision: 3,
+                            body: serde_json::to_string(&UserDataSyncAckDoneV3 {
+                                changed,
+                                chunk_count: out_count,
+                                store_id_hex: batch.digest.store_id_hex,
+                                clear_epoch: batch.digest.clear_epoch,
+                                clear_all_epoch: batch.digest.clear_all_epoch,
+                                batch_max_seq: batch.batch_max_seq,
+                                has_more: batch.has_more,
+                            })
+                            .unwrap(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let _ = send.finish();
+                }
+                server.close();
+            });
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cnime-ffi-wm-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let snap_path = tmp_dir.join("user-data.bin");
+        let wm_path = tmp_dir.join(SYNC_WATERMARKS_V2_FILENAME);
+
+        let server_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .set_user_data_snapshot_path(snap_path.to_string_lossy().into_owned())
+            .unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x91; 16], &mob_id);
+        blob.trusted_peers
+            .push(make_relay_test_peer([0x92; 16], "Watermark-PC", &pc_id, false));
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
+            .unwrap();
+        assert!(session.record_composed_term(
+            InputFieldClass::Normal,
+            "手机增量词".to_owned(),
+            "shou ji zeng liang ci".to_owned(),
+        ));
+
+        // 1) First sync hits `sync.userdata.need_full.v3` once, auto-retries, persists snapshot FIRST,
+        //    then atomically persists `sync-watermarks-v2.json`.
+        assert!(session.sync_user_data_now().unwrap());
+        assert!(snap_path.exists(), "snapshot must be persisted before watermarks");
+        assert!(wm_path.exists(), "sync-watermarks-v2.json must be persisted");
+        let persisted_ud = UserData::read_snapshot(&snap_path).unwrap();
+        assert!(
+            !persisted_ud
+                .query("dian nao zeng liang ci yi", 4, false)
+                .unwrap()
+                .is_empty(),
+            "persisted snapshot must contain PC term"
+        );
+        let wm_loaded = SyncWatermarksV2::load_for_store(&wm_path, &persisted_ud.store_id_hex());
+        assert_eq!(wm_loaded.peers.len(), 1);
+        let peer_wm = wm_loaded.peers.values().next().unwrap();
+        assert!(peer_wm.peer_acked_seq > 0);
+        assert!(peer_wm.local_sent_seq > 0);
+
+        // 2) Second sync with zero new mutations is strictly idempotent (`false`).
+        assert!(!session.sync_user_data_now().unwrap());
+
+        // 3) `clear_user_data()` rotates `store_id` and immediately clears `sync-watermarks-v2.json`.
+        let old_store_id = persisted_ud.store_id_hex();
+        session.clear_user_data();
+        let new_store_id = session.user_data.read().unwrap().data.store_id_hex();
+        assert_ne!(old_store_id, new_store_id);
+        let wm_after_clear = SyncWatermarksV2::load_for_store(&wm_path, &new_store_id);
+        assert!(
+            wm_after_clear.peers.is_empty(),
+            "clear_user_data must wipe peer watermarks for rotated store_id"
+        );
+
+        session.sleep_p2p();
+        drop(session);
+        srv_handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn wave3_p1_1_android_keystore_multi_round_pagination_defers_watermark_until_mark_user_data_saved()
+    {
+        use ime_p2p_quic::P2pServer;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_pk = mob_id.public_key_array();
+        let pc_seed = *pc_id.seed();
+
+        let mut pc_ud = UserData::default();
+        pc_ud.set_node_id([0xDD; 8]);
+        pc_ud.record_composed_term(100, "分页首轮词", "fen ye shou lun ci", false);
+        pc_ud.mark_persisted();
+        let pc_digest = pc_ud.sync_digest_v2();
+        let pc_batch = pc_ud
+            .export_sync_chunks_v2(0, None, None, None, SYNC_EXPORT_CHUNK_BYTES)
+            .unwrap();
+        assert!(!pc_batch.chunks.is_empty());
+        let pc_chunk_b64 = BASE64_STD.encode(&pc_batch.chunks[0]);
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let server = P2pServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    TrustPolicy::PinnedPubkeys(vec![mob_pk]),
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                let conn = server.accept().await.unwrap().unwrap();
+                let mut round = 0_u32;
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let mut is_probe = false;
+                    while let Ok(env) = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES).await
+                    {
+                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                            is_probe = true;
+                            let ping: ime_p2p_quic::ProbePingV1 =
+                                serde_json::from_str(&env.body).unwrap();
+                            let pong = ime_p2p_quic::ProbePongV1 {
+                                client_ts_us: ping.client_ts_us,
+                                device_name: "Page-PC".to_owned(),
+                                infer_benchmark_ms: 4,
+                                on_ac_power: true,
+                                has_neural: true,
+                                clipboard_sync_enabled: false,
+                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
+                            };
+                            let _ = write_envelope_frame(
+                                &mut send,
+                                &SyncEnvelope {
+                                    kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                    revision: 1,
+                                    body: serde_json::to_string(&pong).unwrap(),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                            break;
+                        } else if env.kind == ime_p2p_quic::PATH_PROMOTE_KIND
+                            || env.kind == SUBKEY_BIND_REQ_KIND
+                            || env.kind == CAPS_HELLO_KIND
+                        {
+                            is_probe = true;
+                            let _ = send.finish();
+                            break;
+                        } else if env.kind == SYNC_USERDATA_DONE_V3 {
+                            break;
+                        }
+                    }
+                    if is_probe {
+                        continue;
+                    }
+                    round += 1;
+                    if round == 1 {
+                        // Round 1: sends 1 chunk (`round_local_changed = true`) with `has_more = true`.
+                        write_envelope_frame(
+                            &mut send,
+                            &SyncEnvelope {
+                                kind: SYNC_USERDATA_ACK_CHUNK_V3.to_owned(),
+                                revision: 3,
+                                body: serde_json::to_string(&UserDataSyncAckChunkV3 {
+                                    chunk_b64: pc_chunk_b64.clone(),
+                                })
+                                .unwrap(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        write_envelope_frame(
+                            &mut send,
+                            &SyncEnvelope {
+                                kind: SYNC_USERDATA_ACK_DONE_V3.to_owned(),
+                                revision: 3,
+                                body: serde_json::to_string(&UserDataSyncAckDoneV3 {
+                                    changed: false,
+                                    chunk_count: 1,
+                                    store_id_hex: pc_digest.store_id_hex.clone(),
+                                    clear_epoch: pc_digest.clear_epoch,
+                                    clear_all_epoch: pc_digest.clear_all_epoch,
+                                    batch_max_seq: 1,
+                                    has_more: true,
+                                })
+                                .unwrap(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    } else {
+                        // Round 2: sends 0 chunks (`round_local_changed = false`) with `batch_max_seq = 2`.
+                        write_envelope_frame(
+                            &mut send,
+                            &SyncEnvelope {
+                                kind: SYNC_USERDATA_ACK_DONE_V3.to_owned(),
+                                revision: 3,
+                                body: serde_json::to_string(&UserDataSyncAckDoneV3 {
+                                    changed: false,
+                                    chunk_count: 0,
+                                    store_id_hex: pc_digest.store_id_hex.clone(),
+                                    clear_epoch: pc_digest.clear_epoch,
+                                    clear_all_epoch: pc_digest.clear_all_epoch,
+                                    batch_max_seq: 2,
+                                    has_more: false,
+                                })
+                                .unwrap(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    let _ = send.finish();
+                    if round >= 2 {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                server.close();
+            });
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cnime-ffi-p1-1-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let wm_path = tmp_dir.join(SYNC_WATERMARKS_V2_FILENAME);
+
+        let server_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        // Android Keystore mode: ONLY `watermarks_path` is set; snapshot persistence is owned by caller.
+        session
+            .set_sync_watermarks_path(wm_path.to_string_lossy().into_owned())
+            .unwrap();
+
+        // P1-2 check on Android: loading a genuine v4 snapshot must mark `has_dirty_user_data() == true`.
+        let mut v4_seed = UserData::default();
+        v4_seed.record_composed_term(100, "旧版词", "jiu ban ci", false);
+        let v5_raw = v4_seed.encode_snapshot().unwrap();
+        let mut v4_val: serde_json::Value = serde_json::from_slice(&v5_raw[16..]).unwrap();
+        {
+            let obj = v4_val.as_object_mut().unwrap();
+            obj.insert("schema_version".to_owned(), serde_json::json!(4));
+            obj.remove("store_id");
+            obj.remove("next_mutation_seq");
+            obj.remove("term_seqs");
+        }
+        let v4_payload = serde_json::to_vec(&v4_val).unwrap();
+        let mut crc = 0xffff_ffff_u32;
+        for &b in &v4_payload {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        let v4_crc = !crc;
+        let mut v4_bytes = Vec::with_capacity(16 + v4_payload.len());
+        v4_bytes.extend_from_slice(&v5_raw[..8]);
+        v4_bytes.extend_from_slice(&4_u32.to_le_bytes());
+        v4_bytes.extend_from_slice(&v4_crc.to_le_bytes());
+        v4_bytes.extend_from_slice(&v4_payload);
+        session.load_user_data_bytes(v4_bytes).unwrap();
+        assert!(
+            session.has_dirty_user_data(),
+            "loading v4 snapshot must flag dirty so caller persists v5 store_id before syncing"
+        );
+        let pre_snap = session.export_user_data_snapshot().unwrap();
+        session.mark_user_data_saved(pre_snap.seq);
+        assert!(!session.has_dirty_user_data());
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xA1; 16], &mob_id);
+        blob.trusted_peers
+            .push(make_relay_test_peer([0xA2; 16], "Page-PC", &pc_id, false));
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
+            .unwrap();
+
+        // Execute 2-round paginated sync (R1: changed=true, seq=1; R2: changed=false, seq=2).
+        assert!(session.sync_user_data_now().unwrap());
+        assert!(session.has_dirty_user_data());
+        // Watermark MUST NOT be written to disk before encrypted snapshot is saved!
+        assert!(
+            !wm_path.exists(),
+            "sync-watermarks-v2.json must NOT be written before snapshot persistence on multi-round sync"
+        );
+
+        // Caller exports snapshot; meanwhile user types another word (bumping `dirty_seq`) before
+        // `mark_user_data_saved(snap.seq)` runs — watermark MUST still commit final Round 2 `seq=2`!
+        let post_snap = session.export_user_data_snapshot().unwrap();
+        assert!(session.record_composed_term(
+            InputFieldClass::Normal,
+            "并发新词".to_owned(),
+            "bing fa xin ci".to_owned(),
+        ));
+        session.mark_user_data_saved(post_snap.seq);
+
+        assert!(wm_path.exists(), "mark_user_data_saved must commit deferred watermark");
+        let store_id_hex = session.user_data.read().unwrap().data.store_id_hex();
+        let loaded = SyncWatermarksV2::load_for_store(&wm_path, &store_id_hex);
+        let peer_wm = loaded.peers.values().next().expect("peer watermark committed");
+        assert_eq!(
+            peer_wm.peer_acked_seq, 2,
+            "must commit final Round 2 watermark (seq=2), never rollback to stale Round 1 (seq=1)"
+        );
+
+        session.sleep_p2p();
+        drop(session);
+        srv_handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn wave3_p1_3_sensitive_context_interrupts_inflight_crdt_sync_and_blocks_bypass_entries() {
+        use ime_p2p_quic::P2pServer;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_pk = mob_id.public_key_array();
+        let pc_seed = *pc_id.seed();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (in_stream_tx, in_stream_rx) = std::sync::mpsc::channel::<()>();
+        let close_reason = Arc::new(Mutex::new(String::new()));
+        let close_reason_srv = Arc::clone(&close_reason);
+
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let server = P2pServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    TrustPolicy::PinnedPubkeys(vec![mob_pk]),
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                let conn = server.accept().await.unwrap().unwrap();
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    if let Ok(env) = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES).await {
+                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                            let ping: ime_p2p_quic::ProbePingV1 =
+                                serde_json::from_str(&env.body).unwrap();
+                            let pong = ime_p2p_quic::ProbePongV1 {
+                                client_ts_us: ping.client_ts_us,
+                                device_name: "Stall-PC".to_owned(),
+                                infer_benchmark_ms: 4,
+                                on_ac_power: true,
+                                has_neural: true,
+                                clipboard_sync_enabled: false,
+                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
+                            };
+                            let _ = write_envelope_frame(
+                                &mut send,
+                                &SyncEnvelope {
+                                    kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                    revision: 1,
+                                    body: serde_json::to_string(&pong).unwrap(),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                        } else if env.kind == SYNC_USERDATA_CHUNK_V3
+                            || env.kind == SYNC_USERDATA_DONE_V3
+                        {
+                            let _ = in_stream_tx.send(());
+                            // Intentionally hold stream open until client closes due to sensitive cutoff.
+                            let err = conn.closed().await;
+                            *close_reason_srv.lock().unwrap() = err.to_string();
+                            break;
+                        }
+                    }
+                }
+                server.close();
+            });
+        });
+
+        let server_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xB1; 16], &mob_id);
+        blob.trusted_peers
+            .push(make_relay_test_peer([0xB2; 16], "Stall-PC", &pc_id, false));
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
+            .unwrap();
+        assert!(session.wakeup_peer());
+        assert!(session.active_peer_info().is_some());
+
+        // Start sync on background thread (holds `self.p2p` mutex during BiDi stream I/O).
+        let session_bg = Arc::clone(&session);
+        let sync_thread = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = session_bg.sync_user_data_now();
+            (res, t0.elapsed())
+        });
+
+        // Wait until server confirms CRDT v3 BiDi stream is in-flight, then enter sensitive context!
+        in_stream_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server must receive in-flight sync stream");
+        session.set_sensitive_input_context(true);
+
+        let (sync_res, elapsed) = sync_thread.join().unwrap();
+        assert!(sync_res.is_err(), "in-flight sync must abort on sensitive context");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "in-flight sync must abort promptly instead of waiting 15s timeout (took {elapsed:?})"
+        );
+        assert!(
+            session.active_peer_info().is_none(),
+            "connection must be closed on sensitive context even when p2p mutex was contended"
+        );
+
+        // While `sensitive_active == true`, bypass entry points MUST physically cut off even with `Normal`!
+        assert!(!session.wakeup_peer_force());
+        assert!(
+            session
+                .prepare_remote_rank_request(
+                    InputFieldClass::Normal,
+                    1,
+                    1,
+                    "ma nong".to_owned(),
+                    String::new(),
+                    vec!["码农".to_owned(), "马农".to_owned()],
+                )
+                .unwrap()
+                .is_none()
+        );
+        let nw = session
+            .request_remote_next_word_rerank(
+                InputFieldClass::Normal,
+                1,
+                1,
+                "码农".to_owned(),
+                "码农".to_owned(),
+                vec!["输入法".to_owned(), "世界".to_owned()],
+                80,
+            )
+            .unwrap();
+        assert!(!nw.used_remote);
+        assert!(!nw.timed_out);
+        assert!(
+            session
+                .propose_lua_to_peer("Mob".to_owned(), "return candidates".to_owned())
+                .is_err()
+        );
+
+        drop(session);
+        srv_handle.join().unwrap();
+        let reason = close_reason.lock().unwrap().clone();
+        assert!(
+            reason.contains("idle"),
+            "contended sensitive cutoff must still close with neutral b\"idle\", got {reason:?}"
+        );
+    }
+
+    #[test]
+    fn wave4_update_local_network_interfaces_enforces_tun_and_filters_cgnat_and_virtual_bridges() {
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session.update_local_network_interfaces(vec![
+            LocalNetworkInterfaceFfi {
+                name: "wlan0".to_owned(),
+                is_vpn_or_tun: false,
+                ip_addrs: vec![
+                    "192.168.50.10".to_owned(),
+                    "169.254.9.9".to_owned(),
+                    "fe80::1".to_owned(),
+                    "240e:390::10".to_owned(),
+                ],
+            },
+            LocalNetworkInterfaceFfi {
+                name: "rmnet_data0".to_owned(),
+                is_vpn_or_tun: false,
+                ip_addrs: vec!["100.64.22.33".to_owned()],
+            },
+            LocalNetworkInterfaceFfi {
+                name: "tun0".to_owned(),
+                is_vpn_or_tun: true,
+                ip_addrs: vec![
+                    "100.100.22.33".to_owned(),
+                    "fd7a:115c:a1e0::33".to_owned(),
+                ],
+            },
+            LocalNetworkInterfaceFfi {
+                name: "docker0".to_owned(),
+                is_vpn_or_tun: false,
+                ip_addrs: vec!["172.17.0.1".to_owned()],
+            },
+        ]);
+        let filtered = session.local_filtered_ips.lock().unwrap().filtered.clone();
+        assert_eq!(filtered.lan_v4, vec![Ipv4Addr::new(192, 168, 50, 10)]);
+        assert_eq!(filtered.overlay_v4, vec![Ipv4Addr::new(100, 100, 22, 33)]);
+        assert_eq!(
+            filtered.overlay_v6,
+            vec!["fd7a:115c:a1e0::33".parse::<Ipv6Addr>().unwrap()]
+        );
+        assert_eq!(
+            filtered.global_v6,
+            vec!["240e:390::10".parse::<Ipv6Addr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn wave4_make_before_break_path_promote_drain_and_idle_background_15s_cutoff() {
+        use ime_p2p_quic::{
+            MAX_PATH_PROMOTE_ENVELOPE_BYTES, PATH_PROMOTE_ACK_KIND, PATH_PROMOTE_KIND, P2pServer,
+            PathPromoteAckV2,
+        };
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_pk = mob_id.public_key_array();
+        let pc_seed = *pc_id.seed();
+
+        let close_reasons = Arc::new(Mutex::new(Vec::<String>::new()));
+        let close_reasons_srv = Arc::clone(&close_reasons);
+        let promote_gens_seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let promote_gens_srv = Arc::clone(&promote_gens_seen);
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let server = P2pServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    TrustPolicy::PinnedPubkeys(vec![mob_pk]),
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                for _ in 0..2 {
+                    let Ok(Ok(Some(conn))) =
+                        tokio::time::timeout(Duration::from_secs(5), server.accept()).await
+                    else {
+                        break;
+                    };
+                    let reasons = Arc::clone(&close_reasons_srv);
+                    let gens = Arc::clone(&promote_gens_srv);
+                    tokio::spawn(async move {
+                        let conn_close = conn.clone();
+                        tokio::spawn(async move {
+                            let err = conn_close.closed().await;
+                            reasons.lock().unwrap().push(err.to_string());
+                        });
+                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            if let Ok(env) =
+                                read_envelope_frame(&mut recv, MAX_PATH_PROMOTE_ENVELOPE_BYTES)
+                                    .await
+                            {
+                                if env.kind == PATH_PROMOTE_KIND {
+                                    let req: PathPromoteV2 =
+                                        serde_json::from_str(&env.body).unwrap();
+                                    let (_, promote_gen) = req.parse_and_validate().unwrap();
+                                    gens.lock().unwrap().push(promote_gen);
+                                    let ack = PathPromoteAckV2 {
+                                        promote_generation: promote_gen,
+                                        accepted: true,
+                                    };
+                                    let _ = write_envelope_frame_with_limit(
+                                        &mut send,
+                                        &SyncEnvelope {
+                                            kind: PATH_PROMOTE_ACK_KIND.to_owned(),
+                                            revision: 2,
+                                            body: serde_json::to_string(&ack).unwrap(),
+                                        },
+                                        MAX_PATH_PROMOTE_ENVELOPE_BYTES,
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                }
+                            }
+                        }
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                server.close();
+            });
+        });
+
+        let server_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xC1; 16], &mob_id);
+        blob.trusted_peers
+            .push(make_relay_test_peer([0xC2; 16], "MBB-PC", &pc_id, false));
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
+            .unwrap();
+
+        // 1. Cold connect (`wakeup_peer`) automatically promotes (`gen = 1`); wait for server receipt.
+        assert!(session.wakeup_peer());
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_deadline {
+            if !promote_gens_seen.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(session.promote_active_connection());
+
+        // 2. Make-Before-Break swap to a second live connection (`gen = 3`), draining old with `b"path-upgraded"`.
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            let rt = st.rt_arc().unwrap();
+            let c4 = Arc::clone(&st.client_v4);
+            let fp = st.trusted_meta[0].0;
+            let new_conn = rt
+                .block_on(c4.connect_to_pinned(server_addr, &fp, TransportProfile::Lan))
+                .unwrap();
+            let new_cid = new_conn.stable_id() as u64;
+            let probed = ProbedCandidate {
+                conn: new_conn,
+                probe: ComputePeerProbe {
+                    device_id: [0xC2; 16],
+                    quic_rtt_ms: 2,
+                    infer_benchmark_ms: 4,
+                    on_ac_power: true,
+                    has_neural: true,
+                },
+                info: ActivePeerInfoFfi {
+                    device_id_hex: format_uuid(&[0xC2; 16]),
+                    device_name: "MBB-PC".to_owned(),
+                    channel: "LAN".to_owned(),
+                    is_lan: true,
+                    rtt_ms: 2,
+                    infer_benchmark_ms: 4,
+                    on_ac_power: true,
+                    has_neural: true,
+                    clipboard_sync_enabled: false,
+                },
+                peer_max_rank_candidate_chars: MAX_RANK_CANDIDATE_CHARS,
+                telemetry_probed: true,
+                relay: None,
+                telemetry: Arc::new(DialAttemptTelemetry::default()),
+                signal_base_url: None,
+                wire_mode: SdrWireMode::LegacyCnimeV2,
+                negotiated_profile: CryptoProfileId::Cnsa2Strict,
+                peer_fp48: Some(fp),
+                cutoff_guard: None,
+                subkey_fallback_triggered: false,
+            };
+            st.install_probed_winner_with_mbb(probed, true).unwrap();
+            assert_eq!(
+                st.orchestrator.active_primary().map(|p| p.0),
+                Some(new_cid),
+                "PathOrchestrator active_primary must advance in lockstep on MBB swap"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(session.active_peer_info().is_some());
+
+        // 3. Keyboard hidden (`IdleBackground`): immediately stops probes; after 15s closes with `b"idle"`.
+        session.notify_keyboard_hidden();
+        assert!(!session.tick_p2p_idle_cutoff(), "must not close before 15s");
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            // Advance virtual orchestrator origin by 16s to test 15s cutoff deterministically.
+            st.orchestrator_origin -= Duration::from_secs(16);
+        }
+        assert!(
+            session.tick_p2p_idle_cutoff(),
+            "IdleBackground >= 15s must close connection with neutral b\"idle\""
+        );
+        assert!(session.active_peer_info().is_none());
+
+        std::thread::sleep(Duration::from_millis(120));
+        drop(session);
+        srv_handle.join().unwrap();
+
+        let gens = promote_gens_seen.lock().unwrap().clone();
+        assert_eq!(gens, vec![1, 2, 3]);
+        let reasons = close_reasons.lock().unwrap().clone();
+        assert!(
+            reasons.iter().any(|r| r.contains("path-upgraded")),
+            "MBB draining old connection must close with b\"path-upgraded\", got {reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|r| r.contains("idle")),
+            "IdleBackground 15s cutoff must close with neutral b\"idle\", got {reasons:?}"
+        );
+    }
+
+    #[test]
+    fn wave4_p0_1_sensitive_cutoff_during_mbb_drain_immediately_closes_old_conn_with_idle() {
+        use ime_p2p_quic::{
+            MAX_PATH_PROMOTE_ENVELOPE_BYTES, PATH_PROMOTE_ACK_KIND, PATH_PROMOTE_KIND, P2pServer,
+            PathPromoteAckV2,
+        };
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_pk = mob_id.public_key_array();
+        let pc_seed = *pc_id.seed();
+
+        let close_events = Arc::new(Mutex::new(Vec::<(usize, String)>::new()));
+        let close_events_srv = Arc::clone(&close_events);
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let server = P2pServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    TrustPolicy::PinnedPubkeys(vec![mob_pk]),
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                for conn_idx in 0..2_usize {
+                    let Ok(Ok(Some(conn))) =
+                        tokio::time::timeout(Duration::from_secs(5), server.accept()).await
+                    else {
+                        break;
+                    };
+                    let events = Arc::clone(&close_events_srv);
+                    tokio::spawn(async move {
+                        let conn_close = conn.clone();
+                        tokio::spawn(async move {
+                            let err = conn_close.closed().await;
+                            events.lock().unwrap().push((conn_idx, err.to_string()));
+                        });
+                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            if let Ok(env) =
+                                read_envelope_frame(&mut recv, MAX_PATH_PROMOTE_ENVELOPE_BYTES)
+                                    .await
+                            {
+                                if env.kind == PATH_PROMOTE_KIND {
+                                    let req: PathPromoteV2 =
+                                        serde_json::from_str(&env.body).unwrap();
+                                    let (_, promote_gen) = req.parse_and_validate().unwrap();
+                                    let ack = PathPromoteAckV2 {
+                                        promote_generation: promote_gen,
+                                        accepted: true,
+                                    };
+                                    let _ = write_envelope_frame_with_limit(
+                                        &mut send,
+                                        &SyncEnvelope {
+                                            kind: PATH_PROMOTE_ACK_KIND.to_owned(),
+                                            revision: 2,
+                                            body: serde_json::to_string(&ack).unwrap(),
+                                        },
+                                        MAX_PATH_PROMOTE_ENVELOPE_BYTES,
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                }
+                            }
+                        }
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                server.close();
+            });
+        });
+
+        let server_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xD1; 16], &mob_id);
+        blob.trusted_peers
+            .push(make_relay_test_peer([0xD2; 16], "DRAIN-PC", &pc_id, false));
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
+            .unwrap();
+
+        assert!(session.wakeup_peer());
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Insert a pending datagram waiter so the MBB drain loop stays active inside the 15s window.
+        let _keep_rx = {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            st.datagram_waiters.lock().unwrap().insert(
+                999_u64,
+                DatagramWaiterEntry {
+                    expected_resp_kind: MessageKind::RankResponse,
+                    expected_req_kind: MessageKind::RankRequest,
+                    waiter_seq: 1,
+                    tx,
+                },
+            );
+
+            let rt = st.rt_arc().unwrap();
+            let c4 = Arc::clone(&st.client_v4);
+            let fp = st.trusted_meta[0].0;
+            let new_conn = rt
+                .block_on(c4.connect_to_pinned(server_addr, &fp, TransportProfile::Lan))
+                .unwrap();
+            let probed = ProbedCandidate {
+                conn: new_conn,
+                probe: ComputePeerProbe {
+                    device_id: [0xD2; 16],
+                    quic_rtt_ms: 2,
+                    infer_benchmark_ms: 4,
+                    on_ac_power: true,
+                    has_neural: true,
+                },
+                info: ActivePeerInfoFfi {
+                    device_id_hex: format_uuid(&[0xD2; 16]),
+                    device_name: "DRAIN-PC".to_owned(),
+                    channel: "LAN".to_owned(),
+                    is_lan: true,
+                    rtt_ms: 2,
+                    infer_benchmark_ms: 4,
+                    on_ac_power: true,
+                    has_neural: true,
+                    clipboard_sync_enabled: false,
+                },
+                peer_max_rank_candidate_chars: MAX_RANK_CANDIDATE_CHARS,
+                telemetry_probed: true,
+                relay: None,
+                telemetry: Arc::new(DialAttemptTelemetry::default()),
+                signal_base_url: None,
+                wire_mode: SdrWireMode::LegacyCnimeV2,
+                negotiated_profile: CryptoProfileId::Cnsa2Strict,
+                peer_fp48: Some(fp),
+                cutoff_guard: None,
+                subkey_fallback_triggered: false,
+            };
+            st.install_probed_winner_with_mbb(probed, true).unwrap();
+            assert_eq!(st.draining_conns.len(), 1);
+            rx
+        };
+
+        // Trigger SAFE-001 password cutoff while old conn is still draining!
+        session.set_sensitive_input_context(true);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if close_events.lock().unwrap().len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let events = close_events.lock().unwrap().clone();
+        assert_eq!(
+            events.len(),
+            2,
+            "BOTH active and draining connections must close immediately on SAFE-001, got {events:?}"
+        );
+        for (idx, reason) in &events {
+            assert!(
+                reason.contains("idle"),
+                "connection {idx} must close with neutral b\"idle\" under SAFE-001, got {reason:?}"
+            );
+        }
+        {
+            let slot = session.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            assert_eq!(st.orchestrator.lifecycle(), LifecycleMode::SuspendedSensitive);
+            assert!(st.draining_conns.is_empty());
+        }
+        drop(session);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn wave4_p1_1_notify_keyboard_shown_normal_never_clears_sensitive_active() {
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xE1; 16], &mob_id);
+        blob.trusted_peers
+            .push(make_relay_test_peer([0xE2; 16], "SENS-PC", &pc_id, false));
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), "127.0.0.1:41899".to_owned())
+            .unwrap();
+
+        // Simulate UI thread entering password field, then a stale background-executor
+        // `notify_keyboard_shown(Normal)` arriving out of order.
+        session.set_sensitive_input_context(true);
+        session.notify_keyboard_shown(InputFieldClass::Normal);
+
+        assert!(
+            session.sensitive_active.load(Ordering::Acquire),
+            "notify_keyboard_shown(Normal) must NEVER clear sensitive_active"
+        );
+        assert!(!session.wakeup_peer());
+        assert!(
+            session
+                .prepare_remote_rank_request(
+                    InputFieldClass::Normal,
+                    1,
+                    1,
+                    "ni".to_owned(),
+                    String::new(),
+                    vec!["你".to_owned()],
+                )
+                .unwrap()
+                .is_none(),
+            "remote rank must remain physically blocked while sensitive_active is true"
+        );
+        {
+            let slot = session.p2p.lock().unwrap();
+            assert_eq!(
+                slot.as_ref().unwrap().orchestrator.lifecycle(),
+                LifecycleMode::SuspendedSensitive
+            );
+        }
+
+        // Only explicit UI-thread `set_sensitive_input_context(false)` may re-enable.
+        session.set_sensitive_input_context(false);
+        assert!(!session.sensitive_active.load(Ordering::Acquire));
+        session.notify_keyboard_shown(InputFieldClass::Normal);
+        {
+            let slot = session.p2p.lock().unwrap();
+            assert_eq!(
+                slot.as_ref().unwrap().orchestrator.lifecycle(),
+                LifecycleMode::Active
+            );
+        }
+    }
+
+    #[test]
+    fn wave4_p1_2_mbb_promote_rejected_preserves_old_primary_and_sync_in_flight_delays_idle_close() {
+        use ime_p2p_quic::{
+            MAX_PATH_PROMOTE_ENVELOPE_BYTES, PATH_PROMOTE_ACK_KIND, PATH_PROMOTE_KIND, P2pServer,
+            PathPromoteAckV2,
+        };
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_pk = mob_id.public_key_array();
+        let pc_seed = *pc_id.seed();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let server = P2pServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    TrustPolicy::PinnedPubkeys(vec![mob_pk]),
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                for conn_idx in 0..2_usize {
+                    let Ok(Ok(Some(conn))) =
+                        tokio::time::timeout(Duration::from_secs(5), server.accept()).await
+                    else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            if let Ok(env) =
+                                read_envelope_frame(&mut recv, MAX_PATH_PROMOTE_ENVELOPE_BYTES)
+                                    .await
+                            {
+                                if env.kind == PATH_PROMOTE_KIND {
+                                    let req: PathPromoteV2 =
+                                        serde_json::from_str(&env.body).unwrap();
+                                    let (_, promote_gen) = req.parse_and_validate().unwrap();
+                                    // Accept conn 0 (initial primary), REJECT conn 1 (MBB swap)!
+                                    let ack = PathPromoteAckV2 {
+                                        promote_generation: promote_gen,
+                                        accepted: conn_idx == 0,
+                                    };
+                                    let _ = write_envelope_frame_with_limit(
+                                        &mut send,
+                                        &SyncEnvelope {
+                                            kind: PATH_PROMOTE_ACK_KIND.to_owned(),
+                                            revision: 2,
+                                            body: serde_json::to_string(&ack).unwrap(),
+                                        },
+                                        MAX_PATH_PROMOTE_ENVELOPE_BYTES,
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                }
+                            }
+                        }
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                server.close();
+            });
+        });
+
+        let server_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xF1; 16], &mob_id);
+        blob.trusted_peers
+            .push(make_relay_test_peer([0xF2; 16], "REJECT-PC", &pc_id, false));
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
+            .unwrap();
+
+        assert!(session.wakeup_peer());
+        std::thread::sleep(Duration::from_millis(40));
+
+        let orig_cid = {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            let orig_cid = st.conn.as_ref().unwrap().stable_id() as u64;
+            let rt = st.rt_arc().unwrap();
+            let c4 = Arc::clone(&st.client_v4);
+            let fp = st.trusted_meta[0].0;
+            let cand_conn = rt
+                .block_on(c4.connect_to_pinned(server_addr, &fp, TransportProfile::Lan))
+                .unwrap();
+            let cand_conn_check = cand_conn.clone();
+            let probed = ProbedCandidate {
+                conn: cand_conn,
+                probe: ComputePeerProbe {
+                    device_id: [0xF2; 16],
+                    quic_rtt_ms: 1,
+                    infer_benchmark_ms: 4,
+                    on_ac_power: true,
+                    has_neural: true,
+                },
+                info: ActivePeerInfoFfi {
+                    device_id_hex: format_uuid(&[0xF2; 16]),
+                    device_name: "REJECT-PC".to_owned(),
+                    channel: "LAN".to_owned(),
+                    is_lan: true,
+                    rtt_ms: 1,
+                    infer_benchmark_ms: 4,
+                    on_ac_power: true,
+                    has_neural: true,
+                    clipboard_sync_enabled: false,
+                },
+                peer_max_rank_candidate_chars: MAX_RANK_CANDIDATE_CHARS,
+                telemetry_probed: true,
+                relay: None,
+                telemetry: Arc::new(DialAttemptTelemetry::default()),
+                signal_base_url: None,
+                wire_mode: SdrWireMode::LegacyCnimeV2,
+                negotiated_profile: CryptoProfileId::Cnsa2Strict,
+                peer_fp48: Some(fp),
+                cutoff_guard: None,
+                subkey_fallback_triggered: false,
+            };
+            let res = st.install_probed_winner_with_mbb(probed, true);
+            assert!(res.is_err(), "rejected path.promote.v2 must fail MBB swap");
+            assert!(
+                cand_conn_check.close_reason().is_some(),
+                "rejected candidate connection must be closed immediately"
+            );
+            assert_eq!(
+                st.conn.as_ref().map(|c| c.stable_id() as u64),
+                Some(orig_cid),
+                "healthy old primary must remain intact after rejected promote"
+            );
+            assert!(
+                st.conn.as_ref().unwrap().close_reason().is_none(),
+                "healthy old primary must stay open"
+            );
+            assert_eq!(
+                st.orchestrator.active_primary().map(|p| p.0),
+                Some(orig_cid)
+            );
+            orig_cid
+        };
+
+        // Verify `SyncInFlightChanged { in_flight: true }` protects primary across 15s idle window.
+        session.notify_keyboard_hidden();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            let now = st.orchestrator_now_ms();
+            st.orchestrator
+                .handle_input(now, PathInput::SyncInFlightChanged { in_flight: true });
+            let _ = st.orchestrator.drain_outputs();
+            st.orchestrator_origin -= Duration::from_secs(16);
+        }
+        assert!(
+            !session.tick_p2p_idle_cutoff(),
+            "active CRDT sync must defer 15s IdleBackground close"
+        );
+        let closed_after_sync = {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            assert_eq!(
+                st.conn.as_ref().map(|c| c.stable_id() as u64),
+                Some(orig_cid)
+            );
+            let now = st.orchestrator_now_ms();
+            st.orchestrator
+                .handle_input(now, PathInput::SyncInFlightChanged { in_flight: false });
+            let outputs = st.orchestrator.drain_outputs();
+            st.apply_orchestrator_close_outputs(outputs)
+        };
+        assert!(
+            closed_after_sync,
+            "once sync completes past 15s idle, SyncInFlightChanged(false) must immediately close with neutral b\"idle\""
+        );
+        assert!(session.active_peer_info().is_none());
+        drop(session);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn wave4_p1_4_tun_and_dial_filter_skips_peer_overlay_on_cellular_cgnat_and_allows_with_vpn_tun() {
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let make_target = || DialTarget {
+            device_id: Some([0xA1; 16]),
+            relay_target: None,
+            signal_base_url: None,
+            peer_nat_type: NatType::Cone,
+            fallback_name: "OV-PC".to_owned(),
+            lan_addrs: vec![
+                "192.168.1.50:41890".parse().unwrap(),
+                "100.100.88.9:41890".parse().unwrap(),
+            ],
+            ipv6_addrs: vec![
+                "[240e:390::50]:41890".parse().unwrap(),
+                "[fd7a:115c:a1e0::50]:41890".parse().unwrap(),
+            ],
+            stun_v4: None,
+            fallback_infer_ms: 5,
+            fallback_on_ac: true,
+            has_cloud_telemetry: true,
+            needs_sync_probe: false,
+        };
+
+        // Case 1: Cellular CGNAT (`rmnet_data0`, `is_vpn_or_tun = false`) -> MUST strip peer Overlay!
+        session.update_local_network_interfaces(vec![LocalNetworkInterfaceFfi {
+            name: "rmnet_data0".to_owned(),
+            is_vpn_or_tun: false,
+            ip_addrs: vec!["100.64.22.33".to_owned(), "240e:390::10".to_owned()],
+        }]);
+        let snap_cell = session.local_filtered_ips.lock().unwrap().clone();
+        assert!(snap_cell.reported);
+        assert!(snap_cell.filtered.overlay_v4.is_empty());
+        assert!(snap_cell.filtered.overlay_v6.is_empty());
+        let mut t_cell = make_target();
+        filter_dial_target_by_local_nic(&mut t_cell, &snap_cell);
+        assert_eq!(
+            t_cell.lan_addrs,
+            vec!["192.168.1.50:41890".parse::<SocketAddr>().unwrap()],
+            "cellular CGNAT without TUN must drop peer 100.64/10 overlay address"
+        );
+        assert_eq!(
+            t_cell.ipv6_addrs,
+            vec!["[240e:390::50]:41890".parse::<SocketAddr>().unwrap()],
+            "cellular without TUN must drop peer fd7a:115c:a1e0::/48 overlay address"
+        );
+        assert!(!is_confirmed_overlay_channel(
+            IpAddr::V4(Ipv4Addr::new(100, 100, 88, 9)),
+            false,
+            false,
+        ));
+        let (punch_lan_cell, punch_v6_cell) =
+            collect_local_punch_addrs(41890, Some(41890), &snap_cell);
+        assert!(
+            punch_lan_cell.is_empty(),
+            "cellular CGNAT must not leak 100.64/10 as local LAN punch candidate"
+        );
+        assert_eq!(punch_v6_cell, vec!["[240e:390::10]:41890".to_owned()]);
+
+        // Case 2: Active TUN VPN (`tun0`, `is_vpn_or_tun = true`) -> retains peer Overlay & classifies OVERLAY!
+        session.update_local_network_interfaces(vec![
+            LocalNetworkInterfaceFfi {
+                name: "wlan0".to_owned(),
+                is_vpn_or_tun: false,
+                ip_addrs: vec!["192.168.1.20".to_owned()],
+            },
+            LocalNetworkInterfaceFfi {
+                name: "tun0".to_owned(),
+                is_vpn_or_tun: true,
+                ip_addrs: vec![
+                    "100.100.22.33".to_owned(),
+                    "fd7a:115c:a1e0::33".to_owned(),
+                ],
+            },
+        ]);
+        let snap_tun = session.local_filtered_ips.lock().unwrap().clone();
+        let mut t_tun = make_target();
+        filter_dial_target_by_local_nic(&mut t_tun, &snap_tun);
+        assert_eq!(t_tun.lan_addrs.len(), 2);
+        assert_eq!(t_tun.ipv6_addrs.len(), 2);
+        assert!(is_confirmed_overlay_channel(
+            IpAddr::V4(Ipv4Addr::new(100, 100, 88, 9)),
+            !snap_tun.filtered.overlay_v4.is_empty(),
+            !snap_tun.filtered.overlay_v6.is_empty(),
+        ));
+        assert!(is_confirmed_overlay_channel(
+            IpAddr::V6("fd7a:115c:a1e0::50".parse().unwrap()),
+            !snap_tun.filtered.overlay_v4.is_empty(),
+            !snap_tun.filtered.overlay_v6.is_empty(),
+        ));
+    }
+
+    #[test]
+    fn wave5_mobile_tier35_udp_relay_cnsa2_quic_and_safe001_password_cutoff() {
+        use ime_p2p_quic::{
+            CNUR_BIND_CONFIRM_BYTES, CNUR_BIND_FLAG_PEER_BOUND, CNUR_DATA_HEADER_BYTES,
+            CNUR_MAGIC, CNUR_MAX_WIRE_BYTES, CNUR_TYPE_BIND_CONFIRM, CNUR_TYPE_BIND_REQ,
+            CNUR_TYPE_DATA, CNUR_VERSION, P2pServer, compute_cnur_cookie24,
+            decode_and_verify_bind_confirm, decode_bind_req, encode_b64url, encode_bind_ack,
+            encode_bind_challenge,
+        };
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_uuid = [0x61_u8; 16];
+        let pc_uuid = [0x62_u8; 16];
+        let token_pc = [0x71_u8; 16];
+        let key_pc = [0x81_u8; 32];
+        let token_mob = [0x72_u8; 16];
+        let key_mob = [0x82_u8; 32];
+
+        // 1. Spawn mock CNUR v2 UDP relay + PC callee on a background Tokio thread.
+        let (udp_addr_tx, udp_addr_rx) = std::sync::mpsc::channel();
+        let close_reason_pc = Arc::new(Mutex::new(Vec::<String>::new()));
+        let close_reason_pc_srv = Arc::clone(&close_reason_pc);
+        let mob_pk = mob_id.public_key_array();
+        let pc_seed = *pc_id.seed();
+        let stop_bg = Arc::new(AtomicBool::new(false));
+        let stop_bg_srv = Arc::clone(&stop_bg);
+
+        let bg_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let relay_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let relay_addr = relay_sock.local_addr().unwrap();
+                udp_addr_tx.send(relay_addr).unwrap();
+
+                let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+                let relay_task = tokio::spawn(async move {
+                    let cookie_key = [0x55_u8; 32];
+                    let bucket = 1_767_000_000_u64 / 30;
+                    let mut bound_pc: Option<SocketAddr> = None;
+                    let mut seq_pc = 0_u64;
+                    let mut bound_mob: Option<SocketAddr> = None;
+                    let mut seq_mob = 0_u64;
+                    let mut buf = [0_u8; 2048];
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => if *stop_rx.borrow() { break; },
+                            recv = relay_sock.recv_from(&mut buf) => {
+                                let Ok((n, from)) = recv else { continue; };
+                                let pkt = &buf[..n];
+                                if n < 6 || &pkt[0..4] != CNUR_MAGIC || pkt[4] != CNUR_VERSION { continue; }
+                                match pkt[5] {
+                                    CNUR_TYPE_BIND_REQ => {
+                                        let Ok(req) = decode_bind_req(pkt) else { continue; };
+                                        let cookie = compute_cnur_cookie24(
+                                            &cookie_key, from, &req.session_token, &req.client_nonce, req.rebind_seq, bucket,
+                                        );
+                                        let ch = encode_bind_challenge(&req.session_token, &req.client_nonce, &cookie);
+                                        let _ = relay_sock.send_to(&ch, from).await;
+                                    }
+                                    CNUR_TYPE_BIND_CONFIRM => {
+                                        if n != CNUR_BIND_CONFIRM_BYTES { continue; }
+                                        let tok: [u8; 16] = pkt[6..22].try_into().unwrap();
+                                        let is_pc = tok == token_pc;
+                                        let rkey = if is_pc { key_pc } else if tok == token_mob { key_mob } else { continue; };
+                                        let Ok(conf) = decode_and_verify_bind_confirm(pkt, &rkey) else { continue; };
+                                        let was_both = bound_pc.is_some() && bound_mob.is_some();
+                                        if is_pc {
+                                            if conf.rebind_seq <= seq_pc { continue; }
+                                            seq_pc = conf.rebind_seq;
+                                            bound_pc = Some(from);
+                                        } else {
+                                            if conf.rebind_seq <= seq_mob { continue; }
+                                            seq_mob = conf.rebind_seq;
+                                            bound_mob = Some(from);
+                                        }
+                                        let now_both = bound_pc.is_some() && bound_mob.is_some();
+                                        let flags = if now_both { CNUR_BIND_FLAG_PEER_BOUND } else { 0 };
+                                        let ack = encode_bind_ack(&tok, &rkey, conf.rebind_seq, flags).unwrap();
+                                        let _ = relay_sock.send_to(&ack, from).await;
+                                        if !was_both && now_both {
+                                            if is_pc {
+                                                if let Some(m_addr) = bound_mob {
+                                                    let p_ack = encode_bind_ack(&token_mob, &key_mob, seq_mob, CNUR_BIND_FLAG_PEER_BOUND).unwrap();
+                                                    let _ = relay_sock.send_to(&p_ack, m_addr).await;
+                                                }
+                                            } else if let Some(p_addr) = bound_pc {
+                                                let p_ack = encode_bind_ack(&token_pc, &key_pc, seq_pc, CNUR_BIND_FLAG_PEER_BOUND).unwrap();
+                                                let _ = relay_sock.send_to(&p_ack, p_addr).await;
+                                            }
+                                        }
+                                    }
+                                    CNUR_TYPE_DATA => {
+                                        if n <= CNUR_DATA_HEADER_BYTES || n > CNUR_MAX_WIRE_BYTES { continue; }
+                                        let tok: [u8; 16] = pkt[6..22].try_into().unwrap();
+                                        let fwd = if tok == token_pc && bound_pc == Some(from) {
+                                            bound_mob.map(|d| (d, token_mob))
+                                        } else if tok == token_mob && bound_mob == Some(from) {
+                                            bound_pc.map(|d| (d, token_pc))
+                                        } else {
+                                            None
+                                        };
+                                        if let Some((dst, ptok)) = fwd {
+                                            let mut out = pkt.to_vec();
+                                            out[6..22].copy_from_slice(&ptok);
+                                            let _ = relay_sock.send_to(&out, dst).await;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                });
+
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let server = P2pServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    TrustPolicy::PinnedPubkeys(vec![mob_pk]),
+                )
+                .unwrap();
+                let (_pc_cancel_tx, pc_cancel_rx) = tokio::sync::watch::channel(false);
+                let pc_creds = CnurSessionCredentials::from_b64url(
+                    relay_addr,
+                    &encode_b64url(&token_pc),
+                    &encode_b64url(&key_pc),
+                    1232,
+                    60,
+                )
+                .unwrap();
+                let pc_udp = CnurUdpRelayClient::bind_and_wait_peer(
+                    pc_creds,
+                    false,
+                    Duration::from_secs(3),
+                    pc_cancel_rx.clone(),
+                )
+                .await
+                .unwrap();
+                let pc_slot = server.stun_mux().allocate_relay_slot().unwrap();
+                let pc_bridge = spawn_udp_relay_bridge(
+                    server.stun_mux().clone(),
+                    pc_slot,
+                    pc_udp,
+                    pc_cancel_rx,
+                );
+
+                if let Ok(Ok(Some(conn))) =
+                    tokio::time::timeout(Duration::from_secs(5), server.accept()).await
+                {
+                    let err = conn.closed().await;
+                    close_reason_pc_srv.lock().unwrap().push(err.to_string());
+                }
+                while !stop_bg_srv.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                pc_bridge.abort();
+                let _ = stop_tx.send(true);
+                let _ = relay_task.await;
+                server.close();
+            });
+        });
+
+        let udp_relay_addr = udp_addr_rx.recv().unwrap();
+
+        // 2. Spawn mock HTTP cloud relay control plane serving `/api/v1/ime/relay/open` for `"transport": "udp"`.
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let seen_transports = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_transports_srv = Arc::clone(&seen_transports);
+        let udp_addr_str = udp_relay_addr.to_string();
+        let tok_mob_b64 = encode_b64url(&token_mob);
+        let key_mob_b64 = encode_b64url(&key_mob);
+        let http_handle = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = http_listener.accept() {
+                let mut buf = [0_u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                if req_text.contains("\"transport\":\"udp\"") {
+                    seen_transports_srv.lock().unwrap().push("udp".to_owned());
+                }
+                let body = format!(
+                    r#"{{"protocol_version":2,"transport":"udp","session_id":"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC","relay_id":"jp-udp-1","ws_path":"","expires_in_s":30,"max_frame_bytes":1232,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800,"udp_addr":"{udp_addr_str}","udp_session_token_b64":"{tok_mob_b64}","udp_binding_key_b64":"{key_mob_b64}","udp_max_payload_bytes":1232,"udp_idle_timeout_s":60}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let sig_url = format!("http://{http_addr}");
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = sig_url.clone();
+        blob.passport = Some("v2.testkid.payload.sig".to_owned());
+        blob.passport_expires_at_unix = 4_102_444_800;
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "UDP-Relay-PC", &pc_id, false));
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.relay_map = Some(VerifiedRelayMap {
+                map_seq: 1,
+                generated_at: 1_767_000_000,
+                nodes: vec![ime_p2p_quic::RelayMapNode {
+                    id: "jp-udp-1".to_owned(),
+                    region: "jp".to_owned(),
+                    signal_base_url: sig_url.clone(),
+                    relay_ws_base_url: format!("ws://{http_addr}"),
+                    stun_addrs: vec!["127.0.0.1:3478".to_owned()],
+                    udp_relay_addr: udp_relay_addr.to_string(),
+                    priority: 10,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                }],
+                raw_sha384: [0_u8; SHA384_BYTES],
+                content_sha384: [0_u8; SHA384_BYTES],
+            });
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![MergedCloudPeer {
+                    device_id: pc_uuid,
+                    device_name: "UDP-Relay-PC".to_owned(),
+                    can_serve_compute: true,
+                    online: true,
+                    lan_addrs: Vec::new(),
+                    ipv6_addrs: Vec::new(),
+                    stun_ipv4: None,
+                    nat_type: NatType::Symmetric,
+                    infer_benchmark_ms: 4,
+                    on_ac_power: true,
+                    signal_base_url: sig_url,
+                }],
+            ));
+        }
+
+        // 3. Connect via Tier-3.5 UDP Relay (`"UDP_RELAY"`).
+        assert!(session.wakeup_peer());
+        let info = session.active_peer_info().expect("must connect via UDP_RELAY");
+        assert_eq!(info.channel, "UDP_RELAY");
+        assert!(!info.is_lan);
+        assert_eq!(*seen_transports.lock().unwrap(), vec!["udp".to_owned()]);
+
+        // 4. SAFE-001 password cutoff immediately tears down UDP_RELAY, reclaims virtual slot
+        //    (dropping + zeroizing CnurBindingKey), and enters SuspendedSensitive with zero traffic!
+        session.set_sensitive_input_context(true);
+        assert!(session.active_peer_info().is_none());
+        {
+            let slot = session.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            assert_eq!(st.client_v4.stun_mux().active_relay_slots(), 0);
+            assert_eq!(st.orchestrator.lifecycle(), LifecycleMode::SuspendedSensitive);
+        }
+        assert!(!session.wakeup_peer());
+
+        stop_bg.store(true, Ordering::Release);
+        drop(session);
+        http_handle.join().unwrap();
+        bg_handle.join().unwrap();
+        let _ = close_reason_pc;
+    }
+
+    #[test]
+    fn wave5_mobile_udp_relay_1200ms_block_and_503_disabled_fallback_to_tier4_wss() {
+        use ime_p2p_quic::encode_b64url;
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, UdpSocket};
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_uuid = [0x91_u8; 16];
+        let pc_uuid = [0x92_u8; 16];
+
+        // Bind a black-hole UDP socket that NEVER replies (simulating corporate firewall blocking :3478).
+        let blackhole_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blackhole_addr = blackhole_udp.local_addr().unwrap();
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let requests_srv = Arc::clone(&requests);
+        let bh_str = blackhole_addr.to_string();
+        let tok_b64 = encode_b64url(&[0x31_u8; 16]);
+        let key_b64 = encode_b64url(&[0x41_u8; 32]);
+
+        let http_handle = std::thread::spawn(move || {
+            for idx in 0..4_usize {
+                let Ok((mut s, _)) = http_listener.accept() else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let transport = if text.contains("\"transport\":\"udp\"") {
+                    "udp"
+                } else if text.contains("\"transport\":\"wss\"") {
+                    "wss"
+                } else {
+                    "unknown"
+                };
+                requests_srv.lock().unwrap().push(transport.to_owned());
+
+                let (status, body) = match idx {
+                    0 => (
+                        "200 OK",
+                        format!(
+                            r#"{{"protocol_version":2,"transport":"udp","session_id":"DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD","relay_id":"jp-fb-1","ws_path":"","expires_in_s":30,"max_frame_bytes":1232,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800,"udp_addr":"{bh_str}","udp_session_token_b64":"{tok_b64}","udp_binding_key_b64":"{key_b64}","udp_max_payload_bytes":1232,"udp_idle_timeout_s":60}}"#
+                        ),
+                    ),
+                    2 => (
+                        "503 Service Unavailable",
+                        r#"{"error":"udp_relay_disabled","message":"disabled"}"#.to_owned(),
+                    ),
+                    _ => (
+                        "503 Service Unavailable",
+                        r#"{"error":"relay_unavailable","message":"stop-test"}"#.to_owned(),
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let sig_url = format!("http://{http_addr}");
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = sig_url.clone();
+        blob.passport = Some("v2.testkid.payload.sig".to_owned());
+        blob.passport_expires_at_unix = 4_102_444_800;
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "FB-PC", &pc_id, false));
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+
+        let seed_cloud = |session: &MobileImeSession| {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.relay_map = Some(VerifiedRelayMap {
+                map_seq: 1,
+                generated_at: 1_767_000_000,
+                nodes: vec![ime_p2p_quic::RelayMapNode {
+                    id: "jp-fb-1".to_owned(),
+                    region: "jp".to_owned(),
+                    signal_base_url: sig_url.clone(),
+                    relay_ws_base_url: format!("ws://{http_addr}"),
+                    stun_addrs: vec!["127.0.0.1:3478".to_owned()],
+                    udp_relay_addr: blackhole_addr.to_string(),
+                    priority: 10,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                }],
+                raw_sha384: [0_u8; SHA384_BYTES],
+                content_sha384: [0_u8; SHA384_BYTES],
+            });
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![MergedCloudPeer {
+                    device_id: pc_uuid,
+                    device_name: "FB-PC".to_owned(),
+                    can_serve_compute: true,
+                    online: true,
+                    lan_addrs: Vec::new(),
+                    ipv6_addrs: Vec::new(),
+                    stun_ipv4: None,
+                    nat_type: NatType::Symmetric,
+                    infer_benchmark_ms: 4,
+                    on_ac_power: true,
+                    signal_base_url: sig_url.clone(),
+                }],
+            ));
+        };
+
+        // Case A: Blackholed UDP -> times out at ~1200ms -> flips `udp_relay_blocked = true` -> immediately tries `"wss"`!
+        seed_cloud(&session);
+        let t0 = Instant::now();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            assert!(slot.as_mut().unwrap().elect_and_connect(true).is_err());
+        }
+        let elapsed_a = t0.elapsed();
+        assert!(
+            elapsed_a >= Duration::from_millis(1_100) && elapsed_a < Duration::from_secs(4),
+            "1200ms UDP block fallback took unexpected duration {elapsed_a:?}"
+        );
+        {
+            let slot = session.p2p.lock().unwrap();
+            assert!(
+                slot.as_ref().unwrap().udp_relay_blocked,
+                "1200ms UDP block must cache udp_relay_blocked until network change"
+            );
+        }
+
+        // Case B: `notify_network_changed()` resets `udp_relay_blocked = false`; `503 udp_relay_disabled`
+        // immediately falls back to explicit `"wss"` with zero 1200ms wait!
+        session.notify_network_changed();
+        {
+            let slot = session.p2p.lock().unwrap();
+            assert!(!slot.as_ref().unwrap().udp_relay_blocked);
+        }
+        seed_cloud(&session);
+        let t1 = Instant::now();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            assert!(slot.as_mut().unwrap().elect_and_connect(true).is_err());
+        }
+        let elapsed_b = t1.elapsed();
+        assert!(
+            elapsed_b < Duration::from_millis(800),
+            "503 udp_relay_disabled must fall back to WSS immediately without 1200ms wait, took {elapsed_b:?}"
+        );
+
+        drop(blackhole_udp);
+        drop(session);
+        http_handle.join().unwrap();
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                "udp".to_owned(),
+                "wss".to_owned(),
+                "udp".to_owned(),
+                "wss".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_hybrid_fallback_when_host_loses_subkey_binding_or_rolls_back_to_v2() {
+        use ime_p2p_quic::{P2pMultiProfileServer, P2pServer, UnifiedTrustState};
+
+        // Part 1: Real `P2pMultiProfileServer` with `UnifiedTrustState` (`minisdr-ime/1-hyb768`
+        // enabled), where mobile's `ed25519_pubkey` binding was lost on host -> mobile dials
+        // `HybridBalanced`, gets REAL post-handshake TLS alert (`ConnectionClosed(0x0130)`),
+        // triggers `is_hybrid_subkey_rejection_error`, clears cached `ed25519_pubkey`, evicts
+        // session ticket, reconnects upward via `Cnsa2Strict` on the SAME `ML-DSA-87` fingerprint,
+        // and transparently resends the optimistic in-flight first-keystroke `RankRequest`!
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_seed = *pc_id.seed();
+        let mob_pk = mob_id.public_key_array();
+        let mob_fp = mob_id.fingerprint_sha384();
+        let pc_fp = pc_id.fingerprint_sha384();
+        let pc_ed: [u8; 32] = pc_id
+            .as_sdr_identity()
+            .ed25519_public_key_bytes()
+            .try_into()
+            .unwrap();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let accepted_profiles = Arc::new(Mutex::new(Vec::<CryptoProfileId>::new()));
+        let accepted_profiles_srv = Arc::clone(&accepted_profiles);
+
+        let srv_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                // REAL `UnifiedTrustState`: mobile ML-DSA-87 is pinned, but mobile's Ed25519
+                // subkey binding is ABSENT (simulating host lost subkey binding)!
+                let ut = Arc::new(Mutex::new(UnifiedTrustState::default()));
+                ut.lock().unwrap().pair_or_repin_peer(mob_pk);
+
+                let server = P2pMultiProfileServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    Arc::clone(&ut),
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+
+                let deadline = Instant::now() + Duration::from_secs(6);
+                while Instant::now() < deadline {
+                    let Ok(Ok(Some(peer))) = tokio::time::timeout(
+                        Duration::from_millis(200),
+                        server.accept_multi_profile(),
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    accepted_profiles_srv
+                        .lock()
+                        .unwrap()
+                        .push(peer.negotiated_profile);
+                    let conn = peer.conn;
+                    let wm = peer.wire_mode;
+                    let pc_seed_inner = pc_seed;
+                    tokio::spawn(async move {
+                        let conn_dg = conn.clone();
+                        tokio::spawn(async move {
+                            while let Ok(raw) = conn_dg.read_datagram().await {
+                                if wm == SdrWireMode::SdrNativeV1 {
+                                    if let Ok((_, _, frame)) = decode_ime_burst_wire(&raw) {
+                                        if frame.header.kind == MessageKind::RankRequest {
+                                            if let Ok(req) =
+                                                RankRequestPayload::decode(&frame.payload)
+                                            {
+                                                let scores: Vec<ime_ipc_protocol::RankScorePayload> =
+                                                    req.candidates
+                                                        .iter()
+                                                        .enumerate()
+                                                        .map(|(i, c)| {
+                                                            ime_ipc_protocol::RankScorePayload {
+                                                                stable_id: c.stable_id,
+                                                                score: if i == 1 { 10.0 } else { 1.0 },
+                                                            }
+                                                        })
+                                                        .collect();
+                                                let resp = RankResponsePayload {
+                                                    context_epoch: req.context_epoch,
+                                                    pool_revision: req.pool_revision,
+                                                    model_id: "cnime-host-pqc".to_owned(),
+                                                    model_version: "1".to_owned(),
+                                                    inference_us: 200,
+                                                    scores,
+                                                };
+                                                let rf = Frame::new_p2p_v2(
+                                                    MessageKind::RankResponse,
+                                                    resp.encode().unwrap(),
+                                                    frame.header.session_nonce,
+                                                    frame.header.request_id,
+                                                    frame.header.context_id,
+                                                    frame.header.generation,
+                                                )
+                                                .unwrap();
+                                                let msg = encode_ime_burst_message(
+                                                    ImeBurstInnerHeaderV1 {
+                                                        boot_epoch_id: 0,
+                                                        sender_mono_us: 1,
+                                                    },
+                                                    &rf.encode_p2p_v2().unwrap(),
+                                                )
+                                                .unwrap();
+                                                let mut tx = SmallBurstFecSender::new(0);
+                                                if let Ok((pkts, _)) = tx.encode_burst(
+                                                    ChannelKind::ImeBurstDatagram,
+                                                    ime_p2p_quic::FecTier::Off,
+                                                    1120,
+                                                    &[msg],
+                                                ) {
+                                                    for p in pkts {
+                                                        let _ = conn_dg.send_datagram(p);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            let mut pr = false;
+                            let Ok(env) =
+                                read_client_envelope(&mut recv, wm, &mut pr, MAX_PAIRING_ENVELOPE_BYTES)
+                                    .await
+                            else {
+                                break;
+                            };
+                            let mut ps = false;
+                            match env.kind.as_str() {
+                                PROBE_PING_KIND => {
+                                    let ping: ProbePingV1 =
+                                        serde_json::from_str(&env.body).unwrap();
+                                    let pong = ProbePongV1 {
+                                        client_ts_us: ping.client_ts_us,
+                                        device_name: "Fallback-PC".to_owned(),
+                                        infer_benchmark_ms: 3,
+                                        on_ac_power: true,
+                                        has_neural: true,
+                                        clipboard_sync_enabled: false,
+                                        max_rank_candidate_chars: Some(
+                                            MAX_RANK_CANDIDATE_CHARS as u8,
+                                        ),
+                                    };
+                                    let _ = write_client_envelope(
+                                        &mut send,
+                                        wm,
+                                        ChannelKind::ControlBiStream,
+                                        &mut ps,
+                                        &SyncEnvelope {
+                                            kind: PROBE_PONG_KIND.to_owned(),
+                                            revision: 1,
+                                            body: serde_json::to_string(&pong).unwrap(),
+                                        },
+                                        MAX_PROBE_ENVELOPE_BYTES,
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                }
+                                SUBKEY_BIND_REQ_KIND => {
+                                    let id = MlDsa87Identity::from_seed(pc_seed_inner).unwrap();
+                                    let hp = id
+                                        .as_sdr_identity()
+                                        .build_ed25519_binding_proof()
+                                        .unwrap();
+                                    let ack = ImeSubkeyBindWireV1::from_proof(
+                                        &hp,
+                                        local_sdr_capabilities(),
+                                    );
+                                    let _ = write_client_envelope(
+                                        &mut send,
+                                        wm,
+                                        ChannelKind::ControlBiStream,
+                                        &mut ps,
+                                        &SyncEnvelope {
+                                            kind: SUBKEY_BIND_ACK_KIND.to_owned(),
+                                            revision: 1,
+                                            body: serde_json::to_string(&ack).unwrap(),
+                                        },
+                                        MAX_PAIRING_ENVELOPE_BYTES,
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                }
+                                _ => {
+                                    let _ = send.finish();
+                                }
+                            }
+                        }
+                    });
+                }
+                server.close();
+            });
+        });
+
+        let srv_addr = addr_rx.recv().unwrap();
+        let mut mob_blob = DeviceCredentialsBlob::new_unlinked([0xA1; 16], &mob_id);
+        mob_blob.trusted_peers.push(TrustedPeer {
+            device_id: [0xA2; 16],
+            device_name: "Fallback-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: pc_fp.to_vec(),
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            // Mobile believes PC has its Ed25519 subkey bound -> attempts HybridBalanced first!
+            ed25519_pubkey: Some(pc_ed),
+            peer_caps: vec![CAP_MINISDR_IME_V1.to_owned()],
+            force_cnsa2_strict: false,
+        });
+        let mob_creds_json = mob_blob.to_json_bytes().unwrap();
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(mob_creds_json.clone(), srv_addr.to_string())
+            .unwrap();
+        assert!(session.wakeup_peer());
+
+        // Optimistic first-keystroke RankRequest: if initial HybridBalanced connection receives
+        // real post-handshake `ConnectionClosed(0x0130 unknown_ca)` during probe or first rank,
+        // mobile MUST automatically clear cached subkey, fall back upward to `Cnsa2Strict` on the
+        // same ML-DSA-87 fingerprint, and succeed on the rerank!
+        let fused = session
+            .request_remote_rerank(
+                InputFieldClass::Normal,
+                1,
+                1,
+                "nihao".to_owned(),
+                String::new(),
+                vec!["拟好".to_owned(), "你好".to_owned()],
+                120,
+            )
+            .unwrap();
+        assert!(
+            fused.used_remote,
+            "upward fallback to Cnsa2Strict must deliver remote rerank"
+        );
+        assert_eq!(fused.candidates[0].text, "你好");
+        let profs = accepted_profiles.lock().unwrap().clone();
+        assert!(
+            profs.contains(&CryptoProfileId::Cnsa2Strict),
+            "host must have accepted fallback Cnsa2Strict connection, saw {profs:?}"
+        );
+        // Verify HubCredentialsUpdate cleared stale subkey / persisted re-bound subkey OUTSIDE `if token_ok`!
+        let upd_bytes = session
+            .take_hub_credentials_update_json()
+            .expect("must emit HubCredentialsUpdate for subkey fallback/rebind");
+        let merged = merge_hub_credentials_update(mob_creds_json, upd_bytes)
+            .unwrap()
+            .expect("merged bytes");
+        let merged_blob = DeviceCredentialsBlob::from_json_bytes(&merged).unwrap();
+        assert!(
+            merged_blob
+                .trusted_peers
+                .iter()
+                .any(|p| p.pubkey_sha384 == pc_fp.as_slice()),
+            "QR peer must remain intact after merge_hub_credentials_update"
+        );
+
+        drop(session);
+        srv_thread.join().unwrap();
+
+        // Part 2: Host rolled back to legacy `b"cnime-p2p/2"` only (`0x0178 no_application_protocol`):
+        // mobile with `minisdr_ime_v1` cap & `ed25519_pubkey` falls back seamlessly to `cnime-p2p/2`!
+        let (v2_tx, v2_rx) = std::sync::mpsc::channel();
+        let v2_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let server = P2pServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    TrustPolicy::PinnedPubkeys(vec![mob_pk]),
+                )
+                .unwrap();
+                v2_tx.send(server.local_addr().unwrap()).unwrap();
+                let v2_deadline = Instant::now() + Duration::from_secs(5);
+                let mut accepted_conn = None;
+                while Instant::now() < v2_deadline {
+                    match tokio::time::timeout(Duration::from_millis(200), server.accept()).await {
+                        Ok(Ok(Some(conn))) => {
+                            accepted_conn = Some(conn);
+                            break;
+                        }
+                        Ok(Ok(None)) => break,
+                        Ok(Err(_)) | Err(_) => continue,
+                    }
+                }
+                if let Some(conn) = accepted_conn {
+                    if let Ok((mut s, mut r)) = conn.accept_bi().await {
+                        if let Ok(env) = read_envelope_frame(&mut r, MAX_PROBE_ENVELOPE_BYTES).await
+                        {
+                            if env.kind == PROBE_PING_KIND {
+                                let ping: ProbePingV1 = serde_json::from_str(&env.body).unwrap();
+                                let pong = ProbePongV1 {
+                                    client_ts_us: ping.client_ts_us,
+                                    device_name: "Legacy-V2-PC".to_owned(),
+                                    infer_benchmark_ms: 5,
+                                    on_ac_power: true,
+                                    has_neural: true,
+                                    clipboard_sync_enabled: false,
+                                    max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
+                                };
+                                let _ = write_envelope_frame_with_limit(
+                                    &mut s,
+                                    &SyncEnvelope {
+                                        kind: PROBE_PONG_KIND.to_owned(),
+                                        revision: 1,
+                                        body: serde_json::to_string(&pong).unwrap(),
+                                    },
+                                    MAX_PROBE_ENVELOPE_BYTES,
+                                )
+                                .await;
+                                let _ = s.finish();
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                server.close();
+            });
+        });
+        let v2_addr = v2_rx.recv().unwrap();
+        let sess_v2 = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        sess_v2
+            .configure_p2p_peer(mob_blob.to_json_bytes().unwrap(), v2_addr.to_string())
+            .unwrap();
+        let v2_ok = sess_v2.wakeup_peer();
+        if !v2_ok {
+            let reason = sess_v2.last_direct_fail_reason(InputFieldClass::Normal);
+            panic!("mobile must fall back cleanly to legacy cnime-p2p/2 when host rolls back (reason={reason:?})");
+        }
+        drop(sess_v2);
+        v2_thread.join().unwrap();
+
+        // Part 3: `clear_hub_account_state` does NOT write permanent `revoked_ed25519_tombstones`,
+        // AND `merge_hub_credentials_update` accumulates 2 tombstones in `Vec` outside `if token_ok`!
+        let mut hub_blob = DeviceCredentialsBlob::new_unlinked([0xB1; 16], &pc_id);
+        let mob_ed: [u8; 32] = mob_id
+            .as_sdr_identity()
+            .ed25519_public_key_bytes()
+            .try_into()
+            .unwrap();
+        hub_blob.trusted_peers.push(TrustedPeer {
+            device_id: [0xB2; 16],
+            device_name: "Hub-Phone".to_owned(),
+            platform: PlatformKind::Android,
+            can_serve_compute: false,
+            pubkey_sha384: mob_fp.to_vec(),
+            mldsa87_pubkey: mob_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: true,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some(mob_ed),
+            peer_caps: vec![CAP_MINISDR_IME_V1.to_owned()],
+            force_cnsa2_strict: false,
+        });
+        hub_blob.clear_hub_account_state();
+        assert!(
+            hub_blob.revoked_ed25519_tombstones.is_empty(),
+            "clear_hub_account_state must NOT write permanent Ed25519 tombstones"
+        );
+        assert!(hub_blob.sdr_relay_map_v3.is_none());
+
+        // Multi-tombstone Vec accumulation in `merge_hub_credentials_update` (even with `device_token == None`):
+        let mut upd_multi = HubCredentialsUpdate::default();
+        upd_multi.revoked_ed25519_tombstones.push(RevokedEd25519TombstoneWire {
+            ed25519_pubkey: [0x11; 32],
+            owner_pubkey_sha384: vec![0xAA; SHA384_BYTES],
+        });
+        upd_multi.revoked_ed25519_tombstones.push(RevokedEd25519TombstoneWire {
+            ed25519_pubkey: [0x22; 32],
+            owner_pubkey_sha384: vec![0xBB; SHA384_BYTES],
+        });
+        let merged2 = merge_hub_credentials_update(
+            hub_blob.to_json_bytes().unwrap(),
+            serde_json::to_vec(&upd_multi).unwrap(),
+        )
+        .unwrap()
+        .expect("merged2 bytes");
+        let merged2_blob = DeviceCredentialsBlob::from_json_bytes(&merged2).unwrap();
+        assert_eq!(
+            merged2_blob.revoked_ed25519_tombstones.len(),
+            2,
+            "HubCredentialsUpdate Vec must persist both tombstones without overwrite"
+        );
+    }
+
+    #[test]
+    fn test_crdt_v3_multi_turn_on_0x04_refcount_guard_60s_cap_and_idle_slot_destroy() {
+        use ime_p2p_quic::{
+            P2pMultiProfileServer, UnifiedTrustState, read_sdr_control_frame,
+            read_sdr_stream_preamble, write_sdr_control_envelope, write_sdr_stream_preamble,
+        };
+
+        assert_eq!(
+            CRDT_BACKGROUND_GUARD_MAX_WAIT,
+            Duration::from_secs(60),
+            "CRDT background guard hard cap must be 60s"
+        );
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_seed = *pc_id.seed();
+        let mob_pk = mob_id.public_key_array();
+        let pc_ed: [u8; 32] = pc_id
+            .as_sdr_identity()
+            .ed25519_public_key_bytes()
+            .try_into()
+            .unwrap();
+        let pc_fp = pc_id.fingerprint_sha384();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let saw_single_preamble_multi_turn = Arc::new(AtomicBool::new(false));
+        let saw_srv = Arc::clone(&saw_single_preamble_multi_turn);
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let ut = Arc::new(Mutex::new(UnifiedTrustState::default()));
+                {
+                    let mut g = ut.lock().unwrap();
+                    g.pair_or_repin_peer(mob_pk);
+                }
+                let server = P2pMultiProfileServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    Arc::clone(&ut),
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+
+                if let Ok(Ok(Some(peer))) =
+                    tokio::time::timeout(Duration::from_secs(5), server.accept_multi_profile())
+                        .await
+                {
+                    assert_eq!(peer.wire_mode, SdrWireMode::SdrNativeV1);
+                    while let Ok((mut send, mut recv)) = peer.conn.accept_bi().await {
+                        let Ok(pre) = read_sdr_stream_preamble(&mut recv).await else {
+                            break;
+                        };
+                        assert_eq!(pre.channel_kind, ChannelKind::ControlBiStream);
+                        let Ok(SdrControlBiStreamFrame::Envelope(env1)) =
+                            read_sdr_control_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES).await
+                        else {
+                            break;
+                        };
+                        if env1.kind == SYNC_USERDATA_CHUNK_V3 {
+                            let Ok(SdrControlBiStreamFrame::Envelope(env2)) =
+                                read_sdr_control_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES).await
+                            else {
+                                break;
+                            };
+                            assert_eq!(env2.kind, SYNC_USERDATA_DONE_V3);
+                            saw_srv.store(true, Ordering::Release);
+                            write_sdr_stream_preamble(&mut send, ChannelKind::ControlBiStream, 1)
+                                .await
+                                .unwrap();
+                            write_sdr_control_envelope(
+                                &mut send,
+                                &SyncEnvelope {
+                                    kind: SYNC_USERDATA_ACK_DONE_V3.to_owned(),
+                                    revision: 3,
+                                    body: serde_json::to_string(&UserDataSyncAckDoneV3 {
+                                        changed: false,
+                                        chunk_count: 0,
+                                        store_id_hex: "01".repeat(16),
+                                        clear_epoch: 0,
+                                        clear_all_epoch: 0,
+                                        batch_max_seq: 1,
+                                        has_more: false,
+                                    })
+                                    .unwrap(),
+                                },
+                                MAX_SYNC_ENVELOPE_BYTES,
+                            )
+                            .await
+                            .unwrap();
+                            let _ = send.finish();
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                server.close();
+            });
+        });
+
+        let srv_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xC1; 16], &mob_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0xC2; 16],
+            device_name: "CRDT04-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: pc_fp.to_vec(),
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some(pc_ed),
+            peer_caps: vec![CAP_MINISDR_IME_V1.to_owned()],
+            force_cnsa2_strict: true,
+        });
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), srv_addr.to_string())
+            .unwrap();
+
+        // Connect using `Cnsa2Strict` + `SdrNativeV1` and exercise multi-turn `0x04` CRDT v3!
+        let (conn, wm, rt) = {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            let rt = st.rt_arc().unwrap();
+            let rec = PairedPeerRecord {
+                canonical_fp_sha384: pc_fp,
+                mldsa87_pubkey: pc_id.public_key_array(),
+                ed25519_pubkey: Some(pc_ed),
+            };
+            let (c, wm) = rt
+                .block_on(st.client_v4.connect_multi_profile(
+                    srv_addr,
+                    &rec,
+                    CryptoProfileId::Cnsa2Strict,
+                    AppAlpnNamespace::MiniSdrImeSyncV1,
+                    TransportProfile::Lan,
+                ))
+                .unwrap();
+            assert_eq!(wm, SdrWireMode::SdrNativeV1);
+            st.conn = Some(c.clone());
+            st.active_wire_mode = wm;
+            (c, wm, rt)
+        };
+        let mut cancel_rx = session.p2p_cancel_tx.subscribe();
+        let start_cancel_gen = *cancel_rx.borrow();
+        let reply = perform_crdt_sync_bi_stream_v3(
+            &rt,
+            &conn,
+            wm,
+            &[BASE64_STD.encode(b"chunk-0")],
+            &UserDataSyncDoneV3 {
+                chunk_count: 1,
+                since_seq: 0,
+                expected_store_id_hex: None,
+                expected_clear_epoch: None,
+                expected_clear_all_epoch: None,
+            },
+            &mut cancel_rx,
+            start_cancel_gen,
+            Duration::from_secs(5),
+        );
+        assert!(matches!(reply, Ok(Ok(CrdtSyncRoundReplyV3::Ack { .. }))));
+        assert!(
+            saw_single_preamble_multi_turn.load(Ordering::Acquire),
+            "single 24B 0x04 preamble must carry multi-turn CHUNK + DONE frames"
+        );
+
+        // Verify ref-counted background guard & IdleBackground 15s destroying relay slots!
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            let test_slot = st.client_v4.stun_mux().allocate_sdr_relay_slot().unwrap();
+            assert_eq!(st.client_v4.stun_mux().active_relay_slots(), 1);
+            let _keep_vaddr = test_slot.virtual_addr();
+            let _keep_slot = test_slot;
+
+            let now = st.orchestrator_now_ms();
+            st.orchestrator.sync_promoted_primary(
+                now,
+                PathCandidate {
+                    conn_id: conn.stable_id() as u64,
+                    kind: PathKind::UdpRelay,
+                    initial_rtt_ms: 20,
+                },
+                1,
+                false,
+            );
+            assert_eq!(st.orchestrator.acquire_background_guard(now + 5), 1);
+            assert_eq!(st.orchestrator.acquire_background_guard(now + 10), 2);
+            st.orchestrator
+                .handle_input(now + 20, PathInput::LifecycleChanged(LifecycleMode::IdleBackground));
+            st.orchestrator.handle_input(now + 20_000, PathInput::Tick);
+            let out_blocked = st.orchestrator.drain_outputs();
+            assert!(
+                !out_blocked.iter().any(|o| matches!(o, PathOutput::DestroyAllRelaySlots)),
+                "active background guard must defer IdleBackground cutoff"
+            );
+            assert_eq!(st.orchestrator.release_background_guard(now + 20_100), 1);
+            assert_eq!(st.orchestrator.release_background_guard(now + 20_200), 0);
+            st.orchestrator.handle_input(now + 40_000, PathInput::Tick);
+            let out_destroy = st.orchestrator.drain_outputs();
+            assert!(
+                out_destroy
+                    .iter()
+                    .any(|o| matches!(o, PathOutput::DestroyAllRelaySlots)),
+                "IdleBackground >= 15s with 0 guards must emit DestroyAllRelaySlots"
+            );
+            let _ = st.apply_orchestrator_close_outputs(out_destroy);
+            assert_eq!(
+                st.client_v4.stun_mux().active_relay_slots(),
+                0,
+                "DestroyAllRelaySlots must immediately destroy active SdrRelayMux slots"
+            );
+        }
+
+        drop(session);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_sensitive_cutoff_preempts_mid_dial_barrier_and_preserves_reusable_endpoint() {
+        use ime_p2p_quic::P2pServer;
+        use std::sync::Barrier;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_seed = *pc_id.seed();
+        let mob_pk = mob_id.public_key_array();
+        let pc_fp = pc_id.fingerprint_sha384();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let server = P2pServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    TrustPolicy::PinnedPubkeys(vec![mob_pk]),
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                // Accept 2 connections: conn #1 (preempted mid-dial by SAFE-001) + conn #2 (reused Endpoint!).
+                for _ in 0..2 {
+                    if let Ok(Ok(Some(conn))) =
+                        tokio::time::timeout(Duration::from_secs(5), server.accept()).await
+                    {
+                        tokio::spawn(async move {
+                            let _ = conn.closed().await;
+                        });
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                server.close();
+            });
+        });
+        let srv_addr = addr_rx.recv().unwrap();
+
+        let session = Arc::new(MobileImeSession::new(RunMode::SmartCollaborative).unwrap());
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xE1; 16], &mob_id);
+        blob.trusted_peers
+            .push(make_relay_test_peer([0xE2; 16], "Barrier-PC", &pc_id, false));
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), srv_addr.to_string())
+            .unwrap();
+
+        // Capture persistent `client_v4` (`Endpoint`) & initial `start_epoch` before dialing.
+        let (client_v4, rt, cutoff, start_epoch) = {
+            let slot = session.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            (
+                Arc::clone(&st.client_v4),
+                st.rt_arc().unwrap(),
+                st.sensitive_cutoff.clone(),
+                st.sensitive_cutoff.current_epoch(),
+            )
+        };
+
+        let barrier_dial_done = Arc::new(Barrier::new(2));
+        let barrier_sensitive_set = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier_dial_done);
+        let b2 = Arc::clone(&barrier_sensitive_set);
+        let c4_t1 = Arc::clone(&client_v4);
+        let rt_t1 = Arc::clone(&rt);
+        let cutoff_t1 = cutoff.clone();
+
+        // Thread 1: completes `connect_to_pinned` and pauses at `Barrier` BEFORE `register_connection`.
+        let t1 = std::thread::spawn(move || {
+            let conn = rt_t1
+                .block_on(c4_t1.connect_to_pinned(srv_addr, &pc_fp, TransportProfile::Lan))
+                .expect("dial #1 succeeds");
+            b1.wait();
+            b2.wait();
+            let reg = cutoff_t1.register_connection(start_epoch, &conn);
+            assert!(
+                reg.is_err(),
+                "register_connection MUST fail when sensitive cutoff fired mid-dial"
+            );
+            assert!(
+                conn.close_reason().is_some(),
+                "mid-dial connection MUST be closed immediately with neutral b\"idle\""
+            );
+        });
+
+        // Thread 2: triggers SAFE-001 password cutoff while Thread 1 is paused mid-dial!
+        barrier_dial_done.wait();
+        session.set_sensitive_input_context(true);
+        barrier_sensitive_set.wait();
+        t1.join().unwrap();
+
+        // Exit sensitive context -> THE EXACT SAME `client_v4` Endpoint MUST immediately redial!
+        session.set_sensitive_input_context(false);
+        let epoch2 = cutoff.current_epoch();
+        let conn2 = rt
+            .block_on(client_v4.connect_to_pinned(srv_addr, &pc_fp, TransportProfile::Lan))
+            .expect("SAME quinn::Endpoint must remain reusable after sensitive cutoff without rebuild");
+        let guard2 = cutoff
+            .register_connection(epoch2, &conn2)
+            .expect("post-exit registration must succeed on reused Endpoint");
+        assert!(conn2.close_reason().is_none());
+        drop(guard2);
+        conn2.close(0u32.into(), b"idle");
+
+        // CRLF-normalized clipboard tombstone BEFORE `Password` early return (`190 §5.1(2)`):
+        session.set_clipboard_sync_enabled(true);
+        assert!(
+            !session
+                .push_clipboard_text_to_peer(
+                    InputFieldClass::Password,
+                    "Phone".to_owned(),
+                    "line1\r\nline2".to_owned(),
+                )
+                .unwrap()
+        );
+        assert!(
+            session
+                .clipboard_tombstone_guard
+                .lock()
+                .unwrap()
+                .is_tombstoned(b"line1\nline2"),
+            "Password clipboard push must tombstone CRLF-normalized secret BEFORE early return"
+        );
+        assert!(
+            !session
+                .push_clipboard_text_to_peer(
+                    InputFieldClass::Normal,
+                    "Phone".to_owned(),
+                    "line1\nline2".to_owned(),
+                )
+                .unwrap(),
+            "subsequent Normal push of same secret with LF must be blocked by tombstone"
+        );
+
+        drop(session);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn r1_p0_01_hybrid_balanced_survives_rebuild_hub_401_and_closes_when_revoked() {
+        use ime_p2p_quic::{P2pMultiProfileServer, UnifiedTrustState};
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_seed = *pc_id.seed();
+        let mob_pk = mob_id.public_key_array();
+        let mob_proof = mob_id
+            .as_sdr_identity()
+            .build_ed25519_binding_proof()
+            .unwrap();
+        let pc_ed: [u8; 32] = pc_id
+            .as_sdr_identity()
+            .ed25519_public_key_bytes()
+            .try_into()
+            .unwrap();
+        let pc_fp = pc_id.fingerprint_sha384();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let ut = Arc::new(Mutex::new(UnifiedTrustState::default()));
+                ut.lock().unwrap().pair_or_repin_peer(mob_pk);
+                let _ = ut.lock().unwrap().bind_ed25519_subkey(&mob_proof);
+                let server = P2pMultiProfileServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    ut,
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                let mut conns = Vec::new();
+                while !stop_srv_bg.load(Ordering::Acquire) {
+                    if let Ok(Ok(Some(peer))) = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        server.accept_multi_profile(),
+                    )
+                    .await
+                    {
+                        let conn = peer.conn;
+                        let wm = peer.wire_mode;
+                        conns.push(conn.clone());
+                        tokio::spawn(async move {
+                            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                                let mut pr = false;
+                                let Ok(env) = read_client_envelope(
+                                    &mut recv,
+                                    wm,
+                                    &mut pr,
+                                    MAX_PAIRING_ENVELOPE_BYTES,
+                                )
+                                .await
+                                else {
+                                    break;
+                                };
+                                let mut ps = false;
+                                if env.kind == CAPS_HELLO_KIND {
+                                    let ack = ImeCapsHelloWireV1 {
+                                        supported_caps: local_sdr_capabilities(),
+                                    };
+                                    let _ = write_client_envelope(
+                                        &mut send,
+                                        wm,
+                                        ChannelKind::ControlBiStream,
+                                        &mut ps,
+                                        &SyncEnvelope {
+                                            kind: CAPS_HELLO_ACK_KIND.to_owned(),
+                                            revision: 1,
+                                            body: serde_json::to_string(&ack).unwrap(),
+                                        },
+                                        MAX_PROBE_ENVELOPE_BYTES,
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                } else if env.kind == PATH_PROMOTE_KIND {
+                                    let _ = write_client_envelope(
+                                        &mut send,
+                                        wm,
+                                        ChannelKind::ControlBiStream,
+                                        &mut ps,
+                                        &SyncEnvelope {
+                                            kind: PATH_PROMOTE_ACK_KIND.to_owned(),
+                                            revision: 1,
+                                            body: serde_json::to_string(&PathPromoteAckV2 {
+                                                accepted: true,
+                                                promote_generation: 1,
+                                            })
+                                            .unwrap(),
+                                        },
+                                        MAX_PATH_PROMOTE_ENVELOPE_BYTES,
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                }
+                            }
+                        });
+                    }
+                }
+                for c in conns {
+                    c.close(0u32.into(), b"done");
+                }
+                server.close();
+            });
+        });
+
+        let srv_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let hub_tok = [0x33_u8; DEVICE_TOKEN_BYTES];
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x91; 16], &mob_id);
+        blob.device_token = Some(hub_tok);
+        blob.hub_base_url = "http://127.0.0.1:1".to_owned();
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0x92; 16],
+            device_name: "Hybrid-QR-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: pc_fp.to_vec(),
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some(pc_ed),
+            peer_caps: local_sdr_capabilities(),
+            force_cnsa2_strict: false,
+        });
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), srv_addr.to_string())
+            .unwrap();
+        assert!(session.wakeup_peer(), "HybridBalanced connect must succeed");
+
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            assert_eq!(st.active_profile, CryptoProfileId::HybridBalanced);
+            assert!(
+                extract_peer_mldsa87_pubkey(st.conn.as_ref().unwrap()).is_err(),
+                "HybridBalanced peer leaf cert is Ed25519, not ML-DSA-87"
+            );
+
+            // 1. `rebuild_trust_state_from_peers()` must NOT kill a valid HybridBalanced connection!
+            st.rebuild_trust_state_from_peers();
+            assert!(
+                st.conn.as_ref().is_some_and(|c| c.close_reason().is_none()),
+                "live HybridBalanced connection MUST survive rebuild_trust_state_from_peers()"
+            );
+
+            // 2. `handle_hub_unauthorized()` must preserve QR-paired (`!hub_only`) HybridBalanced LAN conn!
+            st.handle_hub_unauthorized(&hub_tok);
+            assert!(
+                st.conn.as_ref().is_some_and(|c| c.close_reason().is_none()),
+                "QR-paired (!hub_only) HybridBalanced LAN connection MUST survive hub 401"
+            );
+
+            // 3. Genuinely revoking the peer MUST immediately close the HybridBalanced connection!
+            st.revoked_pubkey_sha384.insert(pc_fp);
+            st.rebuild_trust_state_from_peers();
+            assert!(
+                st.conn.is_none(),
+                "genuinely revoked HybridBalanced peer MUST be closed by rebuild_trust_state_from_peers()"
+            );
+        }
+
+        stop_srv.store(true, Ordering::Release);
+        drop(session);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn r1_p0_03_epoch_aware_register_relay_abort_and_cnur_v3_wait_bound_cutoff() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cutoff = SensitiveCutoffHandle::new();
+        let old_epoch = cutoff.current_epoch();
+        let _ = cutoff.enter_sensitive();
+        cutoff.exit_sensitive();
+
+        // 1. After an enter+exit cycle, `register_relay_abort(old_epoch, abort)` MUST reject & abort!
+        rt.block_on(async {
+            let h = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            });
+            let res = cutoff.register_relay_abort(old_epoch, h.abort_handle());
+            assert!(
+                res.is_none(),
+                "stale pre-sensitive epoch MUST be rejected by register_relay_abort"
+            );
+            assert!(
+                h.await.is_err(),
+                "rejected stale relay task MUST be aborted immediately"
+            );
+        });
+
+        // 2. Sensitive cutoff cancels an in-flight CNUR v3 `wait_bound(800ms)` immediately (<< 800ms)!
+        rt.block_on(async {
+            let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let bh_addr = blackhole.local_addr().unwrap();
+            let (_sock, mux) = ime_p2p_quic::P2pStunMuxSocket::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            )
+            .unwrap();
+            let sdr_slot = mux.allocate_sdr_relay_slot().unwrap();
+            let creds = build_cnur_v3_credentials(
+                bh_addr,
+                &encode_b64url(&[0x11_u8; 8]),
+                &encode_b64url(&[0x22_u8; 32]),
+                [0x33_u8; 32],
+                1_767_000_000,
+                1200,
+                60,
+            )
+            .unwrap();
+            let mut v3 = spawn_cnur_v3_relay_client(
+                creds,
+                CnurV3ClientConfig::default(),
+                sdr_slot,
+                None,
+            )
+            .unwrap();
+            let epoch_now = cutoff.current_epoch();
+            let (v3_cut_tx, mut v3_cut_rx) = tokio::sync::watch::channel(false);
+            let watcher = tokio::spawn(async move {
+                let _notify = SignalBoolOnDrop(v3_cut_tx);
+                std::future::pending::<()>().await;
+            });
+            let abort_id = cutoff
+                .register_relay_abort(epoch_now, watcher.abort_handle())
+                .expect("fresh epoch registration succeeds");
+            let cutoff_bg = cutoff.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let _ = cutoff_bg.enter_sensitive();
+            });
+            let started = Instant::now();
+            let cancelled = tokio::select! {
+                biased;
+                _ = async {
+                    let _ = v3_cut_rx.wait_for(|v| *v).await;
+                } => {
+                    watcher.abort();
+                    v3.abort();
+                    cutoff.unregister_relay_abort(abort_id);
+                    true
+                }
+                _ = v3.wait_bound(Duration::from_millis(CNUR_V3_STAGE1A_BIND_TIMEOUT_MS)) => false,
+            };
+            assert!(cancelled, "sensitive cutoff must preempt CNUR v3 wait_bound");
+            assert!(
+                started.elapsed() < Duration::from_millis(400),
+                "CNUR v3 wait_bound must abort << 800ms, took {:?}",
+                started.elapsed()
+            );
+        });
+    }
+
+    #[test]
+    fn r1_p0_04_clipboard_push_and_pull_abort_immediately_on_mid_io_sensitive_cutoff() {
+        use ime_p2p_quic::{P2pMultiProfileServer, UnifiedTrustState};
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_seed = *pc_id.seed();
+        let mob_pk = mob_id.public_key_array();
+        let pc_fp = pc_id.fingerprint_sha384();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let ut = Arc::new(Mutex::new(UnifiedTrustState::default()));
+                ut.lock().unwrap().pair_or_repin_peer(mob_pk);
+                let server = P2pMultiProfileServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    ut,
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                let mut conns = Vec::new();
+                while !stop_srv_bg.load(Ordering::Acquire) {
+                    if let Ok(Ok(Some(peer))) = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        server.accept_multi_profile(),
+                    )
+                    .await
+                    {
+                        let conn = peer.conn;
+                        let wm = peer.wire_mode;
+                        conns.push(conn.clone());
+                        tokio::spawn(async move {
+                            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                                let mut pr = false;
+                                let Ok(env) = read_client_envelope(
+                                    &mut recv,
+                                    wm,
+                                    &mut pr,
+                                    MAX_CLIPBOARD_ENVELOPE_BYTES,
+                                )
+                                .await
+                                else {
+                                    break;
+                                };
+                                // Delay clipboard replies by 1.5s to exercise mid-I/O SAFE-001 cutoff!
+                                if env.kind == CLIPBOARD_SYNC_KIND
+                                    || env.kind == CLIPBOARD_LATEST_KIND
+                                {
+                                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                                    let _ = send.finish();
+                                }
+                            }
+                        });
+                    }
+                }
+                for c in conns {
+                    c.close(0u32.into(), b"done");
+                }
+                server.close();
+            });
+        });
+
+        let srv_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session.set_clipboard_sync_enabled(true);
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xA5; 16], &mob_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0xA6; 16],
+            device_name: "SlowClip-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: pc_fp.to_vec(),
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: true,
+        });
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), srv_addr.to_string())
+            .unwrap();
+        assert!(session.wakeup_peer());
+
+        // 1. Mid-I/O sensitive cutoff during `push_clipboard_text_to_peer` aborts fast & returns Ok(false).
+        let sess_bg = Arc::clone(&session);
+        let t_push = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            sess_bg.set_sensitive_input_context(true);
+        });
+        let started_push = Instant::now();
+        let push_res = session
+            .push_clipboard_text_to_peer(
+                InputFieldClass::Normal,
+                "Phone".to_owned(),
+                "hello-mid-cutoff".to_owned(),
+            )
+            .unwrap();
+        t_push.join().unwrap();
+        assert!(!push_res, "sensitive cutoff mid-push must return Ok(false)");
+        assert!(
+            started_push.elapsed() < Duration::from_millis(800),
+            "mid-push sensitive cutoff must abort << 3s, took {:?}",
+            started_push.elapsed()
+        );
+
+        // 2. Exit sensitive, reconnect, and verify mid-I/O cutoff during `pull_latest_clipboard_from_peer`.
+        session.set_sensitive_input_context(false);
+        assert!(session.wakeup_peer());
+        let sess_bg2 = Arc::clone(&session);
+        let t_pull = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            sess_bg2.set_sensitive_input_context(true);
+        });
+        let started_pull = Instant::now();
+        let pull_res = session
+            .pull_latest_clipboard_from_peer(InputFieldClass::Normal, String::new())
+            .unwrap();
+        t_pull.join().unwrap();
+        assert!(
+            pull_res.is_none(),
+            "sensitive cutoff mid-pull must return Ok(None)"
+        );
+        assert!(
+            started_pull.elapsed() < Duration::from_millis(800),
+            "mid-pull sensitive cutoff must abort << 2s, took {:?}",
+            started_pull.elapsed()
+        );
+
+        stop_srv.store(true, Ordering::Release);
+        drop(session);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn r1_p1_01_wakeup_peer_caps_hello_rejection_clears_stale_ed25519_without_typing() {
+        use ime_p2p_quic::{P2pMultiProfileServer, UnifiedTrustState};
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_seed = *pc_id.seed();
+        let mob_pk = mob_id.public_key_array();
+        let pc_fp = pc_id.fingerprint_sha384();
+        let pc_ed: [u8; 32] = pc_id
+            .as_sdr_identity()
+            .ed25519_public_key_bytes()
+            .try_into()
+            .unwrap();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                // Host pins mobile ML-DSA-87 ONLY (Ed25519 subkey binding lost!).
+                let ut = Arc::new(Mutex::new(UnifiedTrustState::default()));
+                ut.lock().unwrap().pair_or_repin_peer(mob_pk);
+                let server = P2pMultiProfileServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    ut,
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                let mut conns = Vec::new();
+                while !stop_srv_bg.load(Ordering::Acquire) {
+                    if let Ok(Ok(Some(peer))) = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        server.accept_multi_profile(),
+                    )
+                    .await
+                    {
+                        conns.push(peer.conn);
+                    }
+                }
+                for c in conns {
+                    c.close(0u32.into(), b"done");
+                }
+                server.close();
+            });
+        });
+
+        let srv_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xB5; 16], &mob_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0xB6; 16],
+            device_name: "WakeupOnly-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: pc_fp.to_vec(),
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some(pc_ed),
+            peer_caps: local_sdr_capabilities(),
+            force_cnsa2_strict: false,
+        });
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), srv_addr.to_string())
+            .unwrap();
+
+        // Call `wakeup_peer()` ONLY (no rerank typing!): `subkey_bind_task` (`CAPS_HELLO_KIND`)
+        // observes post-handshake rejection, clears cached `ed25519_pubkey`, and emits clear delta!
+        let _ = session.wakeup_peer();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut cleared = false;
+        while Instant::now() < deadline {
+            let empty = session
+                .p2p
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .peer_ed25519_pubkeys
+                .lock()
+                .unwrap()
+                .get(&pc_fp)
+                .is_none();
+            if empty {
+                cleared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            cleared,
+            "wakeup_peer() + CAPS_HELLO post-handshake rejection must clear stale ed25519_pubkey without typing"
+        );
+        let delta_bytes = session
+            .take_hub_credentials_update_json()
+            .expect("clear_ed25519_pubkey HubCredentialsUpdate must be emitted");
+        let delta: HubCredentialsUpdate = serde_json::from_slice(&delta_bytes).unwrap();
+        assert!(
+            delta
+                .bound_ed25519_subkeys
+                .iter()
+                .any(|d| d.canonical_fp_sha384 == pc_fp.to_vec() && d.clear_ed25519_pubkey),
+            "emitted delta must carry clear_ed25519_pubkey=true"
+        );
+
+        // Next `wakeup_peer()` immediately recovers upward via `Cnsa2Strict`!
+        assert!(session.wakeup_peer());
+        let recovered_profile = session
+            .p2p
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .active_profile;
+        assert_eq!(
+            recovered_profile,
+            CryptoProfileId::Cnsa2Strict,
+            "subsequent wakeup_peer() must recover upward via Cnsa2Strict"
+        );
+
+        stop_srv.store(true, Ordering::Release);
+        drop(session);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn r1_p1_04_dual_leg_active_active_0x0a_mirroring_and_0ms_blackhole_failover() {
+        use ime_p2p_quic::{
+            EpochAnchorChallengeV1, P2pMultiProfileServer, UnifiedTrustState,
+            write_sdr_epoch_challenge,
+        };
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_seed = *pc_id.seed();
+        let mob_pk = mob_id.public_key_array();
+        let pc_fp = pc_id.fingerprint_sha384();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let blackhole_leg0 = Arc::new(AtomicBool::new(false));
+        let blackhole_leg0_srv = Arc::clone(&blackhole_leg0);
+        let seen_dgrams_leg0 = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let seen_dgrams_leg1 = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let seen0_srv = Arc::clone(&seen_dgrams_leg0);
+        let seen1_srv = Arc::clone(&seen_dgrams_leg1);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let ut = Arc::new(Mutex::new(UnifiedTrustState::default()));
+                ut.lock().unwrap().pair_or_repin_peer(mob_pk);
+                let server = P2pMultiProfileServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    ut,
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+
+                let active_legs: Arc<Mutex<Vec<P2pConnection>>> = Arc::new(Mutex::new(Vec::new()));
+                let mut leg_counter = 0_usize;
+                while !stop_srv_bg.load(Ordering::Acquire) {
+                    if let Ok(Ok(Some(peer))) = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        server.accept_multi_profile(),
+                    )
+                    .await
+                    {
+                        let leg_idx = leg_counter;
+                        leg_counter += 1;
+                        let conn = peer.conn;
+                        active_legs.lock().unwrap().push(conn.clone());
+
+                        // Initiate host-side `SEAC` on leg 0 to calibrate `boot_epoch_id = 7`.
+                        if leg_idx == 0 {
+                            let c_seac = conn.clone();
+                            tokio::spawn(async move {
+                                if let Ok((mut send, mut recv)) = c_seac.open_bi().await {
+                                    let _ = write_sdr_stream_preamble(
+                                        &mut send,
+                                        ChannelKind::ControlBiStream,
+                                        1,
+                                    )
+                                    .await;
+                                    let _ = write_sdr_epoch_challenge(
+                                        &mut send,
+                                        &EpochAnchorChallengeV1 {
+                                            boot_epoch_id: 7,
+                                            challenge_nonce: 99,
+                                            t_host_send_us: 1000,
+                                        },
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                    let _ = read_sdr_stream_preamble(&mut recv).await;
+                                    let _ = read_sdr_control_frame(&mut recv, 64).await;
+                                }
+                            });
+                        }
+
+                        let bh = Arc::clone(&blackhole_leg0_srv);
+                        let seen_this = if leg_idx == 0 {
+                            Arc::clone(&seen0_srv)
+                        } else {
+                            Arc::clone(&seen1_srv)
+                        };
+                        let legs_ref = Arc::clone(&active_legs);
+                        tokio::spawn(async move {
+                            while let Ok(raw) = conn.read_datagram().await {
+                                if leg_idx == 0 && bh.load(Ordering::Acquire) {
+                                    // Simulate complete silent blackhole on Primary Leg 0!
+                                    continue;
+                                }
+                                seen_this.lock().unwrap().push(raw.to_vec());
+                                if let Ok((_h, _ih, frame)) = decode_ime_burst_wire(&raw) {
+                                    if frame.header.kind == MessageKind::RankRequest {
+                                        if let Ok(req) =
+                                            RankRequestPayload::decode(&frame.payload)
+                                        {
+                                            let scores: Vec<ime_ipc_protocol::RankScorePayload> =
+                                                req.candidates
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(i, c)| {
+                                                        ime_ipc_protocol::RankScorePayload {
+                                                            stable_id: c.stable_id,
+                                                            score: if i == 1 { 12.0 } else { 1.0 },
+                                                        }
+                                                    })
+                                                    .collect();
+                                            let resp = RankResponsePayload {
+                                                context_epoch: req.context_epoch,
+                                                pool_revision: req.pool_revision,
+                                                model_id: "cnime-host-pqc".to_owned(),
+                                                model_version: "1".to_owned(),
+                                                inference_us: 150,
+                                                scores,
+                                            };
+                                            let rf = Frame::new_p2p_v2(
+                                                MessageKind::RankResponse,
+                                                resp.encode().unwrap(),
+                                                frame.header.session_nonce,
+                                                frame.header.request_id,
+                                                frame.header.context_id,
+                                                frame.header.generation,
+                                            )
+                                            .unwrap();
+                                            let msg = encode_ime_burst_message(
+                                                ImeBurstInnerHeaderV1 {
+                                                    boot_epoch_id: 7,
+                                                    sender_mono_us: 2000,
+                                                },
+                                                &rf.encode_p2p_v2().unwrap(),
+                                            )
+                                            .unwrap();
+                                            let mut tx = SmallBurstFecSender::new(0);
+                                            if let Ok((pkts, _)) = tx.encode_burst(
+                                                ChannelKind::ImeBurstDatagram,
+                                                ime_p2p_quic::FecTier::Off,
+                                                1120,
+                                                &[msg],
+                                            ) {
+                                                let targets = legs_ref.lock().unwrap().clone();
+                                                for (idx, t) in targets.iter().enumerate() {
+                                                    if idx == 0 && bh.load(Ordering::Acquire) {
+                                                        continue;
+                                                    }
+                                                    for p in &pkts {
+                                                        let _ = t.send_datagram(p.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                for c in active_legs.lock().unwrap().drain(..) {
+                    c.close(0u32.into(), b"done");
+                }
+                server.close();
+            });
+        });
+
+        let srv_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xC5; 16], &mob_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0xC6; 16],
+            device_name: "DualLeg-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: pc_fp.to_vec(),
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: local_sdr_capabilities(),
+            force_cnsa2_strict: true,
+        });
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), srv_addr.to_string())
+            .unwrap();
+        assert!(session.wakeup_peer());
+
+        // Wait for `SEAC -> SEAR` calibration to set `boot_epoch_id == 7`.
+        let cal_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < cal_deadline {
+            let ep = session
+                .p2p
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .sdr_session
+                .lock()
+                .unwrap()
+                .boot_epoch_id;
+            if ep == 7 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Attach heterogeneous secondary leg (`UDP_RELAY` label) sharing `datagram_waiters` + `sdr_session`!
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            assert_eq!(st.active_wire_mode, SdrWireMode::SdrNativeV1);
+            assert_eq!(st.sdr_session.lock().unwrap().boot_epoch_id, 7);
+            let rt = st.rt_arc().unwrap();
+            let pc_rec = PairedPeerRecord::from_mldsa87(pc_id.public_key_array());
+            let (sec_conn, sec_wm) = rt
+                .block_on(st.client_v4.connect_multi_profile(
+                    srv_addr,
+                    &pc_rec,
+                    CryptoProfileId::Cnsa2Strict,
+                    AppAlpnNamespace::MiniSdrImeSyncV1,
+                    TransportProfile::UdpRelay,
+                ))
+                .expect("secondary leg connect");
+            assert_eq!(sec_wm, SdrWireMode::SdrNativeV1);
+            let sec_epoch = st.sensitive_cutoff.current_epoch();
+            let sec_guard = st
+                .sensitive_cutoff
+                .register_connection(sec_epoch, &sec_conn)
+                .unwrap();
+            st.attach_secondary_leg(
+                sec_conn,
+                "UDP_RELAY".to_owned(),
+                CryptoProfileId::Cnsa2Strict,
+                None,
+                Some(sec_guard),
+                1_800_000,
+            )
+            .expect("attach_secondary_leg must succeed");
+        }
+
+        // 1. Both legs active: send one `0x0A` RankRequest -> BOTH legs receive BYTE-IDENTICAL datagram!
+        let req1 = RankRequestPayload {
+            context_epoch: 1,
+            pool_revision: 1,
+            syllable_count: 2,
+            normalized_pinyin: "ni hao".to_owned(),
+            left_context: String::new(),
+            deadline_ms: MAX_RANK_DEADLINE_MS,
+            candidates: vec![
+                RankCandidatePayload {
+                    stable_id: 1,
+                    text: "你好".to_owned(),
+                    base_score: 10.0,
+                    base_rank: 0,
+                    consumed_input_bytes: 5,
+                },
+                RankCandidatePayload {
+                    stable_id: 2,
+                    text: "拟好".to_owned(),
+                    base_score: 9.0,
+                    base_rank: 1,
+                    consumed_input_bytes: 5,
+                },
+            ],
+        };
+        let frame1 = Frame::new_p2p_v2(
+            MessageKind::RankRequest,
+            req1.encode().unwrap(),
+            1,
+            101,
+            1,
+            1,
+        )
+        .unwrap();
+        let out1 = session.send_and_await_datagram(&frame1, MessageKind::RankResponse, 120);
+        assert!(
+            matches!(out1, DatagramOutcome::Received { .. }),
+            "dual-leg request #1 must succeed"
+        );
+        // Wait briefly for both server leg loops to record the byte-identical packets.
+        let wait_mirror = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < wait_mirror {
+            if !seen_dgrams_leg0.lock().unwrap().is_empty()
+                && !seen_dgrams_leg1.lock().unwrap().is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let leg0_pkt = seen_dgrams_leg0
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("leg 0 must receive 0x0A burst");
+        let leg1_pkt = seen_dgrams_leg1
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("leg 1 must receive 0x0A burst");
+        assert_eq!(
+            leg0_pkt, leg1_pkt,
+            "ActiveActiveDuplicate must mirror BYTE-IDENTICAL 0x0A datagrams across primary & secondary legs"
+        );
+
+        // 2. Silently blackhole Primary Leg 0 (stays open, drops all traffic) -> Secondary Leg 1
+        //    delivers request #2 at `0 ms` failover with ZERO timeout!
+        blackhole_leg0.store(true, Ordering::Release);
+        let frame2 = Frame::new_p2p_v2(
+            MessageKind::RankRequest,
+            req1.encode().unwrap(),
+            1,
+            102,
+            1,
+            2,
+        )
+        .unwrap();
+        let out2 = session.send_and_await_datagram(&frame2, MessageKind::RankResponse, 120);
+        match out2 {
+            DatagramOutcome::Received { frame, .. } => {
+                assert_eq!(frame.header.request_id, 102);
+            }
+            DatagramOutcome::TimedOut => panic!(
+                "secondary leg must deliver 0ms failover while primary is blackholed (got TimedOut)"
+            ),
+            DatagramOutcome::NotSentOrCancelled => panic!(
+                "secondary leg must deliver 0ms failover while primary is blackholed (got NotSentOrCancelled)"
+            ),
+        }
+
+        // 3. `R2-P0-02` (a): Un-blackhole Primary, actively close Secondary (`close()`) while
+        //    Primary is healthy -> waiters are NOT cleared, reply succeeds, and Primary survives!
+        blackhole_leg0.store(false, Ordering::Release);
+        {
+            let slot = session.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            st.secondary_conn
+                .as_ref()
+                .unwrap()
+                .close(0u32.into(), b"sec-drop");
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let frame3 = Frame::new_p2p_v2(
+            MessageKind::RankRequest,
+            req1.encode().unwrap(),
+            1,
+            103,
+            1,
+            3,
+        )
+        .unwrap();
+        let out3 = session.send_and_await_datagram(&frame3, MessageKind::RankResponse, 120);
+        assert!(
+            matches!(out3, DatagramOutcome::Received { ref frame, .. } if frame.header.request_id == 103),
+            "closing secondary must NOT clear waiters or kill healthy primary"
+        );
+        {
+            let slot = session.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            assert!(
+                st.conn.as_ref().is_some_and(|c| c.close_reason().is_none()),
+                "primary must remain healthy after secondary closed"
+            );
+        }
+
+        // 4. `R2-P0-02` (b): Re-attach a fresh Secondary, then actively CLOSE Primary (`conn.close()`)
+        //    while Secondary is healthy -> reply succeeds via Secondary at 0 ms, Secondary promotes
+        //    to Primary, and `boot_epoch_id == 7` is preserved!
+        let sec_stable_id = {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            let rt = st.rt_arc().unwrap();
+            let pc_rec = PairedPeerRecord::from_mldsa87(pc_id.public_key_array());
+            let (sec2_conn, _) = rt
+                .block_on(st.client_v4.connect_multi_profile(
+                    srv_addr,
+                    &pc_rec,
+                    CryptoProfileId::Cnsa2Strict,
+                    AppAlpnNamespace::MiniSdrImeSyncV1,
+                    TransportProfile::UdpRelay,
+                ))
+                .expect("secondary leg #2 connect");
+            let sid = sec2_conn.stable_id();
+            let sec_epoch = st.sensitive_cutoff.current_epoch();
+            let sec_guard = st
+                .sensitive_cutoff
+                .register_connection(sec_epoch, &sec2_conn)
+                .unwrap();
+            st.attach_secondary_leg(
+                sec2_conn,
+                "UDP_RELAY".to_owned(),
+                CryptoProfileId::Cnsa2Strict,
+                None,
+                Some(sec_guard),
+                1_800_000,
+            )
+            .expect("attach secondary #2");
+            // Actively close Primary right before sending request #4!
+            st.conn.as_ref().unwrap().close(0u32.into(), b"pri-drop");
+            sid
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        let frame4 = Frame::new_p2p_v2(
+            MessageKind::RankRequest,
+            req1.encode().unwrap(),
+            1,
+            104,
+            1,
+            4,
+        )
+        .unwrap();
+        let out4 = session.send_and_await_datagram(&frame4, MessageKind::RankResponse, 120);
+        assert!(
+            matches!(out4, DatagramOutcome::Received { ref frame, .. } if frame.header.request_id == 104),
+            "secondary must deliver 0 ms failover when primary actively closes"
+        );
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            // `ensure_connected` must also promote/keep the surviving secondary without closing it!
+            let live_conn = st.ensure_connected(false).expect("surviving secondary stays connected");
+            assert_eq!(
+                live_conn.stable_id(),
+                sec_stable_id,
+                "surviving secondary must be promoted to primary"
+            );
+            assert!(st.secondary_conn.is_none());
+            assert_eq!(
+                st.sdr_session.lock().unwrap().boot_epoch_id,
+                7,
+                "promoting surviving secondary must preserve boot_epoch_id == 7"
+            );
+            st.close_active_conn(b"test-close-all");
+            assert_eq!(
+                st.sdr_session.lock().unwrap().boot_epoch_id,
+                0,
+                "closing all active legs (0 conns) MUST reset boot_epoch_id to 0"
+            );
+        }
+
+        stop_srv.store(true, Ordering::Release);
+        drop(session);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn r2_p0_01_unpolled_v3_owner_abort_immediately_stops_cnur_v3_pump() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let rx_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let rx_addr = rx_sock.local_addr().unwrap();
+            let (_mux_sock, mux) = ime_p2p_quic::P2pStunMuxSocket::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            )
+            .unwrap();
+            let sdr_slot = mux.allocate_sdr_relay_slot().unwrap();
+            let creds = build_cnur_v3_credentials(
+                rx_addr,
+                &encode_b64url(&[0x44_u8; 8]),
+                &encode_b64url(&[0x55_u8; 32]),
+                [0x66_u8; 32],
+                1_767_000_000,
+                1200,
+                60,
+            )
+            .unwrap();
+            let v3 = spawn_cnur_v3_relay_client(
+                creds,
+                CnurV3ClientConfig::default(),
+                sdr_slot,
+                None,
+            )
+            .unwrap();
+            // Hoist `AbortCnurV3OnDrop` OUTSIDE `async move`, spawn, and abort IMMEDIATELY
+            // on the very next line (ZERO yields / zero polls)!
+            let owner_guard = AbortCnurV3OnDrop(Some(v3));
+            let v3_owner = tokio::spawn(async move {
+                let _guard = owner_guard;
+                std::future::pending::<()>().await;
+            });
+            v3_owner.abort();
+            let _ = v3_owner.await;
+
+            // Drain any single initial packet sent at spawn before abort, then verify ZERO
+            // retransmit BIND packets arrive over the next 350 ms (CNUR retransmit is at 100/250ms).
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut drain_buf = [0_u8; 2048];
+            while rx_sock.try_recv_from(&mut drain_buf).is_ok() {}
+            let later = tokio::time::timeout(
+                Duration::from_millis(350),
+                rx_sock.recv_from(&mut drain_buf),
+            )
+            .await;
+            assert!(
+                later.is_err(),
+                "unpolled v3_owner.abort() MUST invoke AbortCnurV3OnDrop::drop() and stop CNUR v3 UDP pump"
+            );
+        });
+    }
+
+    #[test]
+    fn r2_p0_03_mbb_closes_stale_secondary_and_keeps_draining_cutoff_guard_active() {
+        use ime_p2p_quic::{P2pMultiProfileServer, UnifiedTrustState};
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_seed = *pc_id.seed();
+        let mob_pk = mob_id.public_key_array();
+        let pc_fp = pc_id.fingerprint_sha384();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let ut = Arc::new(Mutex::new(UnifiedTrustState::default()));
+                ut.lock().unwrap().pair_or_repin_peer(mob_pk);
+                let server = P2pMultiProfileServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    ut,
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                let mut conns = Vec::new();
+                while !stop_srv_bg.load(Ordering::Acquire) {
+                    if let Ok(Ok(Some(peer))) = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        server.accept_multi_profile(),
+                    )
+                    .await
+                    {
+                        let conn = peer.conn;
+                        let wm = peer.wire_mode;
+                        conns.push(conn.clone());
+                        tokio::spawn(async move {
+                            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                                let mut pr = false;
+                                let Ok(env) = read_client_envelope(
+                                    &mut recv,
+                                    wm,
+                                    &mut pr,
+                                    MAX_PAIRING_ENVELOPE_BYTES,
+                                )
+                                .await
+                                else {
+                                    break;
+                                };
+                                if env.kind == PATH_PROMOTE_KIND {
+                                    let req: PathPromoteV2 =
+                                        serde_json::from_str(&env.body).unwrap();
+                                    let mut ps = false;
+                                    let _ = write_client_envelope(
+                                        &mut send,
+                                        wm,
+                                        ChannelKind::ControlBiStream,
+                                        &mut ps,
+                                        &SyncEnvelope {
+                                            kind: PATH_PROMOTE_ACK_KIND.to_owned(),
+                                            revision: 1,
+                                            body: serde_json::to_string(&PathPromoteAckV2 {
+                                                accepted: true,
+                                                promote_generation: req.promote_generation,
+                                            })
+                                            .unwrap(),
+                                        },
+                                        MAX_PATH_PROMOTE_ENVELOPE_BYTES,
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                }
+                            }
+                        });
+                    }
+                }
+                for c in conns {
+                    c.close(0u32.into(), b"done");
+                }
+                server.close();
+            });
+        });
+
+        let srv_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xD5; 16], &mob_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0xD6; 16],
+            device_name: "MbbDrain-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: pc_fp.to_vec(),
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: local_sdr_capabilities(),
+            force_cnsa2_strict: true,
+        });
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), srv_addr.to_string())
+            .unwrap();
+        assert!(session.wakeup_peer());
+
+        let (old_primary_conn, old_sec_conn, _hold_waiter_rx) = {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            let rt = st.rt_arc().unwrap();
+            let pc_rec = PairedPeerRecord::from_mldsa87(pc_id.public_key_array());
+            let (sec_conn, _) = rt
+                .block_on(st.client_v4.connect_multi_profile(
+                    srv_addr,
+                    &pc_rec,
+                    CryptoProfileId::Cnsa2Strict,
+                    AppAlpnNamespace::MiniSdrImeSyncV1,
+                    TransportProfile::UdpRelay,
+                ))
+                .unwrap();
+            let ep = st.sensitive_cutoff.current_epoch();
+            let sec_guard = st.sensitive_cutoff.register_connection(ep, &sec_conn).unwrap();
+            st.attach_secondary_leg(
+                sec_conn.clone(),
+                "UDP_RELAY".to_owned(),
+                CryptoProfileId::Cnsa2Strict,
+                None,
+                Some(sec_guard),
+                1_800_000,
+            )
+            .unwrap();
+
+            // Pin an in-flight waiter so `old_primary_conn` stays in `draining_conns` during MBB!
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            st.datagram_waiters.lock().unwrap().insert(
+                999,
+                DatagramWaiterEntry {
+                    expected_resp_kind: MessageKind::RankResponse,
+                    expected_req_kind: MessageKind::RankRequest,
+                    waiter_seq: 1,
+                    tx,
+                },
+            );
+            let old_pri = st.conn.as_ref().unwrap().clone();
+
+            // MBB upgrade to a new primary (no secondary):
+            let (new_conn, new_wm) = rt
+                .block_on(st.client_v4.connect_multi_profile(
+                    srv_addr,
+                    &pc_rec,
+                    CryptoProfileId::Cnsa2Strict,
+                    AppAlpnNamespace::MiniSdrImeSyncV1,
+                    TransportProfile::Lan,
+                ))
+                .unwrap();
+            let new_guard = st.sensitive_cutoff.register_connection(ep, &new_conn).unwrap();
+            let probed = ProbedCandidate {
+                conn: new_conn,
+                wire_mode: new_wm,
+                negotiated_profile: CryptoProfileId::Cnsa2Strict,
+                peer_fp48: Some(pc_fp),
+                cutoff_guard: Some(new_guard),
+                subkey_fallback_triggered: false,
+                probe: ComputePeerProbe {
+                    device_id: [0xD6; 16],
+                    quic_rtt_ms: 1,
+                    infer_benchmark_ms: 5,
+                    on_ac_power: true,
+                    has_neural: true,
+                },
+                info: ActivePeerInfoFfi {
+                    device_id_hex: format_uuid(&[0xD6; 16]),
+                    device_name: "MbbDrain-PC".to_owned(),
+                    channel: "LAN".to_owned(),
+                    is_lan: true,
+                    rtt_ms: 1,
+                    infer_benchmark_ms: 5,
+                    on_ac_power: true,
+                    has_neural: true,
+                    clipboard_sync_enabled: false,
+                },
+                peer_max_rank_candidate_chars: MAX_RANK_CANDIDATE_CHARS,
+                telemetry_probed: true,
+                relay: None,
+                telemetry: Arc::new(DialAttemptTelemetry::default()),
+                signal_base_url: None,
+            };
+            st.install_probed_winner_with_mbb(probed, true).unwrap();
+
+            assert!(
+                st.secondary_conn.is_none(),
+                "MBB upgrade MUST detach and close stale secondary_conn"
+            );
+            assert!(
+                sec_conn.close_reason().is_some(),
+                "stale secondary_conn MUST be closed on MBB upgrade"
+            );
+            assert!(
+                old_pri.close_reason().is_none(),
+                "draining old_primary_conn must still be alive while waiter is pending"
+            );
+            (old_pri, sec_conn, rx)
+        };
+        let _ = old_sec_conn;
+
+        // Hold `self.p2p` lock to prove lock-free `enter_sensitive()` STILL closes draining `old_primary_conn`!
+        let _hold_p2p_lock = session.p2p.lock().unwrap();
+        let _ = session.sensitive_cutoff.enter_sensitive();
+        assert!(
+            old_primary_conn.close_reason().is_some(),
+            "draining old_conn MUST remain registered in SensitiveCutoffHandle and close lock-free!"
+        );
+        drop(_hold_p2p_lock);
+
+        stop_srv.store(true, Ordering::Release);
+        drop(session);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn r2_p1_01_hub_401_keeps_revoked_qr_excluded_and_drops_relay_secondary() {
+        use ime_p2p_quic::{P2pMultiProfileServer, UnifiedTrustState};
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_a = MlDsa87Identity::generate().unwrap();
+        let pc_b = MlDsa87Identity::generate().unwrap();
+        let pc_a_seed = *pc_a.seed();
+        let mob_pk = mob_id.public_key_array();
+        let pc_a_fp = pc_a.fingerprint_sha384();
+        let pc_b_fp = pc_b.fingerprint_sha384();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_a_seed).unwrap();
+                let ut = Arc::new(Mutex::new(UnifiedTrustState::default()));
+                ut.lock().unwrap().pair_or_repin_peer(mob_pk);
+                let server = P2pMultiProfileServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    ut,
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                let mut conns = Vec::new();
+                while !stop_srv_bg.load(Ordering::Acquire) {
+                    if let Ok(Ok(Some(peer))) = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        server.accept_multi_profile(),
+                    )
+                    .await
+                    {
+                        conns.push(peer.conn);
+                    }
+                }
+                for c in conns {
+                    c.close(0u32.into(), b"done");
+                }
+                server.close();
+            });
+        });
+
+        let srv_addr = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let hub_tok = [0x44_u8; DEVICE_TOKEN_BYTES];
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xE5; 16], &mob_id);
+        blob.device_token = Some(hub_tok);
+        blob.hub_base_url = "http://127.0.0.1:1".to_owned();
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0xE6; 16],
+            device_name: "QR-PC-A".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: pc_a_fp.to_vec(),
+            mldsa87_pubkey: pc_a.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: local_sdr_capabilities(),
+            force_cnsa2_strict: true,
+        });
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), srv_addr.to_string())
+            .unwrap();
+        assert!(session.wakeup_peer());
+
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            // Add a second local QR peer B, then revoke it before Hub 401!
+            st.local_pinned_pubkeys.push(pc_b.public_key_array());
+            st.local_trusted_meta
+                .push((pc_b_fp, [0xE7; 16], "Revoked-QR-PC-B".to_owned()));
+            let rt = st.rt_arc().unwrap();
+            let pc_rec = PairedPeerRecord::from_mldsa87(pc_a.public_key_array());
+            let (sec_conn, _) = rt
+                .block_on(st.client_v4.connect_multi_profile(
+                    srv_addr,
+                    &pc_rec,
+                    CryptoProfileId::Cnsa2Strict,
+                    AppAlpnNamespace::MiniSdrImeSyncV1,
+                    TransportProfile::UdpRelay,
+                ))
+                .unwrap();
+            st.attach_secondary_leg(
+                sec_conn.clone(),
+                "UDP_RELAY".to_owned(),
+                CryptoProfileId::Cnsa2Strict,
+                None,
+                None,
+                1_800_000,
+            )
+            .unwrap();
+
+            // Revoke QR peer B, then trigger Hub 401:
+            st.revoked_pubkey_sha384.insert(pc_b_fp);
+            st.handle_hub_unauthorized(&hub_tok);
+
+            // 1. Revoked QR peer B MUST stay excluded from `trust_state.pinned_pubkeys`!
+            let pinned_fps: Vec<[u8; SHA384_BYTES]> = st
+                .trust_state
+                .lock()
+                .unwrap()
+                .pinned_pubkeys
+                .iter()
+                .map(|k| sha384_bytes(k))
+                .collect();
+            assert!(
+                !pinned_fps.contains(&pc_b_fp),
+                "revoked QR peer must stay excluded after handle_hub_unauthorized"
+            );
+            assert!(pinned_fps.contains(&pc_a_fp));
+            // 2. Relay secondary leg MUST be closed by Hub 401, while QR LAN primary survives!
+            assert!(
+                st.secondary_conn.is_none() && sec_conn.close_reason().is_some(),
+                "relay secondary leg must be torn down on Hub 401"
+            );
+            assert!(
+                st.conn.as_ref().is_some_and(|c| c.close_reason().is_none()),
+                "QR-paired LAN primary must survive Hub 401"
+            );
+            assert!(st.sdr_relay_map_v3.is_none());
+        }
+
+        stop_srv.store(true, Ordering::Release);
+        drop(session);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn r2_p1_02_expired_v3_map_eviction_preserves_rollback_and_equivocation_floor() {
+        use ime_p2p_quic::{ClientPublicKey, ClientSigningKey};
+        use sdr_wire::{RedactedSecretB64, SdrRelayMapNodeV3, SdrRelayMapV3};
+
+        let ck_seed = [0xA7_u8; 32];
+        let sk = ClientSigningKey::from_seed("ck-r2-p1-02", ck_seed).unwrap();
+        let ks = ClientKeySet::new(vec![ClientPublicKey {
+            kid: sk.public_key().kid,
+            pubkey: sk.public_key().pubkey,
+        }])
+        .unwrap();
+        let now_i64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let sign_v3 = |map_seq: i64, obf_byte: u8| -> (SdrRelayMapV3, VerifiedSdrRelayMapV3) {
+            let mut m = SdrRelayMapV3 {
+                version: 3,
+                map_seq,
+                generated_at: now_i64 - 10,
+                expires_at: now_i64 + 3600,
+                nodes: vec![SdrRelayMapNodeV3 {
+                    id: "jp-v3".to_owned(),
+                    region: "jp".to_owned(),
+                    signal_base_url: "http://127.0.0.1:18443".to_owned(),
+                    relay_ws_base_url: "ws://127.0.0.1:18443".to_owned(),
+                    stun_addrs: vec!["127.0.0.1:3478".to_owned()],
+                    udp_relay_addr: "127.0.0.1:3478".to_owned(),
+                    udp_relay_v3_addr: Some("127.0.0.1:3479".to_owned()),
+                    udp_v3_obf_key_b64: Some(RedactedSecretB64::new(encode_b64url(
+                        &[obf_byte; 32],
+                    ))),
+                    priority: 10,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                }],
+                kid: "ck-r2-p1-02".to_owned(),
+                signature_b64: encode_b64url(&[0_u8; 64]),
+                extra_sigs: Vec::new(),
+            };
+            let msg = m.signing_message().unwrap();
+            let sig = sk.sign_domain(b"", &msg);
+            m.signature_b64 = encode_b64url(&sig);
+            let verified =
+                VerifiedSdrRelayMapV3::verify_and_check(&m, &ks, now_i64, true).unwrap();
+            (m, verified)
+        };
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xF5; 16], &mob_id);
+        blob.hub_base_url = "http://127.0.0.1:1".to_owned();
+        blob.device_token = Some([0x77; DEVICE_TOKEN_BYTES]);
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+
+        let (raw5, ver5) = sign_v3(5, 0x11);
+        let (raw4, ver4) = sign_v3(4, 0x11);
+        let (raw5_equiv, ver5_equiv) = sign_v3(5, 0x22);
+        let (raw6, ver6) = sign_v3(6, 0x33);
+
+        let mut slot = session.p2p.lock().unwrap();
+        let st = slot.as_mut().unwrap();
+        assert!(st.apply_verified_sdr_relay_map_v3_in_memory(ver5, raw5));
+        assert_eq!(st.sdr_relay_map_v3_seq, 5);
+
+        // Simulate expired-map eviction (`self.sdr_relay_map_v3 = None`), keeping floor intact!
+        st.sdr_relay_map_v3 = None;
+
+        // 1. Rollback (`map_seq = 4 < 5`) MUST be rejected!
+        assert!(
+            !st.apply_verified_sdr_relay_map_v3_in_memory(ver4, raw4),
+            "rollback map_seq=4 MUST be rejected even after expired map_seq=5 was evicted"
+        );
+        assert!(st.sdr_relay_map_v3.is_none());
+
+        // 2. Same-seq equivocation (`map_seq = 5`, different `content_sha384`) MUST be rejected!
+        assert!(
+            !st.apply_verified_sdr_relay_map_v3_in_memory(ver5_equiv, raw5_equiv),
+            "equivocating map_seq=5 MUST be rejected even after expired map_seq=5 was evicted"
+        );
+        assert!(st.sdr_relay_map_v3.is_none());
+
+        // 3. Legitimate monotonic upgrade (`map_seq = 6`) succeeds and advances floor!
+        assert!(st.apply_verified_sdr_relay_map_v3_in_memory(ver6, raw6));
+        assert_eq!(st.sdr_relay_map_v3_seq, 6);
+        assert!(st.sdr_relay_map_v3.is_some());
+    }
+
+    #[test]
+    fn ca_p1_01_wakeup_peer_auto_attaches_heterogeneous_secondary_leg_and_0ms_blackhole_failover() {
+        use ime_p2p_quic::{P2pMultiProfileServer, UnifiedTrustState};
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_seed = *pc_id.seed();
+        let mob_pk = mob_id.public_key_array();
+        let pc_fp = pc_id.fingerprint_sha384();
+
+        let blackhole_primary = Arc::new(AtomicBool::new(false));
+        let bh_pri_bg = Arc::clone(&blackhole_primary);
+        let secondary_served = Arc::new(AtomicUsize::new(0));
+        let sec_served_bg = Arc::clone(&secondary_served);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
+                let ut = Arc::new(Mutex::new(UnifiedTrustState::default()));
+                ut.lock().unwrap().pair_or_repin_peer(mob_pk);
+
+                let srv_primary = P2pMultiProfileServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    Arc::clone(&ut),
+                )
+                .unwrap();
+                // Prefer true IPv6 loopback for the secondary listener; fall back to distinct IPv4 loopback port.
+                let srv_secondary = P2pMultiProfileServer::bind(
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    Arc::clone(&ut),
+                )
+                .or_else(|_| {
+                    P2pMultiProfileServer::bind(
+                        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                        &pc_ident,
+                        Arc::clone(&ut),
+                    )
+                })
+                .unwrap();
+
+                let pri_addr = srv_primary.local_addr().unwrap();
+                let sec_addr = srv_secondary.local_addr().unwrap();
+                addr_tx.send((pri_addr, sec_addr)).unwrap();
+
+                let spawn_leg_loop =
+                    |conn: P2pConnection,
+                     is_primary: bool,
+                     bh: Arc<AtomicBool>,
+                     sec_hits: Arc<AtomicUsize>| {
+                        tokio::spawn(async move {
+                            while let Ok(raw) = conn.read_datagram().await {
+                                if is_primary && bh.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                let Ok((_h, _ih, frame)) = decode_ime_burst_wire(&raw) else {
+                                    continue;
+                                };
+                                if frame.header.kind != MessageKind::RankRequest {
+                                    continue;
+                                }
+                                let Ok(req) = RankRequestPayload::decode(&frame.payload) else {
+                                    continue;
+                                };
+                                if !is_primary {
+                                    sec_hits.fetch_add(1, Ordering::AcqRel);
+                                }
+                                let scores: Vec<ime_ipc_protocol::RankScorePayload> = req
+                                    .candidates
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, c)| ime_ipc_protocol::RankScorePayload {
+                                        stable_id: c.stable_id,
+                                        score: if i == 0 { 0.99 } else { 0.1 },
+                                    })
+                                    .collect();
+                                let resp = RankResponsePayload {
+                                    context_epoch: req.context_epoch,
+                                    pool_revision: req.pool_revision,
+                                    model_id: "cnime-host-neural".to_owned(),
+                                    model_version: "1".to_owned(),
+                                    inference_us: 100,
+                                    scores,
+                                };
+                                let resp_frame = Frame::new_p2p_v2(
+                                    MessageKind::RankResponse,
+                                    resp.encode().unwrap(),
+                                    frame.header.session_nonce,
+                                    frame.header.request_id,
+                                    frame.header.context_id,
+                                    frame.header.generation,
+                                )
+                                .unwrap();
+                                let msg = encode_ime_burst_message(
+                                    ImeBurstInnerHeaderV1 {
+                                        boot_epoch_id: 9,
+                                        sender_mono_us: 2000,
+                                    },
+                                    &resp_frame.encode_p2p_v2().unwrap(),
+                                )
+                                .unwrap();
+                                let mut tx = SmallBurstFecSender::new(0);
+                                if let Ok((pkts, _)) = tx.encode_burst(
+                                    ChannelKind::ImeBurstDatagram,
+                                    ime_p2p_quic::FecTier::Off,
+                                    1120,
+                                    &[msg],
+                                ) {
+                                    for p in pkts {
+                                        let _ = conn.send_datagram(p);
+                                    }
+                                }
+                            }
+                        });
+                    };
+
+                let mut conns = Vec::new();
+                while !stop_srv_bg.load(Ordering::Acquire) {
+                    tokio::select! {
+                        res = srv_primary.accept_multi_profile() => {
+                            if let Ok(Some(peer)) = res {
+                                let c = peer.conn;
+                                conns.push(c.clone());
+                                spawn_leg_loop(c, true, Arc::clone(&bh_pri_bg), Arc::clone(&sec_served_bg));
+                            }
+                        }
+                        res = srv_secondary.accept_multi_profile() => {
+                            if let Ok(Some(peer)) = res {
+                                let c = peer.conn;
+                                conns.push(c.clone());
+                                spawn_leg_loop(c, false, Arc::clone(&bh_pri_bg), Arc::clone(&sec_served_bg));
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+                for c in conns {
+                    c.close(0u32.into(), b"done");
+                }
+                srv_primary.close();
+                srv_secondary.close();
+            });
+        });
+
+        let (pri_addr, sec_addr) = addr_rx.recv().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xC1; 16], &mob_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0xC2; 16],
+            device_name: "AutoDualLeg-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: pc_fp.to_vec(),
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: local_sdr_capabilities(),
+            force_cnsa2_strict: true,
+        });
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), pri_addr.to_string())
+            .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            slot.as_mut().unwrap().extra_lan_addrs.push(sec_addr);
+        }
+
+        // Production path ONLY: call `session.wakeup_peer()` (NEVER call `attach_secondary_leg()`!).
+        assert!(session.wakeup_peer());
+
+        // Wait for background `secondary_dial_task` to attach the heterogeneous secondary leg!
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut attached_secondary = None;
+        while Instant::now() < deadline {
+            if let Ok(slot) = session.p2p.lock() {
+                if let Some(st) = slot.as_ref() {
+                    if st.secondary_conn.is_some() {
+                        attached_secondary = st.orchestrator.active_secondary();
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            attached_secondary.is_some(),
+            "production wakeup_peer() MUST auto-attach heterogeneous secondary leg via background secondary_dial_task"
+        );
+
+        // Silently blackhole primary -> secondary delivers 0 ms failover!
+        blackhole_primary.store(true, Ordering::Release);
+        let req = RankRequestPayload {
+            context_epoch: 1,
+            pool_revision: 1,
+            syllable_count: 2,
+            normalized_pinyin: "ce shi".to_owned(),
+            left_context: String::new(),
+            deadline_ms: MAX_RANK_DEADLINE_MS,
+            candidates: vec![
+                RankCandidatePayload {
+                    stable_id: 1,
+                    text: "测试".to_owned(),
+                    base_score: 10.0,
+                    base_rank: 0,
+                    consumed_input_bytes: 5,
+                },
+                RankCandidatePayload {
+                    stable_id: 2,
+                    text: "策士".to_owned(),
+                    base_score: 9.0,
+                    base_rank: 1,
+                    consumed_input_bytes: 5,
+                },
+            ],
+        };
+        let frame = Frame::new_p2p_v2(
+            MessageKind::RankRequest,
+            req.encode().unwrap(),
+            1,
+            701,
+            1,
+            1,
+        )
+        .unwrap();
+        let out = session.send_and_await_datagram(&frame, MessageKind::RankResponse, 200);
+        assert!(
+            matches!(out, DatagramOutcome::Received { ref frame, .. } if frame.header.request_id == 701),
+            "auto-attached secondary leg must deliver 0 ms failover while primary is blackholed"
+        );
+        assert!(
+            secondary_served.load(Ordering::Acquire) >= 1,
+            "secondary leg must have served the blackhole failover datagram"
+        );
+
+        // Verify `register_secondary_leg` also records relay `hard_expire_in_ms` cleanly.
+        {
+            let mut orch = PathOrchestrator::new([0x33; 16]);
+            orch.set_redundancy_mode(PathRedundancyMode::ActiveActiveDuplicate);
+            orch.sync_promoted_primary(
+                0,
+                PathCandidate {
+                    conn_id: 1,
+                    kind: PathKind::Lan,
+                    initial_rtt_ms: 2,
+                },
+                1,
+                false,
+            );
+            orch.register_secondary_leg(10, 2, PathKind::UdpRelay, 25, 1_800_000);
+            assert_eq!(orch.active_secondary(), Some((2, PathKind::UdpRelay)));
+        }
+
+        stop_srv.store(true, Ordering::Release);
+        drop(session);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn ca_p1_02_ed25519_tombstones_remove_peer_dir_eviction_hub_401_and_subkey_bind_rejection() {
+        use ime_p2p_quic::{
+            P2pMultiProfileServer, PassportRefreshResult, UnifiedTrustState, VerifiedPeerDirectory,
+            VerifiedPeerDirectoryDevice, VerifiedRelayMap,
+        };
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_a = MlDsa87Identity::generate().unwrap();
+        let pc_b = MlDsa87Identity::generate().unwrap();
+        let pc_c = MlDsa87Identity::generate().unwrap();
+        let pc_d = MlDsa87Identity::generate().unwrap();
+
+        let fp_a = pc_a.fingerprint_sha384();
+        let fp_b = pc_b.fingerprint_sha384();
+        let fp_c = pc_c.fingerprint_sha384();
+        let fp_d = pc_d.fingerprint_sha384();
+        let ed_a: [u8; 32] = pc_a
+            .as_sdr_identity()
+            .ed25519_public_key_bytes()
+            .try_into()
+            .unwrap();
+        let ed_b: [u8; 32] = pc_b
+            .as_sdr_identity()
+            .ed25519_public_key_bytes()
+            .try_into()
+            .unwrap();
+        let ed_c: [u8; 32] = pc_c
+            .as_sdr_identity()
+            .ed25519_public_key_bytes()
+            .try_into()
+            .unwrap();
+        let ed_d: [u8; 32] = pc_d
+            .as_sdr_identity()
+            .ed25519_public_key_bytes()
+            .try_into()
+            .unwrap();
+
+        // (a) `remove_trusted_peer` writes scoped `revoked_ed25519_tombstones`.
+        let mut blob_rm = DeviceCredentialsBlob::new_unlinked([0xA0; 16], &mob_id);
+        blob_rm.trusted_peers.push(TrustedPeer {
+            device_id: [0xA1; 16],
+            device_name: "RemoveMe-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: fp_a.to_vec(),
+            mldsa87_pubkey: pc_a.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some(ed_a),
+            peer_caps: local_sdr_capabilities(),
+            force_cnsa2_strict: false,
+        });
+        let updated_rm_bytes =
+            remove_trusted_peer(blob_rm.to_json_bytes().unwrap(), encode_hex(&[0xA1; 16])).unwrap();
+        let updated_rm = DeviceCredentialsBlob::from_json_bytes(&updated_rm_bytes).unwrap();
+        assert!(updated_rm.trusted_peers.is_empty());
+        assert!(
+            updated_rm.revoked_ed25519_tombstones.iter().any(|t| {
+                t.ed25519_pubkey == ed_a && t.owner_pubkey_sha384 == fp_a.to_vec()
+            }),
+            "remove_trusted_peer MUST record scoped Ed25519 tombstone"
+        );
+
+        // Verify `HubCredentialsUpdate::merge_from` deduplicates by `(ed25519_pubkey, owner_pubkey_sha384)`.
+        let mut u1 = HubCredentialsUpdate::default();
+        u1.revoked_ed25519_tombstones.push(RevokedEd25519TombstoneWire {
+            ed25519_pubkey: ed_a,
+            owner_pubkey_sha384: fp_a.to_vec(),
+        });
+        let mut u2 = HubCredentialsUpdate::default();
+        u2.revoked_ed25519_tombstones.push(RevokedEd25519TombstoneWire {
+            ed25519_pubkey: ed_a,
+            owner_pubkey_sha384: fp_b.to_vec(),
+        });
+        u1.merge_from(u2);
+        assert_eq!(
+            u1.revoked_ed25519_tombstones.len(),
+            2,
+            "merge_from must deduplicate by (ed25519_pubkey, owner_pubkey_sha384), not key alone"
+        );
+
+        // (b) `PeerDirectory` eviction of a `hub_only` peer that bound an Ed25519 subkey in-session
+        //     writes tombstone to `MobileP2pState` + `HubCredentialsUpdate`, merges cleanly into
+        //     persisted blob, clears `peer_ed25519_pubkeys`/`peer_caps`, and evicts `session_pool`.
+        let hub_tok = [0x55; DEVICE_TOKEN_BYTES];
+        let uid = [0x77; 16];
+        let mut blob_dir = DeviceCredentialsBlob::new_unlinked([0xB0; 16], &mob_id);
+        blob_dir.device_token = Some(hub_tok);
+        blob_dir.hub_base_url = "http://127.0.0.1:1".to_owned();
+        blob_dir.user_id = Some(uid);
+        blob_dir.user_epoch = 1;
+        blob_dir.dir_seq = 1;
+        blob_dir.trusted_peers.push(TrustedPeer {
+            device_id: [0xB1; 16],
+            device_name: "HubOnly-Evict-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: fp_b.to_vec(),
+            mldsa87_pubkey: pc_b.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: true,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None, // bound in-session below!
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
+        });
+        blob_dir.trusted_peers.push(TrustedPeer {
+            device_id: [0xB2; 16],
+            device_name: "HubOnly-Stay-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: fp_c.to_vec(),
+            mldsa87_pubkey: pc_c.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: true,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some(ed_c),
+            peer_caps: local_sdr_capabilities(),
+            force_cnsa2_strict: false,
+        });
+        let blob_dir_json = blob_dir.to_json_bytes().unwrap();
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob_dir_json.clone(), String::new())
+            .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            // Simulate in-session subkey binding for peer B!
+            st.peer_ed25519_pubkeys.lock().unwrap().insert(fp_b, ed_b);
+            st.peer_caps
+                .lock()
+                .unwrap()
+                .insert(fp_b, local_sdr_capabilities());
+            let _ = st.session_pool.get_or_create(&fp_b);
+
+            let new_dir = VerifiedPeerDirectory {
+                uid,
+                user_epoch: 1,
+                dir_seq: 2,
+                issued_at: now_unix_secs(),
+                lan_discovery_key: [0x11; LAN_DISCOVERY_KEY_BYTES],
+                raw_sha384: [0x22; SHA384_BYTES],
+                content_sha384: [0x22; SHA384_BYTES],
+                devices: vec![
+                    VerifiedPeerDirectoryDevice {
+                        device_id: [0xB0; 16],
+                        device_name: "Self".to_owned(),
+                        platform: PlatformKind::Android,
+                        can_serve_compute: false,
+                        passport_gen: 1,
+                        protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                        trusted_peer: TrustedPeer {
+                            device_id: [0xB0; 16],
+                            device_name: "Self".to_owned(),
+                            platform: PlatformKind::Android,
+                            can_serve_compute: false,
+                            pubkey_sha384: mob_id.fingerprint_sha384().to_vec(),
+                            mldsa87_pubkey: mob_id.public_key_bytes().to_vec(),
+                            mdns_secret: None,
+                            hub_only: true,
+                            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                            ed25519_pubkey: None,
+                            peer_caps: Vec::new(),
+                            force_cnsa2_strict: false,
+                        },
+                    },
+                    VerifiedPeerDirectoryDevice {
+                        device_id: [0xB2; 16],
+                        device_name: "HubOnly-Stay-PC".to_owned(),
+                        platform: PlatformKind::Windows,
+                        can_serve_compute: true,
+                        passport_gen: 1,
+                        protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                        trusted_peer: TrustedPeer {
+                            device_id: [0xB2; 16],
+                            device_name: "HubOnly-Stay-PC".to_owned(),
+                            platform: PlatformKind::Windows,
+                            can_serve_compute: true,
+                            pubkey_sha384: fp_c.to_vec(),
+                            mldsa87_pubkey: pc_c.public_key_bytes().to_vec(),
+                            mdns_secret: None,
+                            hub_only: true,
+                            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                            ed25519_pubkey: None,
+                            peer_caps: Vec::new(),
+                            force_cnsa2_strict: false,
+                        },
+                    },
+                ],
+            };
+            let refresh_res = PassportRefreshResult {
+                passport: "fresh-pass".to_owned(),
+                passport_expires_at_unix: now_unix_secs() + 3600,
+                peer_directory: new_dir,
+                relay_map: VerifiedRelayMap {
+                    map_seq: 1,
+                    generated_at: now_unix_secs(),
+                    raw_sha384: [0x33; SHA384_BYTES],
+                    content_sha384: [0x33; SHA384_BYTES],
+                    nodes: Vec::new(),
+                },
+                relay_map_envelope: SignedEnvelope {
+                    v: 1,
+                    payload_b64: String::new(),
+                    sigs: Vec::new(),
+                },
+            };
+            assert!(st.apply_passport_refresh_response(&hub_tok, refresh_res));
+            assert!(
+                st.revoked_ed25519_tombstones.lock().unwrap().iter().any(|t| {
+                    t.ed25519_pubkey == ed_b && t.owner_pubkey_sha384 == fp_b.to_vec()
+                }),
+                "evicting hub_only peer with in-session bound subkey MUST record in-memory tombstone"
+            );
+            assert!(
+                !st.peer_ed25519_pubkeys.lock().unwrap().contains_key(&fp_b),
+                "evicted peer B must be removed from peer_ed25519_pubkeys"
+            );
+            assert!(
+                !st.peer_caps.lock().unwrap().contains_key(&fp_b),
+                "evicted peer B must be removed from peer_caps"
+            );
+        }
+        let upd_bytes = session
+            .take_hub_credentials_update_json()
+            .expect("eviction must emit HubCredentialsUpdate");
+        let merged_bytes = merge_hub_credentials_update(blob_dir_json, upd_bytes)
+            .unwrap()
+            .expect("merge must produce updated credentials");
+        let merged_blob = DeviceCredentialsBlob::from_json_bytes(&merged_bytes).unwrap();
+        assert!(
+            merged_blob.revoked_ed25519_tombstones.iter().any(|t| {
+                t.ed25519_pubkey == ed_b && t.owner_pubkey_sha384 == fp_b.to_vec()
+            }),
+            "merged blob MUST persist Ed25519 tombstone for evicted hub_only peer B"
+        );
+
+        // (c) `handle_hub_unauthorized` (401/logout) clears dropped `hub_only` peer C from
+        //     `peer_ed25519_pubkeys`/`peer_caps` WITHOUT writing any permanent tombstone!
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            assert!(st.peer_ed25519_pubkeys.lock().unwrap().contains_key(&fp_c));
+            st.handle_hub_unauthorized(&hub_tok);
+            assert!(
+                !st.peer_ed25519_pubkeys.lock().unwrap().contains_key(&fp_c),
+                "Hub 401 must clear dropped hub_only peer C from peer_ed25519_pubkeys"
+            );
+            assert!(
+                !st.peer_caps.lock().unwrap().contains_key(&fp_c),
+                "Hub 401 must clear dropped hub_only peer C from peer_caps"
+            );
+            assert!(
+                !st.revoked_ed25519_tombstones
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t.ed25519_pubkey == ed_c),
+                "Hub 401/logout MUST NOT write permanent revocation tombstones"
+            );
+        }
+
+        // (d) `configure_p2p_peer` AND `subkey_bind_task` reject binding an Ed25519 subkey
+        //     tombstoned by another owner (`tombstoned_by_other`).
+        let pc_d_seed = *pc_d.seed();
+        let mob_pk = mob_id.public_key_array();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pc_ident = MlDsa87Identity::from_seed(pc_d_seed).unwrap();
+                let ut = Arc::new(Mutex::new(UnifiedTrustState::default()));
+                ut.lock().unwrap().pair_or_repin_peer(mob_pk);
+                let server = P2pMultiProfileServer::bind(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    &pc_ident,
+                    ut,
+                )
+                .unwrap();
+                addr_tx.send(server.local_addr().unwrap()).unwrap();
+                let mut conns = Vec::new();
+                while !stop_srv_bg.load(Ordering::Acquire) {
+                    if let Ok(Ok(Some(peer))) = tokio::time::timeout(
+                        Duration::from_millis(80),
+                        server.accept_multi_profile(),
+                    )
+                    .await
+                    {
+                        let conn = peer.conn;
+                        let wm = peer.wire_mode;
+                        conns.push(conn.clone());
+                        let host_proof = pc_ident
+                            .as_sdr_identity()
+                            .build_ed25519_binding_proof()
+                            .unwrap();
+                        tokio::spawn(async move {
+                            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                                let mut pr = false;
+                                let Ok(env) = read_client_envelope(
+                                    &mut recv,
+                                    wm,
+                                    &mut pr,
+                                    MAX_PAIRING_ENVELOPE_BYTES,
+                                )
+                                .await
+                                else {
+                                    break;
+                                };
+                                if env.kind == SUBKEY_BIND_REQ_KIND {
+                                    let ack = ImeSubkeyBindWireV1::from_proof(
+                                        &host_proof,
+                                        local_sdr_capabilities(),
+                                    );
+                                    let mut ps = false;
+                                    let _ = write_client_envelope(
+                                        &mut send,
+                                        wm,
+                                        ChannelKind::ControlBiStream,
+                                        &mut ps,
+                                        &SyncEnvelope {
+                                            kind: SUBKEY_BIND_ACK_KIND.to_owned(),
+                                            revision: 1,
+                                            body: serde_json::to_string(&ack).unwrap(),
+                                        },
+                                        MAX_PAIRING_ENVELOPE_BYTES,
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                }
+                            }
+                        });
+                    }
+                }
+                for c in conns {
+                    c.close(0u32.into(), b"done");
+                }
+                server.close();
+            });
+        });
+
+        let srv_addr = addr_rx.recv().unwrap();
+        let sess_d = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob_d = DeviceCredentialsBlob::new_unlinked([0xD0; 16], &mob_id);
+        // Tombstone `ed_d` as previously owned by a DIFFERENT peer (`fp_b != fp_d`)!
+        blob_d.record_revoked_ed25519_tombstone(ed_d, &fp_b);
+        blob_d.trusted_peers.push(TrustedPeer {
+            device_id: [0xD1; 16],
+            device_name: "SubkeyCollision-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: fp_d.to_vec(),
+            mldsa87_pubkey: pc_d.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some(ed_d), // MUST be rejected by `configure_p2p_peer`!
+            peer_caps: local_sdr_capabilities(),
+            force_cnsa2_strict: false,
+        });
+        sess_d
+            .configure_p2p_peer(blob_d.to_json_bytes().unwrap(), srv_addr.to_string())
+            .unwrap();
+        {
+            let slot = sess_d.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            assert!(
+                !st.peer_ed25519_pubkeys.lock().unwrap().contains_key(&fp_d),
+                "configure_p2p_peer MUST reject loading an Ed25519 subkey tombstoned by another owner"
+            );
+        }
+        assert!(sess_d.wakeup_peer());
+        std::thread::sleep(Duration::from_millis(250));
+        {
+            let slot = sess_d.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            assert!(
+                !st.peer_ed25519_pubkeys.lock().unwrap().contains_key(&fp_d),
+                "subkey_bind_task MUST reject binding an Ed25519 subkey tombstoned by another owner"
+            );
+        }
+        let upd_d = sess_d
+            .take_hub_credentials_update_json()
+            .and_then(|b| serde_json::from_slice::<HubCredentialsUpdate>(&b).ok());
+        assert!(
+            upd_d.is_none_or(|u| u.bound_ed25519_subkeys.is_empty()),
+            "subkey_bind_task MUST NOT emit bound_ed25519_subkeys delta when tombstoned by another owner"
+        );
+
+        stop_srv.store(true, Ordering::Release);
+        drop(sess_d);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn ca_p1_03_cnur_v3_open_relay_429_503_cooldown_zero_v2_wss_and_400_404_501_10m_backoff_to_v2() {
+        use ime_p2p_quic::{ClientPublicKey, ClientSigningKey, RelayMapNode, VerifiedRelayMap};
+        use sdr_wire::{RedactedSecretB64, SdrRelayMapNodeV3, SdrRelayMapV3};
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let mob_seed = *mob_id.seed();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_pk = pc_id.public_key_array();
+        let pc_fp = pc_id.fingerprint_sha384();
+        let pc_dev_id = [0x99; 16];
+
+        let run_case = |responses: Vec<(u16, String, Option<u64>)>| -> (
+            Vec<String>,
+            Arc<DialAttemptTelemetry>,
+        ) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let bodies_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let bodies_bg = Arc::clone(&bodies_seen);
+            let stop_http = Arc::new(AtomicBool::new(false));
+            let stop_http_bg = Arc::clone(&stop_http);
+            listener.set_nonblocking(true).unwrap();
+
+            let http_thread = std::thread::spawn(move || {
+                let mut idx = 0_usize;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !stop_http_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let mut raw = Vec::new();
+                            let mut buf = [0_u8; 4096];
+                            let mut expected_total: Option<usize> = None;
+                            while let Ok(n) = stream.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                raw.extend_from_slice(&buf[..n]);
+                                if expected_total.is_none() {
+                                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                                        let cl = hdrs
+                                            .lines()
+                                            .find_map(|l| {
+                                                let (k, v) = l.split_once(':')?;
+                                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                                    v.trim().parse::<usize>().ok()
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .unwrap_or(0);
+                                        expected_total = Some(pos + 4 + cl);
+                                    }
+                                }
+                                if expected_total.is_some_and(|tot| raw.len() >= tot) {
+                                    break;
+                                }
+                            }
+                            let req_str = String::from_utf8_lossy(&raw).to_string();
+                            bodies_bg.lock().unwrap().push(req_str);
+                            let (status, body, retry_after) = responses
+                                .get(idx)
+                                .cloned()
+                                .unwrap_or((500, r#"{"code":"unexpected_extra_call"}"#.to_owned(), None));
+                            idx = idx.saturating_add(1);
+                            let ra_hdr = retry_after
+                                .map(|s| format!("Retry-After: {s}\r\n"))
+                                .unwrap_or_default();
+                            let resp = format!(
+                                "HTTP/1.1 {status} Err\r\nContent-Type: application/json\r\n{ra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let sig_url = format!("http://{addr}");
+            let sk = ClientSigningKey::from_seed("ck-ca-p1-03", [0x61; 32]).unwrap();
+            let ks = ClientKeySet::new(vec![ClientPublicKey {
+                kid: sk.public_key().kid,
+                pubkey: sk.public_key().pubkey,
+            }])
+            .unwrap();
+            let now_i64 = now_unix_secs();
+            let mut raw_v3 = SdrRelayMapV3 {
+                version: 3,
+                map_seq: 1,
+                generated_at: now_i64 - 10,
+                expires_at: now_i64 + 3600,
+                nodes: vec![SdrRelayMapNodeV3 {
+                    id: "relay-test-01".to_owned(),
+                    region: "local".to_owned(),
+                    signal_base_url: sig_url.clone(),
+                    relay_ws_base_url: format!("ws://{addr}"),
+                    stun_addrs: vec!["127.0.0.1:3478".to_owned()],
+                    udp_relay_addr: "127.0.0.1:3478".to_owned(),
+                    udp_relay_v3_addr: Some("127.0.0.1:3479".to_owned()),
+                    udp_v3_obf_key_b64: Some(RedactedSecretB64::new(encode_b64url(&[0x42; 32]))),
+                    priority: 10,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                }],
+                kid: "ck-ca-p1-03".to_owned(),
+                signature_b64: encode_b64url(&[0_u8; 64]),
+                extra_sigs: Vec::new(),
+            };
+            let msg = raw_v3.signing_message().unwrap();
+            raw_v3.signature_b64 = encode_b64url(&sk.sign_domain(b"", &msg));
+            let v3_map =
+                VerifiedSdrRelayMapV3::verify_and_check(&raw_v3, &ks, now_i64, true).unwrap();
+
+            let v2_map = VerifiedRelayMap {
+                map_seq: 1,
+                generated_at: now_i64 - 10,
+                raw_sha384: [0x11; SHA384_BYTES],
+                content_sha384: [0x11; SHA384_BYTES],
+                nodes: vec![RelayMapNode {
+                    id: "relay-test-01".to_owned(),
+                    region: "local".to_owned(),
+                    priority: 10,
+                    signal_base_url: sig_url.clone(),
+                    relay_ws_base_url: format!("ws://{addr}"),
+                    stun_addrs: vec!["127.0.0.1:3478".to_owned()],
+                    udp_relay_addr: "127.0.0.1:3478".to_owned(),
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                }],
+            };
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let telem = Arc::new(DialAttemptTelemetry::default());
+            let telem_bg = Arc::clone(&telem);
+            rt.block_on(async move {
+                let mob_local = MlDsa87Identity::from_seed(mob_seed).unwrap();
+                let c4 = Arc::new(
+                    P2pClient::new(
+                        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                        &mob_local,
+                        TrustPolicy::PinnedPubkeys(vec![pc_pk]),
+                    )
+                    .unwrap(),
+                );
+                let mut paired_records = HashMap::new();
+                paired_records.insert(pc_fp, PairedPeerRecord::from_mldsa87(pc_pk));
+                let mut peer_caps = HashMap::new();
+                peer_caps.insert(pc_fp, local_sdr_capabilities());
+                let dp = Arc::new(PeerDialProfileContext {
+                    paired_records,
+                    peer_caps,
+                    force_cnsa2_strict: HashMap::new(),
+                    cutoff: SensitiveCutoffHandle::new(),
+                    start_epoch: 0,
+                });
+                let cctx = Arc::new(DialCloudContext {
+                    self_device_id: [0x88; 16],
+                    passport: Zeroizing::new("test-passport".to_owned()),
+                    relay_map: v2_map,
+                    sdr_relay_map_v3: Some(v3_map),
+                    lan_discovery_key: None,
+                    allow_dev: true,
+                    udp_relay_blocked: false,
+                    cnur_v3_backed_off_fps: HashSet::new(),
+                    cooled_down_nodes: HashMap::new(),
+                });
+                let target = DialTarget {
+                    device_id: Some(pc_dev_id),
+                    relay_target: Some(pc_dev_id),
+                    signal_base_url: Some(sig_url),
+                    peer_nat_type: NatType::Unknown,
+                    fallback_name: "RelayTest-PC".to_owned(),
+                    lan_addrs: Vec::new(),
+                    ipv6_addrs: Vec::new(),
+                    stun_v4: None,
+                    fallback_infer_ms: 5,
+                    fallback_on_ac: true,
+                    has_cloud_telemetry: true,
+                    needs_sync_probe: false,
+                };
+                let trusted_meta: TrustedPeerMetaList =
+                    Arc::new(vec![(pc_fp, pc_dev_id, "RelayTest-PC".to_owned())]);
+                let (_tx, rx) = tokio::sync::watch::channel(0_u64);
+                let res = dial_single_target(
+                    target,
+                    c4.clone(),
+                    None,
+                    Some(cctx),
+                    dp,
+                    trusted_meta,
+                    Arc::new(LocalNicSnapshot::default()),
+                    Arc::new(AtomicBool::new(false)),
+                    telem_bg,
+                    Arc::new(tokio::sync::OnceCell::new()),
+                    None,
+                    None,
+                    rx,
+                    0,
+                )
+                .await;
+                assert!(res.is_none());
+                c4.close();
+            });
+
+            stop_http.store(true, Ordering::Release);
+            http_thread.join().unwrap();
+            let reqs = bodies_seen.lock().unwrap().clone();
+            (reqs, telem)
+        };
+
+        // Case 1: `:3479` `/relay/open` returns HTTP 429 (5th-session / daily quota) ->
+        //         enters node cooldown and sends ZERO subsequent `:3478` v2 or WSS requests!
+        let (reqs_429, telem_429) = run_case(vec![(
+            429,
+            r#"{"error":"session_limit_exceeded","message":"max sessions"}"#.to_owned(),
+            Some(45),
+        )]);
+        assert_eq!(
+            reqs_429.len(),
+            1,
+            "HTTP 429 on :3479 MUST stop immediately with ZERO :3478 v2 or WSS retries"
+        );
+        assert!(telem_429.daily_quota_exceeded.load(Ordering::Acquire));
+        assert!(
+            telem_429
+                .node_cooldowns
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(nid, dur, reason)| nid == "relay-test-01"
+                    && *dur == Duration::from_secs(45)
+                    && *reason == Some(LOCAL_FAIL_DAILY_QUOTA_EXCEEDED))
+        );
+
+        // Case 2: `:3479` `/relay/open` returns HTTP 503 `monthly_fuse_tripped` ->
+        //         enters node cooldown and sends ZERO subsequent `:3478` v2 or WSS requests!
+        let (reqs_503, telem_503) = run_case(vec![(
+            503,
+            r#"{"error":"monthly_fuse_tripped","message":"fuse"}"#.to_owned(),
+            Some(120),
+        )]);
+        assert_eq!(
+            reqs_503.len(),
+            1,
+            "HTTP 503 monthly_fuse_tripped on :3479 MUST stop immediately with ZERO v2/WSS retries"
+        );
+        assert!(telem_503.monthly_fuse_tripped.load(Ordering::Acquire));
+        assert!(
+            telem_503
+                .node_cooldowns
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(nid, dur, reason)| nid == "relay-test-01"
+                    && *dur == Duration::from_secs(120)
+                    && *reason == Some(LOCAL_FAIL_MONTHLY_FUSE_TRIPPED))
+        );
+
+        // Case 3: `:3479` `/relay/open` returns HTTP 400 (unsupported v3) ->
+        //         records 10m `cnur_v3_peer_timeout_fps` backoff AND seamlessly falls back to `:3478` v2!
+        let (reqs_400, telem_400) = run_case(vec![
+            (
+                400,
+                r#"{"error":"bad_request","message":"unknown version"}"#.to_owned(),
+                None,
+            ),
+            (
+                503,
+                r#"{"error":"monthly_fuse_tripped","message":"stop after v2 attempt"}"#.to_owned(),
+                Some(30),
+            ),
+        ]);
+        assert_eq!(
+            reqs_400.len(),
+            2,
+            "HTTP 400 on :3479 MUST fall back to :3478 CNUR v2 (expected 2 calls: v3 then v2)"
+        );
+        assert!(
+            reqs_400[0].contains("\"cnur_version\":3"),
+            "first request must target cnur_version=3, got: {}",
+            reqs_400[0]
+        );
+        assert!(
+            !reqs_400[1].contains("\"cnur_version\":3")
+                && reqs_400[1].contains("\"transport\":\"udp\""),
+            "second request must fall back to :3478 CNUR v2 UDP, got: {}",
+            reqs_400[1]
+        );
+        assert!(
+            telem_400
+                .cnur_v3_peer_timeout_fps
+                .lock()
+                .unwrap()
+                .contains(&pc_fp),
+            "HTTP 400 on :3479 MUST record 10m memory backoff for target_fp"
+        );
+
+        // Case 4: `:3479` `/relay/open` returns HTTP 503 `udp_relay_disabled` ->
+        //         skips `:3478` v2 completely and falls straight to WSS `/relay/open`!
+        let (reqs_udp_off, _telem_udp_off) = run_case(vec![
+            (
+                503,
+                r#"{"error":"udp_relay_disabled","message":"disabled"}"#.to_owned(),
+                None,
+            ),
+            (
+                503,
+                r#"{"error":"monthly_fuse_tripped","message":"stop at wss"}"#.to_owned(),
+                Some(30),
+            ),
+        ]);
+        assert_eq!(
+            reqs_udp_off.len(),
+            2,
+            "HTTP 503 udp_relay_disabled on :3479 MUST skip :3478 v2 and go directly to WSS"
+        );
+        assert!(
+            !reqs_udp_off[1].contains("\"transport\":\"udp\""),
+            "second request after udp_relay_disabled must be WSS (not UDP v2)"
+        );
+    }
+
+    #[test]
+    fn r4_p0_01_outer_abort_during_cnur_v3_wait_bound_cleans_pump_watcher_and_slot() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let rx_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let rx_addr = rx_sock.local_addr().unwrap();
+            let (_mux_sock, mux) = ime_p2p_quic::P2pStunMuxSocket::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            )
+            .unwrap();
+            let sdr_slot = mux.allocate_sdr_relay_slot().unwrap();
+            let virtual_addr = sdr_slot.virtual_addr();
+            assert_eq!(mux.active_relay_slots(), 1);
+
+            let creds = build_cnur_v3_credentials(
+                rx_addr,
+                &encode_b64url(&[0x71_u8; 8]),
+                &encode_b64url(&[0x72_u8; 32]),
+                [0x73_u8; 32],
+                1_767_000_000,
+                1200,
+                60,
+            )
+            .unwrap();
+            let v3 = spawn_cnur_v3_relay_client(
+                creds,
+                CnurV3ClientConfig::default(),
+                sdr_slot,
+                None,
+            )
+            .unwrap();
+
+            let cutoff = SensitiveCutoffHandle::new();
+            let epoch = cutoff.current_epoch();
+            let (v3_cutoff_tx, v3_cutoff_rx) = tokio::sync::watch::channel(false);
+            let notify_guard = SignalBoolOnDrop(v3_cutoff_tx);
+            let v3_watcher = tokio::spawn(async move {
+                let _notify = notify_guard;
+                std::future::pending::<()>().await;
+            });
+            let watcher_abort_id = cutoff
+                .register_relay_abort(epoch, v3_watcher.abort_handle())
+                .expect("register watcher abort");
+
+            let mut setup = CnurV3SetupGuard::new(v3, mux.clone(), virtual_addr);
+            setup.attach_watcher(v3_watcher, cutoff.clone(), watcher_abort_id);
+
+            let outer_task = tokio::spawn(async move {
+                let mut setup = setup;
+                let _ = setup
+                    .v3_handle
+                    .as_mut()
+                    .unwrap()
+                    .wait_bound(Duration::from_millis(CNUR_V3_STAGE1A_BIND_TIMEOUT_MS))
+                    .await;
+            });
+
+            // Wait for the initial BIND packet to arrive so we know `outer_task` is actively
+            // suspended inside `wait_bound(800ms)` when we abort it!
+            let mut first_buf = [0_u8; 2048];
+            let first = tokio::time::timeout(
+                Duration::from_millis(300),
+                rx_sock.recv_from(&mut first_buf),
+            )
+            .await;
+            assert!(first.is_ok(), "CNUR v3 client must emit initial BIND packet");
+
+            // Directly abort `outer_task` (simulating `abort_secondary_dial_task`, `enter_sensitive()`,
+            // or `race_two_tagged` dropping `relay_fut`!).
+            outer_task.abort();
+            let _ = outer_task.await;
+
+            // Give Tokio a brief tick to run aborted watcher Drop, then assert all 3 invariants:
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert!(
+                *v3_cutoff_rx.borrow(),
+                "v3_watcher MUST be aborted and dropped on outer_task abort"
+            );
+            assert!(
+                cutoff.inner.lock().unwrap().relay_aborts.is_empty(),
+                "watcher_abort_id MUST be unregistered from SensitiveCutoffHandle on outer_task abort"
+            );
+            assert_eq!(
+                mux.active_relay_slots(),
+                0,
+                "virtual relay slot MUST be closed on outer_task abort"
+            );
+
+            // Drain any packet that was already in kernel UDP buffer before abort, then assert
+            // ZERO subsequent BIND retransmit packets arrive over 350 ms!
+            let mut drain_buf = [0_u8; 2048];
+            while rx_sock.try_recv_from(&mut drain_buf).is_ok() {}
+            let later = tokio::time::timeout(
+                Duration::from_millis(350),
+                rx_sock.recv_from(&mut drain_buf),
+            )
+            .await;
+            assert!(
+                later.is_err(),
+                "outer_task.abort() during wait_bound MUST stop CNUR v3 UDP pump with zero subsequent packets"
+            );
+        });
     }
 }

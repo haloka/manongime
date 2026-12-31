@@ -3,19 +3,25 @@ package link.socie.ime.p2p
 import uniffi.ime_ffi.RunMode
 
 /**
- * Pure presentation helpers for P2P transport channel labels (`LAN`, `IPv6`, `STUN`, `RELAY`)
- * shared between the keyboard top bar and [link.socie.ime.SettingsActivity].
+ * Pure presentation helpers for P2P transport channel labels (`LAN`, `OVERLAY`, `IPv6`, `STUN`,
+ * `UDP_RELAY`, `RELAY`) shared between the keyboard top bar and [link.socie.ime.SettingsActivity].
  */
 object PeerChannelLabels {
     const val CHANNEL_LAN = "LAN"
+    const val CHANNEL_OVERLAY = "OVERLAY"
     const val CHANNEL_IPV6 = "IPv6"
     const val CHANNEL_STUN = "STUN"
+    const val CHANNEL_UDP_RELAY = "UDP_RELAY"
     const val CHANNEL_RELAY = "RELAY"
 
-    fun isRelay(channel: String?): Boolean = channel == CHANNEL_RELAY
+    fun isRelay(channel: String?): Boolean =
+        channel == CHANNEL_RELAY || channel == CHANNEL_UDP_RELAY
 
     fun isDirectChannel(channel: String?): Boolean =
-        channel == CHANNEL_LAN || channel == CHANNEL_IPV6 || channel == CHANNEL_STUN
+        channel == CHANNEL_LAN ||
+            channel == CHANNEL_OVERLAY ||
+            channel == CHANNEL_IPV6 ||
+            channel == CHANNEL_STUN
 
     fun shortPeerName(name: String?): String {
         val trimmed = name?.trim().orEmpty()
@@ -43,10 +49,25 @@ object PeerChannelLabels {
      */
     fun settingsChannelBadge(channel: String?): String = when (channel) {
         CHANNEL_LAN -> "局域网"
+        CHANNEL_OVERLAY -> "Overlay 直连"
         CHANNEL_IPV6 -> "IPv6 直连"
         CHANNEL_STUN -> "打洞"
+        CHANNEL_UDP_RELAY -> "UDP 密文中继"
         CHANNEL_RELAY -> "中继"
         else -> "打洞"
+    }
+
+    /**
+     * Settings paired-peer metric tier label for an active transport channel.
+     */
+    fun settingsChannelTierLabel(channel: String?): String = when (channel) {
+        CHANNEL_LAN -> "Tier-1 LAN"
+        CHANNEL_OVERLAY -> "Tier-1.5 Overlay"
+        CHANNEL_IPV6 -> "Tier-2 IPv6"
+        CHANNEL_STUN -> "Tier-3 STUN"
+        CHANNEL_UDP_RELAY -> "Tier-3.5 UDP"
+        CHANNEL_RELAY -> "Tier-4 WSS"
+        else -> channel?.ifEmpty { "QUIC" } ?: "QUIC"
     }
 
     /**

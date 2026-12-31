@@ -4,7 +4,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ime_lua::set_local_utc_offset_minutes;
-use ime_p2p_quic::PlatformKind;
+use ime_p2p_quic::{
+    HubError, PlatformKind, RelayError, TransportError, WS_CLOSE_DAILY_QUOTA_EXCEEDED,
+    WS_CLOSE_MONTHLY_FUSE_TRIPPED, WS_CLOSE_PROTOCOL_MISMATCH,
+};
+pub use ime_p2p_quic::{
+    CNIME_NET_PROTOCOL_VERSION, PairingQrVersionCheck, inspect_pairing_qr_version,
+    local_net_protocol_version,
+};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 
@@ -12,13 +19,16 @@ pub use ime_desktop_engine::HostLuaExtension;
 #[allow(unused_imports)]
 pub(crate) use ime_desktop_engine::{HOST_COMPUTE_TELEMETRY, spawn_primary_neural_benchmark};
 pub use ime_p2p_host::{
-    ClipboardPlatformAdapter, ClipboardSyncState, CredentialsStore, CrdtSyncHandler,
-    DEFAULT_P2P_PORT, HostSystemProbe, HubAccountStatusView, HubLinkPollView, LuaApplyHandler,
-    NodeIdChangeHandler, P2pDiagLevel, P2pDiagLogger, P2pHostBridge, P2pPlatformEnv,
-    PairedPhoneItem, PairingPollView, PairingTicketView, PendingLuaView, encode_hex,
+    ClipboardPlatformAdapter, ClipboardSyncState, CrdtSyncHandler, CrdtSyncV3Request,
+    CrdtSyncV3Response, CredentialsStore, DEFAULT_P2P_PORT, HostSystemProbe, HubAccountStatusView,
+    HubLinkPollView, LuaApplyHandler, NodeIdChangeHandler, P2pDiagLevel, P2pDiagLogger,
+    P2pHostBridge, P2pPlatformEnv, PairedPhoneItem, PairingPollView, PairingTicketView,
+    PendingLuaView, SYNC_USERDATA_ACK_CHUNK_V3, SYNC_USERDATA_ACK_DONE_V3, SYNC_USERDATA_CHUNK_V3,
+    SYNC_USERDATA_DONE_V3, SYNC_USERDATA_NEED_FULL_V3, encode_hex,
+    execute_crdt_sync_v3_on_userdata,
 };
 
-use crate::clipboard_watcher::Win32ClipboardAdapter;
+use crate::clipboard_watcher::{SensitiveRefreshHook, Win32ClipboardAdapter};
 use crate::p2p_credentials_store::DpapiCredentialsStore;
 
 const TIME_ZONE_ID_STANDARD: u32 = 1;
@@ -88,10 +98,18 @@ impl P2pDiagLogger for WinHostP2pDiagLogger {
 }
 
 pub(crate) fn windows_p2p_env() -> P2pPlatformEnv {
+    windows_p2p_env_with_sensitive_refresh(None)
+}
+
+pub(crate) fn windows_p2p_env_with_sensitive_refresh(
+    refresh_sensitive: Option<SensitiveRefreshHook>,
+) -> P2pPlatformEnv {
     P2pPlatformEnv {
         probe: Arc::new(Win32SystemProbe),
         credentials: Arc::new(DpapiCredentialsStore),
-        clipboard: Arc::new(Win32ClipboardAdapter),
+        clipboard: Arc::new(Win32ClipboardAdapter::with_sensitive_refresh(
+            refresh_sensitive,
+        )),
     }
 }
 
@@ -126,11 +144,30 @@ impl P2pSwitch {
         lua_apply: Option<LuaApplyHandler>,
         on_node_id: Option<NodeIdChangeHandler>,
     ) -> Self {
+        Self::new_with_all_hooks_and_sensitive_refresh(
+            directory,
+            bind_addr,
+            crdt_sync,
+            lua_apply,
+            on_node_id,
+            None,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn new_with_all_hooks_and_sensitive_refresh(
+        directory: PathBuf,
+        bind_addr: SocketAddr,
+        crdt_sync: Option<CrdtSyncHandler>,
+        lua_apply: Option<LuaApplyHandler>,
+        on_node_id: Option<NodeIdChangeHandler>,
+        refresh_sensitive: Option<SensitiveRefreshHook>,
+    ) -> Self {
         Self(
             ime_p2p_host::P2pSwitch::new_with_all_hooks(
                 directory,
                 bind_addr,
-                windows_p2p_env(),
+                windows_p2p_env_with_sensitive_refresh(refresh_sensitive),
                 crdt_sync,
                 lua_apply,
                 on_node_id,
@@ -142,6 +179,14 @@ impl P2pSwitch {
     pub fn clone_control_handle(&self) -> Self {
         Self(self.0.clone_control_handle())
     }
+
+    pub fn set_sensitive_input_active(&self, active: bool) {
+        self.0.set_sensitive_input_active(active);
+    }
+
+    pub fn tombstone_local_sensitive_clipboard_text(&self, text: &str) {
+        self.0.tombstone_local_sensitive_clipboard_text(text);
+    }
 }
 
 impl Deref for P2pSwitch {
@@ -149,6 +194,188 @@ impl Deref for P2pSwitch {
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+/// Returns a clear Chinese pre-pairing error message when a QR / pasted URI is not compatible
+/// with local `v2`, explicitly naming which side must upgrade. Returns `None` for `CompatibleV2`.
+#[must_use]
+pub fn format_pairing_qr_version_error(check: &PairingQrVersionCheck) -> Option<String> {
+    match check {
+        PairingQrVersionCheck::CompatibleV2 => None,
+        PairingQrVersionCheck::RemoteTooOld {
+            local_pv,
+            remote_pv,
+        } => Some(match remote_pv {
+            Some(r) => format!(
+                "对端配对协议版本过旧（对端 v{r}，本机 v{local_pv}），请先升级对端（手机/另一台设备）的码农输入法至最新版本后再重新生成二维码配对。"
+            ),
+            None => format!(
+                "对端配对协议版本过旧（本机 v{local_pv}），请先升级对端码农输入法至最新版本后再重新配对。"
+            ),
+        }),
+        PairingQrVersionCheck::LocalTooOld {
+            local_pv,
+            remote_pv,
+        } => Some(format!(
+            "本机协议版本过旧（本机 v{local_pv}，对端 v{remote_pv}），请先将本机 Windows 码农输入法升级至最新版本后再进行配对。"
+        )),
+        PairingQrVersionCheck::Malformed { .. } => Some(format!(
+            "配对链接格式无效或已损坏，请确认输入完整的 cnime://pair?v=3&pv={}&... 配对链接。",
+            local_net_protocol_version()
+        )),
+    }
+}
+
+/// Returns `true` when the Hub error requires halting automatic tight reconnect loops
+/// (protocol version mismatch `426`, daily quota `429`, or monthly fuse/table full `503`).
+#[must_use]
+pub fn should_stop_reconnect_for_hub_error(err: &HubError) -> bool {
+    err.is_protocol_version_mismatch()
+        || err.is_daily_quota_exceeded()
+        || err.is_monthly_fuse_or_table_full()
+}
+
+/// Returns `true` when the Relay/Signal error requires halting automatic tight reconnect loops
+/// (`426 protocol_version_mismatch` / WS `4004` or quota/fuse `429`/`503`/`4008`/`4009`).
+#[must_use]
+pub fn should_stop_reconnect_for_relay_error(err: &RelayError) -> bool {
+    err.is_protocol_version_mismatch() || err.is_quota_or_fuse_rejected()
+}
+
+/// Formats a `HubError` into a redacted, actionable Chinese status message.
+#[must_use]
+pub fn format_hub_error_zh(err: &HubError) -> String {
+    let local_pv = local_net_protocol_version();
+    if err.is_protocol_version_mismatch() {
+        return format!(
+            "云端 imehub 协议版本不兼容（HTTP 426 protocol_version_mismatch，本机 v{local_pv}）：请升级本机码农输入法或等待云端升级完成，已停止自动重连。"
+        );
+    }
+    if err.is_daily_quota_exceeded() {
+        let retry = err
+            .retry_after_secs()
+            .map(|s| format!("，请约 {s} 秒后再试"))
+            .unwrap_or_default();
+        return format!(
+            "当日中继流量配额已达上限（HTTP 429 daily_quota_exceeded{retry}），已暂停中继重试；局域网/IPv6/STUN 直连不受影响。"
+        );
+    }
+    if err.is_monthly_fuse_or_table_full() {
+        let retry = err
+            .retry_after_secs()
+            .map(|s| format!("，请约 {s} 秒后再试"))
+            .unwrap_or_default();
+        return format!(
+            "中继节点已触发月度流量熔断或容量上限（HTTP 503{retry}），已暂停中继重试；局域网/IPv6/STUN 直连不受影响。"
+        );
+    }
+    match err {
+        HubError::Status { status: 426, .. } => {
+            "网络代理拦截了协议升级请求（HTTP 426），请检查系统代理或企业防火墙设置。".to_owned()
+        }
+        HubError::Status { status, .. } => {
+            format!("imehub 服务返回异常状态（HTTP {status}），请稍后重试。")
+        }
+        HubError::InvalidUrl(_) => "imehub 服务地址无效。".to_owned(),
+        HubError::Http(_) => "无法连接到 imehub 服务，请检查网络连接。".to_owned(),
+        HubError::Decode(_) | HubError::Envelope(_) => {
+            "imehub 响应校验失败，请确认本机与服务端均为协议 v2 最新版本。".to_owned()
+        }
+        HubError::Crypto(_) => "本地加密凭据校验失败，请检查凭据或重新绑定账号。".to_owned(),
+    }
+}
+
+/// Formats a `RelayError` into a redacted, actionable Chinese status message.
+#[must_use]
+pub fn format_relay_error_zh(err: &RelayError) -> String {
+    let local_pv = local_net_protocol_version();
+    if err.is_protocol_version_mismatch() {
+        return format!(
+            "协同节点协议版本不兼容（本机 v{local_pv}，HTTP 426 / WS {WS_CLOSE_PROTOCOL_MISMATCH}）：已停止该节点重连死循环并进入冷却，请升级本机码农输入法或等待节点升级。"
+        );
+    }
+    match err {
+        RelayError::HttpStatus {
+            status: 429,
+            retry_after_secs,
+            ..
+        } => {
+            let retry = retry_after_secs
+                .map(|s| format!("，请约 {s} 秒后再试"))
+                .unwrap_or_default();
+            format!(
+                "当日中继流量配额已用尽（HTTP 429{retry}），已暂停中继重连；局域网与直连通道不受影响。"
+            )
+        }
+        RelayError::Closed {
+            code: Some(WS_CLOSE_DAILY_QUOTA_EXCEEDED),
+            ..
+        } => format!(
+            "当日中继流量配额已用尽（WS {WS_CLOSE_DAILY_QUOTA_EXCEEDED}），已暂停中继重连；局域网与直连通道不受影响。"
+        ),
+        RelayError::HttpStatus {
+            status: 503,
+            code,
+            retry_after_secs,
+        } if matches!(code.as_str(), "monthly_fuse_tripped" | "quota_table_full") => {
+            let retry = retry_after_secs
+                .map(|s| format!("，请约 {s} 秒后再试"))
+                .unwrap_or_default();
+            format!(
+                "中继节点已触发月度流量熔断或容量保护（HTTP 503 {code}{retry}），已暂停中继重连；局域网与直连通道不受影响。"
+            )
+        }
+        RelayError::Closed {
+            code: Some(WS_CLOSE_MONTHLY_FUSE_TRIPPED),
+            ..
+        } => format!(
+            "中继节点已触发月度流量熔断（WS {WS_CLOSE_MONTHLY_FUSE_TRIPPED}），已暂停中继重连；局域网与直连通道不受影响。"
+        ),
+        RelayError::HttpStatus { status: 426, .. } => {
+            "网络代理拦截了 WebSocket 升级请求（HTTP 426 upgrade_required），正在尝试切换其他通道或请检查代理设置。".to_owned()
+        }
+        RelayError::HttpStatus { status, .. } => {
+            format!("中继节点返回异常状态（HTTP {status}），稍后将按退避策略重试。")
+        }
+        RelayError::Tls(_) => "中继节点 TLS 证书校验失败，请检查系统时间或网络环境。".to_owned(),
+        RelayError::Proxy(_) => "无法通过系统代理连接中继节点，请检查代理配置。".to_owned(),
+        RelayError::ReadyTimeout | RelayError::PongTimeout => {
+            "中继节点响应超时，请检查网络连接。".to_owned()
+        }
+        RelayError::Io(_)
+        | RelayError::Handshake(_)
+        | RelayError::Protocol(_)
+        | RelayError::InvalidUrl(_)
+        | RelayError::FrameTooLarge { .. }
+        | RelayError::Closed { .. } => "中继连接已断开，可优先使用局域网或直连协同。".to_owned(),
+    }
+}
+
+/// Formats a `TransportError` into a redacted Chinese status message without guessing remote
+/// protocol versions on ALPN `0x0178` (`remote == None`).
+#[must_use]
+pub fn format_transport_error_zh(err: &TransportError) -> String {
+    match err {
+        TransportError::ProtocolVersionMismatch {
+            local,
+            remote: Some(r),
+        } if *r < *local => format!(
+            "对端协同协议版本过旧（对端 v{r}，本机 v{local}）：请先升级对端（手机/另一台设备）码农输入法至最新版本。"
+        ),
+        TransportError::ProtocolVersionMismatch {
+            local,
+            remote: Some(r),
+        } => format!(
+            "本机协同协议版本过旧（本机 v{local}，对端 v{r}）：请先升级本机 Windows 码农输入法至最新版本。"
+        ),
+        TransportError::ProtocolVersionMismatch {
+            local,
+            remote: None,
+        } => format!(
+            "协同协议版本不兼容（本机 v{local}，QUIC ALPN 协商失败）：请确认电脑与手机端均已升级到最新版码农输入法（协议 v{local}）。"
+        ),
+        _ => "点对点加密传输连接失败，请检查局域网或跨网连接状态。".to_owned(),
     }
 }
 
@@ -161,17 +388,18 @@ use {
         RankRequestPayload, RankResponsePayload,
     },
     ime_p2p_host::{
-        LuaProposeReq, MAX_SYNC_ENVELOPE_BYTES, UserDataSyncReq, UserDataSyncResp,
-        score_rank_request,
+        LuaProposeReq, MAX_SYNC_ENVELOPE_BYTES, UserDataSyncAckChunkV3, UserDataSyncAckDoneV3,
+        UserDataSyncChunkV3, UserDataSyncDoneV3, score_rank_request,
     },
     ime_p2p_quic::{
         CLIPBOARD_ACK_KIND, CLIPBOARD_DISABLED_KIND, CLIPBOARD_EMPTY_KIND, CLIPBOARD_LATEST_KIND,
-        CLIPBOARD_SYNC_KIND, ClipboardSyncItemV1, ClipboardSyncLatestReqV1,
-        MAX_CLIPBOARD_ENVELOPE_BYTES, MAX_PAIRING_ENVELOPE_BYTES, MAX_PROBE_ENVELOPE_BYTES,
-        MlDsa87Identity, PairAckV2, PairRequestV2, QrPairingTicket, SyncEnvelope, TrustPolicy,
-        decode_proof_b64, derive_sas_code, encode_proof_b64, export_pairing_ekm,
-        format_sas_grouped, read_envelope_frame, recv_cnip_datagram, send_cnip_datagram,
-        write_envelope_frame, write_envelope_frame_with_limit,
+        CLIPBOARD_SYNC_KIND, CNIME_PROTOCOL_MISMATCH_CODE, ClipboardSyncItemV1,
+        ClipboardSyncLatestReqV1, MAX_CLIPBOARD_ENVELOPE_BYTES, MAX_PAIRING_ENVELOPE_BYTES,
+        MAX_PROBE_ENVELOPE_BYTES, MlDsa87Identity, PAIR_ACK_KIND, PAIR_REQUEST_KIND, PairAckV3,
+        PairRequestV3, QrPairingTicket, SyncEnvelope, TrustPolicy, decode_proof_b64,
+        derive_sas_code, encode_proof_b64, export_pairing_ekm, format_sas_grouped,
+        read_envelope_frame, recv_cnip_datagram, send_cnip_datagram, write_envelope_frame,
+        write_envelope_frame_with_limit,
     },
     std::fs,
     std::sync::Mutex,
@@ -315,7 +543,7 @@ mod tests {
         )
         .expect("start bridge");
         let addr = bridge.listen_addr();
-        assert!(bridge.pairing_uri().starts_with("cnime://pair?v=2"));
+        assert!(bridge.pairing_uri().starts_with("cnime://pair?v=3&pv=2&"));
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -363,7 +591,7 @@ mod tests {
                     },
                 ],
             };
-            let frame = Frame::new(
+            let frame = Frame::new_p2p_v2(
                 MessageKind::RankRequest,
                 req.encode().expect("encode req"),
                 1,
@@ -486,7 +714,7 @@ mod tests {
             assert_eq!(req.candidates[0].text.chars().count(), 12);
             assert_eq!(req.candidates[2].text.chars().count(), 9);
 
-            let frame = Frame::new(
+            let frame = Frame::new_p2p_v2(
                 MessageKind::RankRequest,
                 req.encode().expect("encode 9..=12 char req"),
                 1,
@@ -607,7 +835,8 @@ mod tests {
                 &mobile_fp48,
                 &ticket.fingerprint_sha384,
             );
-            let req = PairRequestV2 {
+            let req = PairRequestV3 {
+                protocol_version: CNIME_NET_PROTOCOL_VERSION,
                 device_id_hex: "de".repeat(16),
                 device_name: "SH-51C\x07".to_owned(),
                 platform: PlatformKind::Android,
@@ -617,8 +846,8 @@ mod tests {
             write_envelope_frame(
                 &mut send,
                 &SyncEnvelope {
-                    kind: "pair.request.v2".to_owned(),
-                    revision: 2,
+                    kind: PAIR_REQUEST_KIND.to_owned(),
+                    revision: 3,
                     body: serde_json::to_string(&req).unwrap(),
                 },
             )
@@ -649,7 +878,9 @@ mod tests {
             let ack_env = read_envelope_frame(&mut recv, MAX_PAIRING_ENVELOPE_BYTES)
                 .await
                 .expect("read ack");
-            let ack: PairAckV2 = serde_json::from_str(&ack_env.body).expect("parse ack");
+            assert_eq!(ack_env.kind, PAIR_ACK_KIND);
+            let ack: PairAckV3 = serde_json::from_str(&ack_env.body).expect("parse ack");
+            assert_eq!(ack.protocol_version, CNIME_NET_PROTOCOL_VERSION);
             assert!(ack.accepted);
             let ack_proof = decode_proof_b64(&ack.ack_proof_b64).expect("ack proof");
             verify_pair_ack_proof(
@@ -686,7 +917,7 @@ mod tests {
                     },
                 ],
             };
-            let frame = Frame::new(
+            let frame = Frame::new_p2p_v2(
                 MessageKind::RankRequest,
                 rank_req.encode().unwrap(),
                 1,
@@ -759,12 +990,16 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let store_path = dir.join("user-data.dpapi");
 
-        let pc_store = Arc::new(crate::PersonalizationState::open_configured(&store_path, true, None).unwrap());
+        let (pc_store, crdt_v3_bridge) =
+            crate::PersonalizationState::open_configured_with_crdt_v3(&store_path, true, None)
+                .unwrap();
+        let pc_store = Arc::new(pc_store);
         let lua_applied = Arc::new(Mutex::new(Option::<String>::None));
 
         let switch_crdt = Arc::clone(&pc_store);
+        let switch_bridge = Arc::clone(&crdt_v3_bridge);
         let crdt_cb: CrdtSyncHandler =
-            Arc::new(move |incoming, since_bucket| switch_crdt.sync_crdt_chunks(incoming, since_bucket));
+            Arc::new(move |req| switch_bridge.execute(&switch_crdt, req));
         let switch_lua = Arc::clone(&lua_applied);
         let lua_cb: LuaApplyHandler = Arc::new(move |script| {
             *switch_lua.lock().unwrap() = Some(script.to_owned());
@@ -779,8 +1014,7 @@ mod tests {
         );
         switch.apply(true);
 
-        // Initialize PC creds + node_id + record 5 selections via PersonalizationWrite::Feedback?
-        // Simpler: record 5 selections on PC by applying initial mobile_ud? Wait: let's add_explicit + record_term_selection directly via SyncCrdt chunks!
+        // Initialize PC creds + node_id + seed 5 selections via CRDT v3 bridge.
         let pc_creds = load_credentials(&dir.join("p2p-credentials.dpapi")).unwrap().unwrap();
         let pc_node = ime_user_data::derive_node_id(&pc_creds.device_id);
         pc_store.set_node_id(pc_node);
@@ -792,8 +1026,22 @@ mod tests {
         for _ in 0..5 {
             pc_seed_ud.record_term_selection(pc_tid, 200, false);
         }
-        let seed_chunks = pc_seed_ud.export_sync_chunks(0, 256 * 1024).unwrap();
-        pc_store.sync_crdt_chunks(&seed_chunks, 0).unwrap();
+        pc_seed_ud.mark_persisted();
+        let seed_batch = pc_seed_ud
+            .export_sync_chunks_v2(0, None, None, None, 256 * 1024)
+            .unwrap();
+        crdt_v3_bridge
+            .execute(
+                &pc_store,
+                CrdtSyncV3Request {
+                    incoming_chunks_v2: seed_batch.chunks,
+                    peer_since_seq: 0,
+                    expected_store_id_hex: None,
+                    expected_clear_epoch: None,
+                    expected_clear_all_epoch: None,
+                },
+            )
+            .unwrap();
 
         // Pair mobile client and record 5 selections on phone.
         let ticket_view = switch.begin_pairing_window(Duration::from_secs(60)).unwrap();
@@ -809,20 +1057,18 @@ mod tests {
         for _ in 0..5 {
             mobile_ud.record_term_selection(mob_tid, 201, false);
         }
+        mobile_ud.mark_persisted();
 
         let confirm_thread = {
             let deadline = Instant::now() + Duration::from_secs(5);
-            std::thread::spawn(move || {
-                // External thread polls & accepts pairing? Handled directly via switch below.
-                deadline
-            })
+            std::thread::spawn(move || deadline)
         };
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        rt.block_on(async {
+        let first_ack = rt.block_on(async {
             let client = P2pClient::new(
                 SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
                 &mobile_id,
@@ -841,7 +1087,8 @@ mod tests {
                 &ticket.fingerprint_sha384,
             );
             let (mut s, mut r) = conn.open_bi().await.unwrap();
-            let req = PairRequestV2 {
+            let req = PairRequestV3 {
+                protocol_version: CNIME_NET_PROTOCOL_VERSION,
                 device_id_hex: crate::p2p_host_bridge::encode_hex(&mobile_uuid),
                 device_name: "Pixel-Test".to_owned(),
                 platform: PlatformKind::Android,
@@ -850,8 +1097,8 @@ mod tests {
             write_envelope_frame(
                 &mut s,
                 &SyncEnvelope {
-                    kind: "pair.request.v2".to_owned(),
-                    revision: 2,
+                    kind: PAIR_REQUEST_KIND.to_owned(),
+                    revision: 3,
                     body: serde_json::to_string(&req).unwrap(),
                 },
             )
@@ -867,35 +1114,99 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let ack = read_envelope_frame(&mut r, MAX_PAIRING_ENVELOPE_BYTES).await.unwrap();
-            assert!(serde_json::from_str::<PairAckV2>(&ack.body).unwrap().accepted);
+            assert_eq!(ack.kind, PAIR_ACK_KIND);
+            let ack_body: PairAckV3 = serde_json::from_str(&ack.body).unwrap();
+            assert_eq!(ack_body.protocol_version, CNIME_NET_PROTOCOL_VERSION);
+            assert!(ack_body.accepted);
 
-            // 1. CRDT sync over QUIC bi stream.
-            let mob_chunks = mobile_ud.export_sync_chunks(0, 256 * 1024).unwrap();
-            let sync_req = UserDataSyncReq {
-                since_bucket: 0,
-                chunks_b64: mob_chunks.iter().map(|c| BASE64_STD.encode(c)).collect(),
-            };
+            // 1. CRDT v3 causal sync over QUIC bi stream (CNIMEUDZ chunks + done.v3).
+            let mob_batch = mobile_ud
+                .export_sync_chunks_v2(0, None, None, None, 256 * 1024)
+                .unwrap();
             let (mut ss, mut sr) = conn.open_bi().await.unwrap();
+            for chunk in &mob_batch.chunks {
+                write_envelope_frame(
+                    &mut ss,
+                    &SyncEnvelope {
+                        kind: SYNC_USERDATA_CHUNK_V3.to_owned(),
+                        revision: 3,
+                        body: serde_json::to_string(&UserDataSyncChunkV3 {
+                            chunk_b64: BASE64_STD.encode(chunk),
+                        })
+                        .unwrap(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
             write_envelope_frame(
                 &mut ss,
                 &SyncEnvelope {
-                    kind: "sync.userdata.v1".to_owned(),
-                    revision: 1,
-                    body: serde_json::to_string(&sync_req).unwrap(),
+                    kind: SYNC_USERDATA_DONE_V3.to_owned(),
+                    revision: 3,
+                    body: serde_json::to_string(&UserDataSyncDoneV3 {
+                        chunk_count: mob_batch.chunks.len() as u32,
+                        since_seq: 0,
+                        expected_store_id_hex: None,
+                        expected_clear_epoch: None,
+                        expected_clear_all_epoch: None,
+                    })
+                    .unwrap(),
                 },
             )
             .await
             .unwrap();
             ss.finish().unwrap();
-            let sync_ack = read_envelope_frame(&mut sr, MAX_SYNC_ENVELOPE_BYTES).await.unwrap();
-            assert_eq!(sync_ack.kind, "sync.userdata.ack.v1");
-            let ack_body: UserDataSyncResp = serde_json::from_str(&sync_ack.body).unwrap();
-            let remote_chunks: Vec<Vec<u8>> = ack_body
-                .chunks_b64
-                .iter()
-                .map(|b| BASE64_STD.decode(b).unwrap())
-                .collect();
-            mobile_ud.apply_sync_chunks(&remote_chunks).unwrap();
+
+            let mut remote_chunks = Vec::new();
+            let ack_done: UserDataSyncAckDoneV3 = loop {
+                let env = read_envelope_frame(&mut sr, MAX_SYNC_ENVELOPE_BYTES)
+                    .await
+                    .unwrap();
+                match env.kind.as_str() {
+                    SYNC_USERDATA_ACK_CHUNK_V3 => {
+                        let c: UserDataSyncAckChunkV3 = serde_json::from_str(&env.body).unwrap();
+                        remote_chunks.push(BASE64_STD.decode(c.chunk_b64).unwrap());
+                    }
+                    SYNC_USERDATA_ACK_DONE_V3 => {
+                        break serde_json::from_str(&env.body).unwrap();
+                    }
+                    other => panic!("unexpected sync ack envelope: {other}"),
+                }
+            };
+            assert!(ack_done.changed);
+            assert!(!ack_done.has_more);
+            assert!(ack_done.batch_max_seq > 0);
+            assert_eq!(ack_done.chunk_count as usize, remote_chunks.len());
+            mobile_ud.apply_sync_chunks_v2(&remote_chunks).unwrap();
+
+            // 1b. Second idempotent CRDT v3 sync at the returned watermark -> zero ping-pong chunks!
+            let (mut ss2, mut sr2) = conn.open_bi().await.unwrap();
+            write_envelope_frame(
+                &mut ss2,
+                &SyncEnvelope {
+                    kind: SYNC_USERDATA_DONE_V3.to_owned(),
+                    revision: 3,
+                    body: serde_json::to_string(&UserDataSyncDoneV3 {
+                        chunk_count: 0,
+                        since_seq: ack_done.batch_max_seq,
+                        expected_store_id_hex: Some(ack_done.store_id_hex.clone()),
+                        expected_clear_epoch: Some(ack_done.clear_epoch),
+                        expected_clear_all_epoch: Some(ack_done.clear_all_epoch),
+                    })
+                    .unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+            ss2.finish().unwrap();
+            let ack_env2 = read_envelope_frame(&mut sr2, MAX_SYNC_ENVELOPE_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(ack_env2.kind, SYNC_USERDATA_ACK_DONE_V3);
+            let ack_done2: UserDataSyncAckDoneV3 = serde_json::from_str(&ack_env2.body).unwrap();
+            assert!(!ack_done2.changed);
+            assert_eq!(ack_done2.chunk_count, 0);
 
             // 2. Propose Lua script -> must be queued, NEVER silently applied.
             let lua_script = "function transform_candidates(ctx, list)\n  return list\nend";
@@ -920,6 +1231,7 @@ mod tests {
 
             conn.close(0u32.into(), b"done");
             client.close();
+            ack_done
         });
         let _ = confirm_thread.join();
 
@@ -940,6 +1252,36 @@ mod tests {
             10
         );
 
+        // Verify replacing PC snapshot rotates `store_id` so subsequent sync with old store_id
+        // triggers a clean full resync under the rotated store_id!
+        let mut restored_backup = ime_user_data::UserData::default();
+        restored_backup
+            .add_explicit(ime_user_data::TermInput::new("备份新词", "bei fen xin ci"))
+            .unwrap();
+        pc_store.replace_snapshot(restored_backup).unwrap();
+        let after_restore = crdt_v3_bridge
+            .execute(
+                &pc_store,
+                CrdtSyncV3Request {
+                    incoming_chunks_v2: Vec::new(),
+                    peer_since_seq: first_ack.batch_max_seq,
+                    expected_store_id_hex: Some(first_ack.store_id_hex.clone()),
+                    expected_clear_epoch: Some(first_ack.clear_epoch),
+                    expected_clear_all_epoch: Some(first_ack.clear_all_epoch),
+                },
+            )
+            .unwrap();
+        let CrdtSyncV3Response::Ok {
+            digest,
+            outgoing_chunks_v2,
+            ..
+        } = after_restore
+        else {
+            panic!("expected Ok full resync after store_id rotation");
+        };
+        assert_ne!(digest.store_id_hex, first_ack.store_id_hex);
+        assert!(!outgoing_chunks_v2.is_empty());
+
         // Verify Lua proposal is NOT applied yet, hash-mismatch is rejected, then apply explicitly!
         assert!(lua_applied.lock().unwrap().is_none());
         assert!(!dir.join("rules.lua").exists());
@@ -954,6 +1296,15 @@ mod tests {
         switch.stop();
         drop(switch);
         drop(pc_store);
+
+        // Verify disk snapshot persisted the rotated backup state cleanly.
+        let reopened = crate::user_data_store::UserDataStore::open(&store_path).unwrap();
+        assert_eq!(reopened.data().store_id_hex(), digest.store_id_hex);
+        assert_eq!(
+            reopened.data().query("bei fen xin ci", 4, false).unwrap().len(),
+            1
+        );
+        drop(reopened);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -970,8 +1321,8 @@ mod tests {
 
         let mobile_id = MlDsa87Identity::generate().unwrap();
         let switch = P2pSwitch::new(dir.clone(), SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-        // Default clipboard_sync = false!
-        switch.apply_collaboration_config(true, false);
+        // Default clipboard_sync = false, port_mapping = false!
+        switch.apply_collaboration_config(true, false, false);
         let ticket = switch.begin_pairing_window(Duration::from_secs(60)).unwrap();
         let parsed = QrPairingTicket::from_uri(&ticket.uri).unwrap();
         let server_addr = switch.listen_addr().unwrap();
@@ -1016,9 +1367,10 @@ mod tests {
             write_envelope_frame(
                 &mut s,
                 &SyncEnvelope {
-                    kind: "pair.request.v2".to_owned(),
-                    revision: 2,
-                    body: serde_json::to_string(&PairRequestV2 {
+                    kind: PAIR_REQUEST_KIND.to_owned(),
+                    revision: 3,
+                    body: serde_json::to_string(&PairRequestV3 {
+                        protocol_version: CNIME_NET_PROTOCOL_VERSION,
                         device_id_hex: "11223344556677889900aabbccddeeff".to_owned(),
                         device_name: "Pixel-Clip".to_owned(),
                         platform: PlatformKind::Android,
@@ -1033,7 +1385,10 @@ mod tests {
             let ack = read_envelope_frame(&mut r, MAX_PAIRING_ENVELOPE_BYTES)
                 .await
                 .unwrap();
-            assert_eq!(ack.kind, "pair.ack.v2");
+            assert_eq!(ack.kind, PAIR_ACK_KIND);
+            let ack_body: PairAckV3 = serde_json::from_str(&ack.body).unwrap();
+            assert_eq!(ack_body.protocol_version, CNIME_NET_PROTOCOL_VERSION);
+            assert!(ack_body.accepted);
             let pk = learned_pk.lock().unwrap().unwrap();
             conn.close(0u32.into(), b"paired");
             client.close();
@@ -1075,7 +1430,7 @@ mod tests {
             assert_eq!(disabled_resp.kind, CLIPBOARD_DISABLED_KIND);
 
             // 2. Enable clipboard_sync live -> probe reports true, PC local copy pushes to phone!
-            switch.apply_collaboration_config(true, true);
+            switch.apply_collaboration_config(true, true, false);
             let (_, pong_on) = ime_p2p_quic::probe_peer_rtt(&conn, Duration::from_secs(2))
                 .await
                 .unwrap();
@@ -1306,6 +1661,200 @@ mod tests {
             "P2P diagnostics must reuse runtime-diag.log with zero extra log files"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_protocol_error_formatters_and_reconnect_stop_gates_cover_mismatch_and_quota() {
+        assert_eq!(local_net_protocol_version(), 2);
+
+        // QR pre-pairing version check messages (explicitly naming which side needs upgrading).
+        assert_eq!(
+            format_pairing_qr_version_error(&PairingQrVersionCheck::CompatibleV2),
+            None
+        );
+        let remote_old = format_pairing_qr_version_error(&PairingQrVersionCheck::RemoteTooOld {
+            local_pv: 2,
+            remote_pv: Some(1),
+        })
+        .expect("remote old error");
+        assert!(remote_old.contains("对端") && remote_old.contains("v1") && remote_old.contains("v2"));
+        let local_old = format_pairing_qr_version_error(&PairingQrVersionCheck::LocalTooOld {
+            local_pv: 2,
+            remote_pv: 3,
+        })
+        .expect("local old error");
+        assert!(local_old.contains("本机") && local_old.contains("v3") && local_old.contains("升级"));
+        let malformed = format_pairing_qr_version_error(&PairingQrVersionCheck::Malformed {
+            reason: "secret-nonce-must-not-echo".to_owned(),
+        })
+        .expect("malformed error");
+        assert!(!malformed.contains("secret-nonce-must-not-echo"));
+
+        // HubError classification & stop-reconnect gates.
+        let hub_426_mismatch = HubError::Status {
+            status: 426,
+            code: CNIME_PROTOCOL_MISMATCH_CODE.to_owned(),
+            message: "require v2".to_owned(),
+            retry_after_secs: None,
+        };
+        assert!(should_stop_reconnect_for_hub_error(&hub_426_mismatch));
+        assert!(format_hub_error_zh(&hub_426_mismatch).contains("426"));
+
+        let hub_426_proxy = HubError::Status {
+            status: 426,
+            code: "upgrade_required".to_owned(),
+            message: "proxy stripped Upgrade".to_owned(),
+            retry_after_secs: None,
+        };
+        assert!(!should_stop_reconnect_for_hub_error(&hub_426_proxy));
+        assert!(format_hub_error_zh(&hub_426_proxy).contains("代理"));
+
+        let hub_429 = HubError::Status {
+            status: 429,
+            code: "daily_quota_exceeded".to_owned(),
+            message: "quota".to_owned(),
+            retry_after_secs: Some(300),
+        };
+        assert!(should_stop_reconnect_for_hub_error(&hub_429));
+        let msg_429 = format_hub_error_zh(&hub_429);
+        assert!(msg_429.contains("429") && msg_429.contains("300"));
+
+        let hub_503_fuse = HubError::Status {
+            status: 503,
+            code: "monthly_fuse_tripped".to_owned(),
+            message: "fuse".to_owned(),
+            retry_after_secs: Some(600),
+        };
+        assert!(should_stop_reconnect_for_hub_error(&hub_503_fuse));
+        assert!(format_hub_error_zh(&hub_503_fuse).contains("熔断"));
+
+        // RelayError classification & stop-reconnect gates (426 / 4004 / 429 / 4008 / 503 / 4009).
+        let relay_426 = RelayError::HttpStatus {
+            status: 426,
+            code: CNIME_PROTOCOL_MISMATCH_CODE.to_owned(),
+            retry_after_secs: None,
+        };
+        assert!(should_stop_reconnect_for_relay_error(&relay_426));
+        assert!(format_relay_error_zh(&relay_426).contains("冷却"));
+
+        let relay_4004 = RelayError::Closed {
+            code: Some(WS_CLOSE_PROTOCOL_MISMATCH),
+            reason: "protocol_version_mismatch".to_owned(),
+        };
+        assert!(should_stop_reconnect_for_relay_error(&relay_4004));
+        assert!(format_relay_error_zh(&relay_4004).contains("4004"));
+
+        let relay_4008 = RelayError::Closed {
+            code: Some(WS_CLOSE_DAILY_QUOTA_EXCEEDED),
+            reason: "daily_quota_exceeded".to_owned(),
+        };
+        assert!(should_stop_reconnect_for_relay_error(&relay_4008));
+        assert!(format_relay_error_zh(&relay_4008).contains("4008"));
+
+        let relay_4009 = RelayError::Closed {
+            code: Some(WS_CLOSE_MONTHLY_FUSE_TRIPPED),
+            reason: "monthly_fuse_tripped".to_owned(),
+        };
+        assert!(should_stop_reconnect_for_relay_error(&relay_4009));
+        assert!(format_relay_error_zh(&relay_4009).contains("4009"));
+
+        let relay_426_proxy = RelayError::HttpStatus {
+            status: 426,
+            code: "upgrade_required".to_owned(),
+            retry_after_secs: None,
+        };
+        assert!(!should_stop_reconnect_for_relay_error(&relay_426_proxy));
+        assert!(format_relay_error_zh(&relay_426_proxy).contains("upgrade_required"));
+
+        // TransportError::ProtocolVersionMismatch (ALPN None must not guess remote version).
+        let alpn_err = TransportError::ProtocolVersionMismatch {
+            local: 2,
+            remote: None,
+        };
+        let alpn_msg = format_transport_error_zh(&alpn_err);
+        assert!(alpn_msg.contains("ALPN") && alpn_msg.contains("v2"));
+        assert!(!alpn_msg.contains("v1"));
+    }
+
+    #[test]
+    fn p2p_switch_rejects_mismatched_pair_request_v3_without_burning_window() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "cnime-p2p-mismatch-pair-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let switch = P2pSwitch::new(dir.clone(), SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        switch.apply(true);
+
+        let ticket_view = switch
+            .begin_pairing_window(Duration::from_secs(120))
+            .expect("begin pairing");
+        assert_eq!(
+            inspect_pairing_qr_version(&ticket_view.uri),
+            PairingQrVersionCheck::CompatibleV2
+        );
+        let ticket = QrPairingTicket::from_uri(&ticket_view.uri).expect("parse ticket");
+
+        let mobile_id = MlDsa87Identity::generate().expect("mobile id");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let client = P2pClient::new(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &mobile_id,
+                TrustPolicy::PairingFingerprint {
+                    expected_sha384: ticket.fingerprint_sha384,
+                    learned_pubkey: Arc::new(Mutex::new(None)),
+                },
+            )
+            .expect("client");
+            let conn = client.connect(ticket.addr).await.expect("connect");
+            let (mut send, mut recv) = conn.open_bi().await.expect("open_bi");
+            let wrong_req = PairRequestV3 {
+                protocol_version: 99,
+                device_id_hex: "aa".repeat(16),
+                device_name: "Future-Phone".to_owned(),
+                platform: PlatformKind::Android,
+                proof_b64: encode_proof_b64(&[0x33; 48]),
+            };
+            write_envelope_frame(
+                &mut send,
+                &SyncEnvelope {
+                    kind: PAIR_REQUEST_KIND.to_owned(),
+                    revision: 3,
+                    body: serde_json::to_string(&wrong_req).unwrap(),
+                },
+            )
+            .await
+            .expect("write wrong req");
+            send.finish().expect("finish");
+
+            let ack_env = read_envelope_frame(&mut recv, MAX_PAIRING_ENVELOPE_BYTES)
+                .await
+                .expect("read mismatch ack");
+            assert_eq!(ack_env.kind, PAIR_ACK_KIND);
+            let ack: PairAckV3 = serde_json::from_str(&ack_env.body).expect("parse ack");
+            assert!(!ack.accepted);
+            assert_eq!(ack.protocol_version, CNIME_NET_PROTOCOL_VERSION);
+            assert_eq!(ack.reason.as_deref(), Some(CNIME_PROTOCOL_MISMATCH_CODE));
+
+            conn.close(0u32.into(), b"done");
+            client.close();
+        });
+
+        // Pairing window MUST remain Waiting (never burned by a protocol-mismatched peer).
+        assert!(matches!(
+            switch.poll_pairing_state(),
+            PairingPollView::Waiting { .. }
+        ));
+
+        switch.stop();
         let _ = fs::remove_dir_all(&dir);
     }
 }

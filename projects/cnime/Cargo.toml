@@ -50,18 +50,26 @@ rust-version = "1.88"
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 base64 = { version = "0.22" }
 ferrous-opencc = { version = "=0.4.0" }
+if-addrs = { version = "0.15.0" }
 memmap2 = { version = "=0.9.10" }
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 mlua = { version = "0.12.3", default-features = false, features = ["lua54", "vendored", "send"] }
 libloading = { version = "=0.9.0" }
 mdns-sd = { version = "0.22.1", default-features = false }
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["api-24", "load-dynamic", "ndarray", "std"] }
 ort-sys = { version = "=2.0.0-rc.12", default-features = false, features = ["api-24", "disable-linking", "std"] }
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 rqrr = { version = "0.11.0", default-features = false }
-rustls = { version = "0.23.47", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
 rustls-platform-verifier = { version = "0.7.1", default-features = false }
+sdr-wire = { git = "https://github.com/haloka/mini-sdr.git", rev = "0eecac065df9bd42b691a37d6acd9c3c51db7253" }
+sdr-fec = { git = "https://github.com/haloka/mini-sdr.git", rev = "0eecac065df9bd42b691a37d6acd9c3c51db7253" }
+sdr-crypto = { git = "https://github.com/haloka/mini-sdr.git", rev = "0eecac065df9bd42b691a37d6acd9c3c51db7253" }
+sdr-orchestrator = { git = "https://github.com/haloka/mini-sdr.git", rev = "0eecac065df9bd42b691a37d6acd9c3c51db7253" }
+sdr-udp-relay = { git = "https://github.com/haloka/mini-sdr.git", rev = "0eecac065df9bd42b691a37d6acd9c3c51db7253" }
+sdr-quic = { git = "https://github.com/haloka/mini-sdr.git", rev = "0eecac065df9bd42b691a37d6acd9c3c51db7253" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.151" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }

@@ -3,22 +3,25 @@
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::hmac::{HMAC_SHA384, Key, sign};
 
-use crate::crypto::{MDNS_SECRET_BYTES, MLDSA87_PUBKEY_BYTES, TrustedPeer, encode_hex};
+use crate::crypto::{MDNS_SECRET_BYTES, TrustedPeer, encode_hex};
+use crate::protocol::CNIME_NET_PROTOCOL_VERSION;
 
 pub const MDNS_SERVICE_TYPE: &str = "_manongime._udp.local.";
 pub const MDNS_ROTATION_SECS: u64 = 900;
-const MDNS_DOMAIN_LABEL_LEGACY: &[u8] = b"cnime-mdns-v2";
-const MDNS_DOMAIN_LABEL_SECRET: &[u8] = b"cnime-mdns-v3";
+pub const MDNS_TXT_VERSION_VALUE: &str = "3";
+pub const MDNS_TXT_PV_VALUE: &str = "2";
+const MDNS_DOMAIN_LABEL_V3: &[u8] = b"cnime-mdns-v3";
 
-/// Legacy rotating tag derived from `pc_pubkey[..32]` for backward compatibility with peers
-/// paired prior to `mdns_secret` exchange.
+/// Validates that an incoming mDNS TXT record carries exact `v=3` and `pv=2`.
+/// Mismatched records are silently ignored without persisting any state.
 #[must_use]
-pub fn compute_mdns_tag16(pc_pubkey: &[u8; MLDSA87_PUBKEY_BYTES], unix_secs: u64) -> String {
-    compute_mdns_tag16_legacy_for_slot(pc_pubkey, unix_secs / MDNS_ROTATION_SECS)
+pub fn is_compatible_mdns_txt(v: Option<&str>, pv: Option<&str>) -> bool {
+    v.map(str::trim) == Some(MDNS_TXT_VERSION_VALUE) && pv.map(str::trim) == Some(MDNS_TXT_PV_VALUE)
 }
 
 /// Computes a 16-hex-char (64-bit) rotating anonymous tag derived from a private 32-byte
-/// `mdns_secret` shared only with paired peers (never exposed in TLS certificates).
+/// `mdns_secret` shared only with paired peers and bound to `CNIME_NET_PROTOCOL_VERSION` (2):
+/// `Truncate8(HMAC-SHA-384(secret, "cnime-mdns-v3" || u16_be(2) || u64_be(unix_secs / 900)))`.
 #[must_use]
 pub fn compute_mdns_tag16_from_secret(
     secret: &[u8; MDNS_SECRET_BYTES],
@@ -28,31 +31,18 @@ pub fn compute_mdns_tag16_from_secret(
 }
 
 #[must_use]
-fn compute_mdns_tag16_legacy_for_slot(
-    pc_pubkey: &[u8; MLDSA87_PUBKEY_BYTES],
-    slot: u64,
-) -> String {
-    let key = Key::new(HMAC_SHA384, &pc_pubkey[..32]);
-    let mut msg = Vec::with_capacity(MDNS_DOMAIN_LABEL_LEGACY.len() + 8);
-    msg.extend_from_slice(MDNS_DOMAIN_LABEL_LEGACY);
-    msg.extend_from_slice(&slot.to_be_bytes());
-    let tag = sign(&key, &msg);
-    encode_hex(&tag.as_ref()[..8])
-}
-
-#[must_use]
 fn compute_mdns_tag16_secret_for_slot(secret: &[u8; MDNS_SECRET_BYTES], slot: u64) -> String {
     let key = Key::new(HMAC_SHA384, secret);
-    let mut msg = Vec::with_capacity(MDNS_DOMAIN_LABEL_SECRET.len() + 8);
-    msg.extend_from_slice(MDNS_DOMAIN_LABEL_SECRET);
+    let mut msg = Vec::with_capacity(MDNS_DOMAIN_LABEL_V3.len() + 2 + 8);
+    msg.extend_from_slice(MDNS_DOMAIN_LABEL_V3);
+    msg.extend_from_slice(&CNIME_NET_PROTOCOL_VERSION.to_be_bytes());
     msg.extend_from_slice(&slot.to_be_bytes());
     let tag = sign(&key, &msg);
     encode_hex(&tag.as_ref()[..8])
 }
 
-/// Checks a received `tag16` against all `trusted_peers` across `[slot - 1, slot, slot + 1]`
-/// using constant-time equality. Prefers `peer.mdns_secret` when present and falls back to the
-/// legacy pubkey tag only for legacy peers without `mdns_secret`.
+/// Checks a received `tag16` against all v2 `trusted_peers` across `[slot - 1, slot, slot + 1]`
+/// using constant-time equality strictly over `peer.mdns_secret` (zero `cnime-mdns-v2` legacy fallback).
 #[must_use]
 pub fn match_mdns_tag16<'a>(
     tag16: &str,
@@ -72,25 +62,66 @@ pub fn match_mdns_tag16<'a>(
     ];
 
     for peer in trusted_peers {
-        if let Some(secret) = peer.mdns_secret.as_ref() {
-            if slots.iter().any(|&slot| {
-                let candidate = compute_mdns_tag16_secret_for_slot(secret, slot);
-                verify_slices_are_equal(candidate.as_bytes(), norm_bytes).is_ok()
-            }) {
-                return Some(peer);
-            }
+        if peer.protocol_version != CNIME_NET_PROTOCOL_VERSION {
             continue;
         }
-        let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(peer.mldsa87_pubkey.as_slice())
-        else {
+        let Some(secret) = peer.mdns_secret.as_ref() else {
             continue;
         };
         if slots.iter().any(|&slot| {
-            let candidate = compute_mdns_tag16_legacy_for_slot(&pk, slot);
+            let candidate = compute_mdns_tag16_secret_for_slot(secret, slot);
             verify_slices_are_equal(candidate.as_bytes(), norm_bytes).is_ok()
         }) {
             return Some(peer);
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{MlDsa87Identity, PlatformKind};
+
+    #[test]
+    fn mdns_v3_tag_binds_protocol_version_and_drops_legacy_fallback() {
+        let id = MlDsa87Identity::generate().unwrap();
+        let secret = [0x33_u8; MDNS_SECRET_BYTES];
+        let now = 1_798_516_800_u64;
+        let tag = compute_mdns_tag16_from_secret(&secret, now);
+        assert_eq!(tag.len(), 16);
+
+        let v2_peer = TrustedPeer {
+            device_id: [0x11; 16],
+            device_name: "PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: id.public_key_bytes().to_vec(),
+            mdns_secret: Some(secret),
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
+        };
+        let mut peer_no_secret = v2_peer.clone();
+        peer_no_secret.mdns_secret = None;
+
+        assert!(match_mdns_tag16(&tag, &[peer_no_secret], now).is_none());
+        assert_eq!(
+            match_mdns_tag16(&tag, std::slice::from_ref(&v2_peer), now),
+            Some(&v2_peer)
+        );
+        assert_eq!(
+            match_mdns_tag16(&tag, std::slice::from_ref(&v2_peer), now + MDNS_ROTATION_SECS),
+            Some(&v2_peer)
+        );
+        assert!(match_mdns_tag16(&tag, &[v2_peer], now + MDNS_ROTATION_SECS * 2).is_none());
+
+        assert!(is_compatible_mdns_txt(Some("3"), Some("2")));
+        assert!(!is_compatible_mdns_txt(Some("3"), None));
+        assert!(!is_compatible_mdns_txt(Some("3"), Some("99")));
+        assert!(!is_compatible_mdns_txt(Some("2"), Some("2")));
+    }
 }

@@ -59,6 +59,23 @@ class KeystoreCredentialsStore(context: Context) {
         clearLocked()
     }
 
+    /**
+     * Atomically inspects the stored credentials under [storeLock] and deletes the blob ONLY when
+     * [predicate] returns `true` (zeroizing the decrypted buffer in `finally`), eliminating TOCTOU
+     * races between version inspection and legacy-blob cleanup.
+     */
+    fun clearIfLocked(predicate: (current: ByteArray?) -> Boolean): Boolean =
+        synchronized(storeLock) {
+            val current = loadLocked()
+            try {
+                if (!predicate(current)) return@synchronized false
+                clearLocked()
+                true
+            } finally {
+                current?.fill(0)
+            }
+        }
+
     private fun saveLocked(plaintext: ByteArray) {
         val key = getOrCreateMasterKeyLocked()
         val header = ByteBuffer.allocate(4).putInt(FORMAT_VERSION_V2).array()

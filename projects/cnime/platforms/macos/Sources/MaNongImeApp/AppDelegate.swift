@@ -17,16 +17,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public weak var activeController: MaNongImeController?
 
     private var statusItem: NSStatusItem?
+    private var secureInputTimer: Timer?
     private var clipboardTimer: Timer?
     private var speedDecayTimer: Timer?
     private var mouseDownMonitor: Any?
     private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
     private var lastWrittenRemoteText: String?
+    private var p2pListenWasActive = false
     private var clipboardSyncWasActive = false
-    private var wasSecureEventInputActive = false
+    private var lastSecureEventInputSample = false
+    private var lastPushedSensitiveActive = false
+    private var sawSensitiveSinceLastPasteboardPoll = false
+    private var sensitiveCooldownUntilNs: UInt64 = 0
     private var themeObserver: NSObjectProtocol?
     private var appearanceObservation: NSKeyValueObservation?
     private var sigtermSource: DispatchSourceSignal?
+
+    private static let sensitiveCooldownNs: UInt64 = 1_500_000_000 // 1,500 ms post-sensitive cooldown
 
     private static let concealedPasteboardTypes: [NSPasteboard.PasteboardType] = [
         NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
@@ -45,7 +52,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         setupPanels()
         setupMenuBarStatusItem()
         registerNotifications()
-        updateClipboardSyncTimer()
+        updateCollaborationTimers()
         let connectionName = Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String
             ?? "MaNongIme_1_Connection"
         let bundleID = Bundle.main.bundleIdentifier ?? "com.manongime.inputmethod.MaNongIme"
@@ -53,8 +60,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         Darwin.signal(SIGTERM, SIG_IGN)
         let sigSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         sigSource.setEventHandler { [weak self] in
-            self?.lastWrittenRemoteText = nil
-            self?.wasSecureEventInputActive = false
+            self?.resetSensitiveAndClipboardState(notifyEngine: true)
             self?.engine?.shutdown()
             NSApp.terminate(nil)
         }
@@ -65,10 +71,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public func applicationWillTerminate(_ notification: Notification) {
         sigtermSource?.cancel()
         sigtermSource = nil
+        secureInputTimer?.invalidate()
+        secureInputTimer = nil
         clipboardTimer?.invalidate()
         clipboardTimer = nil
-        lastWrittenRemoteText = nil
-        wasSecureEventInputActive = false
+        resetSensitiveAndClipboardState(notifyEngine: true)
         speedDecayTimer?.invalidate()
         speedDecayTimer = nil
         appearanceObservation?.invalidate()
@@ -130,7 +137,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         guard let engine else { return }
         let bar = StatusBarPanelController(engine: engine)
-        bar.isSecureInputActive = { IsSecureEventInputEnabled() }
+        bar.isSecureInputActive = { [weak self] in
+            self?.observeSecureEventInputNow() ?? IsSecureEventInputEnabled()
+        }
         bar.onToggleField = { [weak self] field, value, intValue in
             guard let self, let engine = self.engine else { return }
             try? engine.setStatusField(field: field, value: value, intValue: intValue)
@@ -218,23 +227,98 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    private func updateClipboardSyncTimer() {
-        let active = engine?.clipboardSyncActive() ?? false
-        if active != clipboardSyncWasActive {
-            clipboardSyncWasActive = active
-            Log.clipboard.notice("phone clipboard sync \(active ? "active" : "inactive", privacy: .public)")
-            if active {
+    private static func isP2pListenerActive(_ engine: MacImeEngine) -> Bool {
+        if engine.clipboardSyncActive() {
+            return true
+        }
+        guard let data = engine.p2pStateJson().data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let listenAddr = obj["listen_addr"] as? String else {
+            return false
+        }
+        return !listenAddr.isEmpty
+    }
+
+    private func resetSensitiveAndClipboardState(notifyEngine: Bool) {
+        lastWrittenRemoteText = nil
+        lastSecureEventInputSample = false
+        sawSensitiveSinceLastPasteboardPoll = false
+        sensitiveCooldownUntilNs = 0
+        if lastPushedSensitiveActive {
+            lastPushedSensitiveActive = false
+            if notifyEngine {
+                engine?.setSensitiveInputContext(active: false)
+            }
+        }
+    }
+
+    /// Synchronously samples `IsSecureEventInputEnabled()`, maintains the sticky pasteboard window
+    /// latch and 1,500 ms post-sensitive cooldown, and pushes state transitions to `MacImeEngine`.
+    @discardableResult
+    public func observeSecureEventInputNow() -> Bool {
+        let nowSecure = IsSecureEventInputEnabled()
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if nowSecure {
+            sawSensitiveSinceLastPasteboardPoll = true
+            sensitiveCooldownUntilNs = nowNs &+ Self.sensitiveCooldownNs
+        } else if lastSecureEventInputSample {
+            // Transition true -> false: anchor a 1,500 ms monotonic post-sensitive cooldown window.
+            sawSensitiveSinceLastPasteboardPoll = true
+            sensitiveCooldownUntilNs = nowNs &+ Self.sensitiveCooldownNs
+        }
+        lastSecureEventInputSample = nowSecure
+
+        let inCooldown = sensitiveCooldownUntilNs != 0 && nowNs < sensitiveCooldownUntilNs
+        if !inCooldown && !nowSecure {
+            sensitiveCooldownUntilNs = 0
+        }
+        let effectiveSensitive = nowSecure || inCooldown
+        if effectiveSensitive != lastPushedSensitiveActive {
+            lastPushedSensitiveActive = effectiveSensitive
+            engine?.setSensitiveInputContext(active: effectiveSensitive)
+        }
+        return nowSecure
+    }
+
+    private func updateCollaborationTimers() {
+        let p2pActive = engine.map { Self.isP2pListenerActive($0) } ?? false
+        let clipActive = engine?.clipboardSyncActive() ?? false
+
+        if p2pActive != p2pListenWasActive {
+            p2pListenWasActive = p2pActive
+        }
+        if p2pActive {
+            observeSecureEventInputNow()
+            if secureInputTimer == nil {
+                // Lightweight 50 ms SecureEventInput sticky sampler runs whenever P2pSwitch is
+                // active (even if clipboard sync is off) so CRDT v3 sensitive-pause stays accurate.
+                let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+                    self?.observeSecureEventInputNow()
+                }
+                timer.tolerance = 0.01
+                RunLoop.main.add(timer, forMode: .common)
+                secureInputTimer = timer
+            }
+        } else {
+            secureInputTimer?.invalidate()
+            secureInputTimer = nil
+            resetSensitiveAndClipboardState(notifyEngine: true)
+        }
+
+        if clipActive != clipboardSyncWasActive {
+            clipboardSyncWasActive = clipActive
+            Log.clipboard.notice("phone clipboard sync \(clipActive ? "active" : "inactive", privacy: .public)")
+            if clipActive {
                 // Only what is copied from now on is shared, not what was copied while sync was off.
                 lastPasteboardChangeCount = NSPasteboard.general.changeCount
-                wasSecureEventInputActive = IsSecureEventInputEnabled()
+                observeSecureEventInputNow()
             } else {
                 // Clear cached remote text and drain all queued remote items so nothing leaks while sync is off.
                 lastWrittenRemoteText = nil
-                wasSecureEventInputActive = false
                 while engine?.takePendingRemoteClipboard() != nil {}
             }
         }
-        if active {
+        if clipActive {
             if clipboardTimer == nil {
                 let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
                     self?.pollPasteboardSync()
@@ -248,24 +332,37 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             clipboardTimer?.invalidate()
             clipboardTimer = nil
             lastWrittenRemoteText = nil
-            wasSecureEventInputActive = false
         }
     }
 
     private func pollPasteboardSync() {
-        let pb = NSPasteboard.general
-        if IsSecureEventInputEnabled() {
-            wasSecureEventInputActive = true
-            return
-        }
-        if wasSecureEventInputActive {
-            wasSecureEventInputActive = false
-            // Skip any pasteboard changes made while SecureEventInput was active; never retroactively sync them.
-            lastPasteboardChangeCount = pb.changeCount
-        }
+        let nowSecure = observeSecureEventInputNow()
         guard let eng = engine else { return }
         guard eng.clipboardSyncActive() else {
-            updateClipboardSyncTimer()
+            updateCollaborationTimers()
+            return
+        }
+
+        let pb = NSPasteboard.general
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let inCooldown = sensitiveCooldownUntilNs != 0 && nowNs < sensitiveCooldownUntilNs
+        let windowTouchedSensitive = nowSecure || inCooldown || sawSensitiveSinceLastPasteboardPoll
+
+        if windowTouchedSensitive {
+            if pb.changeCount != lastPasteboardChangeCount {
+                lastPasteboardChangeCount = pb.changeCount
+                lastWrittenRemoteText = nil
+                if !Self.pasteboardContainsConcealedType(pb),
+                   let text = pb.string(forType: .string),
+                   !text.isEmpty,
+                   text.utf8.count <= 65_536 {
+                    eng.tombstoneLocalSensitiveClipboardText(text: text)
+                }
+            }
+            if !nowSecure && !inCooldown {
+                sawSensitiveSinceLastPasteboardPoll = false
+            }
+            // Guard inbound remote pasteboard writes while sensitive input or cooldown is active.
             return
         }
 
@@ -292,6 +389,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if let remoteText = eng.takePendingRemoteClipboard() {
+            // Re-verify SecureEventInput immediately before mutating the system pasteboard.
+            if observeSecureEventInputNow() || lastPushedSensitiveActive {
+                return
+            }
             pb.clearContents()
             pb.setString(remoteText, forType: .string)
             lastWrittenRemoteText = remoteText
@@ -348,7 +449,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         activeController?.reloadEnginePreferences()
-        updateClipboardSyncTimer()
+        updateCollaborationTimers()
         // "玻璃效果" may have been switched in the settings app (shared defaults suite).
         GlassChrome.defaults.synchronize()
         statusBarPanel?.reloadChrome()
@@ -356,6 +457,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleWorkspaceAppActivation(_ note: Notification) {
+        observeSecureEventInputNow()
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               let bundleID = app.bundleIdentifier else {
             return

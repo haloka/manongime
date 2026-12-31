@@ -10,9 +10,13 @@ import SwiftUI
 public struct SyncAndBackupTabView: View {
     @ObservedObject public var store: SettingsStore
     @State private var showPairingSheet = false
+    @State private var showPairingUriCheckSheet = false
     @State private var showHubSheet = false
     @State private var showLuaReviewSheet = false
     @State private var showResetAllConfirm = false
+    @State private var showResetLegacyCredsConfirm = false
+    @State private var isResettingLegacyCreds = false
+    @State private var resetCredsTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var colorScheme
 
     public init(store: SettingsStore) {
@@ -48,10 +52,72 @@ public struct SyncAndBackupTabView: View {
                             store.refreshP2pState()
                         }
                         .disabled(!store.config.preferences.collaboration.listen)
-
-                    Text("状态：\(store.p2pStatusLine)")
-                        .font(.callout)
+                    Toggle("自动请求路由器端口映射（PCP / NAT-PMP / UPnP）", isOn: $store.config.preferences.collaboration.port_mapping)
+                        .onChange(of: store.config.preferences.collaboration.port_mapping) {
+                            store.saveConfig()
+                            store.refreshP2pState()
+                        }
+                        .disabled(!store.config.preferences.collaboration.listen)
+                    Text("默认关闭；开启后仅映射本机 P2P UDP 端口以提升跨网直连率，120 秒扫码配对窗口仍严格限制仅接受局域网或内网隧道来源。")
+                        .font(.caption)
                         .foregroundColor(SettingsPalette.textMuted(for: colorScheme))
+
+                    HStack(spacing: 8) {
+                        Text("状态：\(store.p2pStatusLine)")
+                            .font(.callout)
+                            .foregroundColor(SettingsPalette.textMuted(for: colorScheme))
+                        Spacer(minLength: 8)
+                        Text("协议 v\(store.netProtocolVersion)")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(SettingsPalette.successText(for: colorScheme))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                Capsule()
+                                    .fill(SettingsPalette.successBg(for: colorScheme))
+                            )
+                    }
+
+                    if store.credentialsNeedsLocalUpgrade {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundColor(.orange)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("检测到更高版本协同凭据（\(store.credentialsFutureVersion.map { "v\($0)" } ?? "新版本")），请升级本机")
+                                    .font(.callout.weight(.semibold))
+                                Text(store.credentialsUpgradeMessage)
+                                    .font(.caption)
+                                    .foregroundColor(SettingsPalette.textMuted(for: colorScheme))
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.12))
+                        .cornerRadius(8)
+                    } else if store.credentialsNeedsRepairing {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(.orange)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("检测到旧版协同凭据（\(store.credentialsLegacyVersion.map { "v\($0)" } ?? "v1")），需升级重配")
+                                        .font(.callout.weight(.semibold))
+                                    Text(store.credentialsRepairMessage)
+                                        .font(.caption)
+                                        .foregroundColor(SettingsPalette.textMuted(for: colorScheme))
+                                }
+                            }
+                            Button("清理旧凭据并重新配对") {
+                                showResetLegacyCredsConfirm = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!store.serverOnline || isResettingLegacyCreds)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.12))
+                        .cornerRadius(8)
+                    }
 
                     if store.pendingLuaScript != nil {
                         HStack {
@@ -74,12 +140,28 @@ public struct SyncAndBackupTabView: View {
                         Button("配对新手机 (扫码)") {
                             showPairingSheet = true
                         }
-                        .disabled(!store.serverOnline || store.p2pDegraded || !store.config.preferences.collaboration.listen)
+                        .disabled(
+                            !store.serverOnline
+                                || store.p2pDegraded
+                                || store.credentialsNeedsRepairing
+                                || store.credentialsNeedsLocalUpgrade
+                                || !store.config.preferences.collaboration.listen
+                        )
+
+                        Button("校验配对链接") {
+                            showPairingUriCheckSheet = true
+                        }
 
                         Button(store.hubLinked ? "管理账号同步 (已登录)" : "登录账本同步 (imehub)") {
                             showHubSheet = true
                         }
-                        .disabled(!store.serverOnline || store.p2pDegraded || (!store.hubLinked && !store.config.preferences.collaboration.listen))
+                        .disabled(
+                            !store.serverOnline
+                                || store.p2pDegraded
+                                || store.credentialsNeedsRepairing
+                                || store.credentialsNeedsLocalUpgrade
+                                || (!store.hubLinked && !store.config.preferences.collaboration.listen)
+                        )
 
                         Button("刷新状态") {
                             store.refreshP2pState()
@@ -103,7 +185,18 @@ public struct SyncAndBackupTabView: View {
                         ForEach(store.pairedDevices) { dev in
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(dev.deviceName) (\(dev.platform))")
+                                    HStack(spacing: 6) {
+                                        Text("\(dev.deviceName) (\(dev.platform))")
+                                        Text("v\(dev.protocolVersion)")
+                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                            .foregroundColor(SettingsPalette.successText(for: colorScheme))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(
+                                                Capsule()
+                                                    .fill(SettingsPalette.successBg(for: colorScheme))
+                                            )
+                                    }
                                     Text("指纹：\(dev.fingerprintShort)")
                                         .font(.caption)
                                         .foregroundColor(SettingsPalette.textMuted(for: colorScheme))
@@ -181,6 +274,15 @@ public struct SyncAndBackupTabView: View {
                                 Capsule()
                                     .stroke(SettingsPalette.border(for: colorScheme), lineWidth: 0.75)
                             )
+                        Text("协议 v\(store.netProtocolVersion)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(SettingsPalette.successText(for: colorScheme))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule()
+                                    .fill(SettingsPalette.successBg(for: colorScheme))
+                            )
                         Spacer()
                         HStack(spacing: 5) {
                             Circle()
@@ -250,11 +352,22 @@ public struct SyncAndBackupTabView: View {
         .sheet(isPresented: $showPairingSheet) {
             PairingQrSheet(store: store, isPresented: $showPairingSheet)
         }
+        .sheet(isPresented: $showPairingUriCheckSheet) {
+            PairingUriCheckSheet(isPresented: $showPairingUriCheckSheet)
+        }
         .sheet(isPresented: $showHubSheet) {
             HubAccountSheet(store: store, isPresented: $showHubSheet)
         }
         .sheet(isPresented: $showLuaReviewSheet) {
             LuaProposalReviewSheet(store: store, isPresented: $showLuaReviewSheet)
+        }
+        .alert("清理旧版协同凭据？", isPresented: $showResetLegacyCredsConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("确认清理并重配", role: .destructive) {
+                resetLegacyCredentialsAsync()
+            }
+        } message: {
+            Text("将移除不兼容的旧版网络协议凭据文件，以便生成纯血 v\(store.netProtocolVersion) 凭据并重新扫码或登录 imehub（不会删除词库、自定义短语或外观配置）。")
         }
         .alert("恢复全部默认设置？", isPresented: $showResetAllConfirm) {
             Button("取消", role: .cancel) {}
@@ -263,6 +376,11 @@ public struct SyncAndBackupTabView: View {
             }
         } message: {
             Text("将把外观、常规、浮动托盘与隐私偏好重置为出厂默认值（不会删除自定义短语与已学习词频）。")
+        }
+        .onDisappear {
+            resetCredsTask?.cancel()
+            resetCredsTask = nil
+            isResettingLegacyCreds = false
         }
     }
 
@@ -280,5 +398,34 @@ public struct SyncAndBackupTabView: View {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         store.applyDataAction(["action": "import_backup", "path": url.path])
+    }
+
+    @MainActor
+    private func resetLegacyCredentialsAsync() {
+        guard !isResettingLegacyCreds else { return }
+        resetCredsTask?.cancel()
+        isResettingLegacyCreds = true
+        let client = store.client
+        resetCredsTask = Task { @MainActor in
+            let errMsg: String? = await Task.detached(priority: .userInitiated) {
+                do {
+                    _ = try client.p2pAction(["action": "reset_legacy_credentials"])
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            }.value
+            guard !Task.isCancelled else {
+                isResettingLegacyCreds = false
+                return
+            }
+            isResettingLegacyCreds = false
+            if let errMsg {
+                store.statusMessage = "清理旧凭据失败：\(errMsg)"
+            } else {
+                store.statusMessage = "已清理旧版协同凭据，请重新扫码配对或登录 imehub"
+            }
+            store.refreshP2pState()
+        }
     }
 }

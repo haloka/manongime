@@ -4,35 +4,36 @@ use std::fmt::{self, Display, Formatter};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use aws_lc_rs::digest::{SHA384, digest};
 use aws_lc_rs::rand as aws_rand;
-use aws_lc_rs::signature::{
-    KeyPair, ML_DSA_87, ML_DSA_87_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use sdr_crypto::{
+    DeviceIdentity, ED25519_PUBKEY_BYTES, Ed25519SubkeyBindingProofV1, PairedPeerRecord,
+    UnifiedTrustState,
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::passport::{
     LAN_DISCOVERY_KEY_BYTES, SignedEnvelope, is_valid_cached_lan_addr,
 };
+use crate::protocol::CNIME_NET_PROTOCOL_VERSION;
 
-pub const MLDSA87_SEED_BYTES: usize = 32;
-pub const MLDSA87_PUBKEY_BYTES: usize = 2592;
-pub const MLDSA87_SIG_BYTES: usize = 4627;
-pub const SHA384_BYTES: usize = 48;
+pub const MLDSA87_SEED_BYTES: usize = sdr_crypto::MLDSA87_SEED_BYTES;
+pub const MLDSA87_PUBKEY_BYTES: usize = sdr_crypto::MLDSA87_PUBKEY_BYTES;
+pub const MLDSA87_SIG_BYTES: usize = sdr_crypto::MLDSA87_SIG_BYTES;
+pub const SHA384_BYTES: usize = sdr_crypto::SHA384_BYTES;
 pub const DEVICE_TOKEN_BYTES: usize = 32;
 pub const MDNS_SECRET_BYTES: usize = 32;
 pub const MAX_REVOKED_ENTRIES: usize = 1024;
 pub const MAX_CACHED_LAN_ADDRS_PER_PEER: usize = 3;
 pub const MAX_CACHED_LAN_PEERS: usize = 32;
-pub const POP_DOMAIN_PREFIX: &[u8] = b"cnime-link-pop-v1";
+/// `VerifyLinkPoP v2` domain prefix (17 bytes, strictly NO trailing `\0`).
+pub const POP_DOMAIN_PREFIX: &[u8] = b"cnime-link-pop-v2";
+/// Exact byte length of `VerifyLinkPoP v2` signed message: `17 + 2 + 16 + 48 = 83`.
+pub const POP_MESSAGE_V2_BYTES: usize = 83;
+/// Clean-Slate `v2` credentials blob version; older `v1` blobs fail closed.
+pub const DEVICE_CREDENTIALS_VERSION: u16 = CNIME_NET_PROTOCOL_VERSION;
 pub const DEFAULT_HUB_BASE_URL: &str = "https://imehub.socie.link";
-
-/// OID 2.16.840.1.101.3.4.3.19 (id-ml-dsa-87) DER-encoded TLV.
-const MLDSA87_OID_TLV: &[u8] = &[
-    0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13,
-];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CryptoError {
@@ -44,6 +45,7 @@ pub enum CryptoError {
     VerificationFailed,
     CertificateEncoding(String),
     UnsupportedCertificateKey,
+    ProtocolVersionMismatch { local: u16, remote: u16 },
     Manifest(String),
 }
 
@@ -60,6 +62,12 @@ impl Display for CryptoError {
             Self::UnsupportedCertificateKey => {
                 write!(f, "certificate does not carry a valid ML-DSA-87 public key")
             }
+            Self::ProtocolVersionMismatch { local, remote } => {
+                write!(
+                    f,
+                    "protocol version mismatch (local v{local}, remote v{remote})"
+                )
+            }
             Self::Manifest(msg) => write!(f, "manifest verification error: {msg}"),
         }
     }
@@ -67,74 +75,78 @@ impl Display for CryptoError {
 
 impl std::error::Error for CryptoError {}
 
-pub struct MlDsa87Identity {
-    seed: [u8; MLDSA87_SEED_BYTES],
-    key_pair: PqdsaKeyPair,
-}
-
-impl Drop for MlDsa87Identity {
-    fn drop(&mut self) {
-        self.seed.zeroize();
+impl From<sdr_crypto::CryptoError> for CryptoError {
+    fn from(value: sdr_crypto::CryptoError) -> Self {
+        match value {
+            sdr_crypto::CryptoError::KeyGeneration => Self::KeyGeneration,
+            sdr_crypto::CryptoError::InvalidSeedLength(n) => Self::InvalidSeedLength(n),
+            sdr_crypto::CryptoError::InvalidPublicKeyLength(n) => Self::InvalidPublicKeyLength(n),
+            sdr_crypto::CryptoError::InvalidSignatureLength(n) => Self::InvalidSignatureLength(n),
+            sdr_crypto::CryptoError::SigningFailed => Self::SigningFailed,
+            sdr_crypto::CryptoError::VerificationFailed => Self::VerificationFailed,
+            sdr_crypto::CryptoError::CertificateEncoding(m) => Self::CertificateEncoding(m),
+            sdr_crypto::CryptoError::UnsupportedCertificateKey => Self::UnsupportedCertificateKey,
+            other => Self::Manifest(other.to_string()),
+        }
     }
 }
+
+/// Thin wrapper over `sdr_crypto::DeviceIdentity` guaranteeing 100% byte-identical
+/// `ML-DSA-87` root public key and `canonical_fp_sha384` while unlocking deterministic
+/// `HMAC-SHA384`-derived `Ed25519` subkeys for `HybridBalanced`.
+pub struct MlDsa87Identity(DeviceIdentity);
 
 impl MlDsa87Identity {
     pub fn generate() -> Result<Self, CryptoError> {
-        let mut seed = [0_u8; MLDSA87_SEED_BYTES];
-        aws_rand::fill(&mut seed).map_err(|_| CryptoError::KeyGeneration)?;
-        let res = Self::from_seed(seed);
-        seed.zeroize();
-        res
+        DeviceIdentity::generate().map(Self).map_err(Into::into)
     }
 
     pub fn from_seed(seed: [u8; MLDSA87_SEED_BYTES]) -> Result<Self, CryptoError> {
-        let key_pair = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &seed)
-            .map_err(|_| CryptoError::KeyGeneration)?;
-        Ok(Self { seed, key_pair })
+        DeviceIdentity::from_seed(seed).map(Self).map_err(Into::into)
     }
 
     pub fn from_seed_slice(seed: &[u8]) -> Result<Self, CryptoError> {
-        let mut arr: [u8; MLDSA87_SEED_BYTES] = seed
-            .try_into()
-            .map_err(|_| CryptoError::InvalidSeedLength(seed.len()))?;
-        let res = Self::from_seed(arr);
-        arr.zeroize();
-        res
+        DeviceIdentity::from_seed_slice(seed)
+            .map(Self)
+            .map_err(Into::into)
+    }
+
+    #[must_use]
+    pub fn as_sdr_identity(&self) -> &DeviceIdentity {
+        &self.0
     }
 
     #[must_use]
     pub fn seed(&self) -> &[u8; MLDSA87_SEED_BYTES] {
-        &self.seed
+        self.0.seed()
     }
 
     #[must_use]
     pub fn public_key_bytes(&self) -> &[u8] {
-        self.key_pair.public_key().as_ref()
+        self.0.public_key_bytes()
     }
 
     #[must_use]
     pub fn public_key_array(&self) -> [u8; MLDSA87_PUBKEY_BYTES] {
-        self.public_key_bytes()
-            .try_into()
-            .expect("aws-lc-rs ML-DSA-87 public key must be 2592 bytes")
+        self.0.public_key_array()
+    }
+
+    #[must_use]
+    pub fn ed25519_public_key_array(&self) -> [u8; ED25519_PUBKEY_BYTES] {
+        self.0.ed25519_public_key_array()
     }
 
     #[must_use]
     pub fn fingerprint_sha384(&self) -> [u8; SHA384_BYTES] {
-        sha384_bytes(self.public_key_bytes())
+        self.0.fingerprint_sha384()
+    }
+
+    pub fn build_ed25519_binding_proof(&self) -> Result<Ed25519SubkeyBindingProofV1, CryptoError> {
+        self.0.build_ed25519_binding_proof().map_err(Into::into)
     }
 
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let mut sig = vec![0_u8; MLDSA87_SIG_BYTES];
-        let written = self
-            .key_pair
-            .sign(message, &mut sig)
-            .map_err(|_| CryptoError::SigningFailed)?;
-        sig.truncate(written);
-        if sig.len() != MLDSA87_SIG_BYTES {
-            return Err(CryptoError::InvalidSignatureLength(sig.len()));
-        }
-        Ok(sig)
+        self.0.sign(message).map_err(Into::into)
     }
 
     pub fn sign_link_pop(
@@ -150,54 +162,15 @@ impl MlDsa87Identity {
         &self,
         subject_alt_name: &str,
     ) -> Result<(CertificateDer<'static>, Arc<PrivateKeyDer<'static>>), CryptoError> {
-        let pkcs8 = self
-            .key_pair
-            .to_pkcs8v1()
-            .map_err(|_| CryptoError::CertificateEncoding("to_pkcs8v1 failed".to_owned()))?;
-        let pkcs8_der = PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec());
-
-        let mut params = rcgen::CertificateParams::new(vec![subject_alt_name.to_owned()])
-            .map_err(|e| CryptoError::CertificateEncoding(e.to_string()))?;
-        params.not_before = rcgen::date_time_ymd(2025, 1, 1);
-        params.not_after = rcgen::date_time_ymd(2036, 1, 1);
-        params.distinguished_name = rcgen::DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, subject_alt_name);
-        let cert = params
-            .self_signed(&MlDsa87RcgenSigner(self))
-            .map_err(|e| CryptoError::CertificateEncoding(e.to_string()))?;
-        Ok((
-            cert.der().clone(),
-            Arc::new(PrivateKeyDer::Pkcs8(pkcs8_der)),
-        ))
-    }
-}
-
-struct MlDsa87RcgenSigner<'a>(&'a MlDsa87Identity);
-
-impl rcgen::PublicKeyData for MlDsa87RcgenSigner<'_> {
-    fn der_bytes(&self) -> &[u8] {
-        self.0.public_key_bytes()
-    }
-
-    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        &rcgen::PKCS_ML_DSA_87
-    }
-}
-
-impl rcgen::SigningKey for MlDsa87RcgenSigner<'_> {
-    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        self.0.sign(msg).map_err(|_| rcgen::Error::RemoteKeyError)
+        self.0
+            .generate_self_signed_cert(subject_alt_name)
+            .map_err(Into::into)
     }
 }
 
 #[must_use]
 pub fn sha384_bytes(data: &[u8]) -> [u8; SHA384_BYTES] {
-    let out = digest(&SHA384, data);
-    out.as_ref()
-        .try_into()
-        .expect("SHA-384 digest must be 48 bytes")
+    sdr_crypto::sha384_bytes(data)
 }
 
 pub fn generate_device_id() -> Result<[u8; 16], CryptoError> {
@@ -215,25 +188,21 @@ pub fn generate_mdns_secret() -> Result<[u8; MDNS_SECRET_BYTES], CryptoError> {
     Ok(secret)
 }
 
+/// Builds the exact 83-byte `VerifyLinkPoP v2` ML-DSA-87 signing message:
+/// `[0..17] b"cnime-link-pop-v2" | [17..19] 0x0002 (u16 BE) | [19..35] link_id | [35..83] challenge`.
 #[must_use]
 pub fn build_pop_message(link_id: &[u8; 16], challenge: &[u8; SHA384_BYTES]) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(POP_DOMAIN_PREFIX.len() + 16 + SHA384_BYTES);
+    let mut msg = Vec::with_capacity(POP_MESSAGE_V2_BYTES);
     msg.extend_from_slice(POP_DOMAIN_PREFIX);
+    msg.extend_from_slice(&CNIME_NET_PROTOCOL_VERSION.to_be_bytes());
     msg.extend_from_slice(link_id);
     msg.extend_from_slice(challenge);
+    debug_assert_eq!(msg.len(), POP_MESSAGE_V2_BYTES);
     msg
 }
 
 pub fn verify_mldsa87(pubkey: &[u8], message: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
-    if pubkey.len() != MLDSA87_PUBKEY_BYTES {
-        return Err(CryptoError::InvalidPublicKeyLength(pubkey.len()));
-    }
-    if signature.len() != MLDSA87_SIG_BYTES {
-        return Err(CryptoError::InvalidSignatureLength(signature.len()));
-    }
-    let pk = UnparsedPublicKey::new(&ML_DSA_87, pubkey);
-    pk.verify(message, signature)
-        .map_err(|_| CryptoError::VerificationFailed)
+    sdr_crypto::verify_mldsa87(pubkey, message, signature).map_err(Into::into)
 }
 
 pub fn verify_link_pop(
@@ -250,132 +219,7 @@ pub fn verify_link_pop(
 pub fn extract_mldsa87_pubkey_from_cert(
     cert_der: &[u8],
 ) -> Result<[u8; MLDSA87_PUBKEY_BYTES], CryptoError> {
-    let (cert_body, outer_rest) = der_read_tlv(cert_der, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("outer cert".to_owned()))?;
-    if !outer_rest.is_empty() {
-        return Err(CryptoError::UnsupportedCertificateKey);
-    }
-    let (tbs_tlv, after_tbs) = der_read_tlv_with_outer(cert_body, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("tbs outer".to_owned()))?;
-    // Verify trailing Certificate fields (`signatureAlgorithm` SEQUENCE + `signatureValue` BIT STRING)
-    // with no trailing garbage bytes.
-    let (_, after_outer_sig_alg) = der_read_tlv_with_outer(after_tbs, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("outer sig_alg".to_owned()))?;
-    let (_, cert_rest) = der_read_tlv_with_outer(after_outer_sig_alg, 0x03)
-        .map_err(|_| CryptoError::CertificateEncoding("outer sig_val".to_owned()))?;
-    if !cert_rest.is_empty() {
-        return Err(CryptoError::UnsupportedCertificateKey);
-    }
-
-    let (mut tbs, tbs_outer_rest) = der_read_tlv(tbs_tlv, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("tbs body".to_owned()))?;
-    if !tbs_outer_rest.is_empty() {
-        return Err(CryptoError::UnsupportedCertificateKey);
-    }
-
-    // Optional explicit [0] version
-    if tbs.first().copied() == Some(0xA0) {
-        let (_, rest) = der_read_tlv_with_outer(tbs, 0xA0)
-            .map_err(|_| CryptoError::CertificateEncoding("version".to_owned()))?;
-        tbs = rest;
-    }
-    // serialNumber (INTEGER)
-    let (_, rest) = der_read_tlv_with_outer(tbs, 0x02)
-        .map_err(|_| CryptoError::CertificateEncoding("serial".to_owned()))?;
-    // signature AlgorithmIdentifier (SEQUENCE)
-    let (_, rest) = der_read_tlv_with_outer(rest, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("sig_alg".to_owned()))?;
-    // issuer (SEQUENCE)
-    let (_, rest) = der_read_tlv_with_outer(rest, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("issuer".to_owned()))?;
-    // validity (SEQUENCE)
-    let (_, rest) = der_read_tlv_with_outer(rest, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("validity".to_owned()))?;
-    // subject (SEQUENCE)
-    let (_, rest) = der_read_tlv_with_outer(rest, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("subject".to_owned()))?;
-    // subjectPublicKeyInfo (SEQUENCE)
-    let (spki_tlv, _) = der_read_tlv_with_outer(rest, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("spki".to_owned()))?;
-    let (spki_body, spki_outer_rest) = der_read_tlv(spki_tlv, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("spki body".to_owned()))?;
-    if !spki_outer_rest.is_empty() {
-        return Err(CryptoError::UnsupportedCertificateKey);
-    }
-
-    let (alg_tlv, after_alg) = der_read_tlv_with_outer(spki_body, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("spki alg".to_owned()))?;
-    let (alg_seq_body, alg_outer_rest) = der_read_tlv(alg_tlv, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("spki alg body".to_owned()))?;
-    if !alg_outer_rest.is_empty() || alg_seq_body != MLDSA87_OID_TLV {
-        return Err(CryptoError::UnsupportedCertificateKey);
-    }
-
-    let (bit_str_body, spki_rest) = der_read_tlv(after_alg, 0x03)
-        .map_err(|_| CryptoError::CertificateEncoding("spki bitstring".to_owned()))?;
-    if !spki_rest.is_empty()
-        || bit_str_body.len() != 1 + MLDSA87_PUBKEY_BYTES
-        || bit_str_body[0] != 0x00
-    {
-        return Err(CryptoError::UnsupportedCertificateKey);
-    }
-    let pk: [u8; MLDSA87_PUBKEY_BYTES] = bit_str_body[1..]
-        .try_into()
-        .map_err(|_| CryptoError::UnsupportedCertificateKey)?;
-    Ok(pk)
-}
-
-fn der_read_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), CryptoError> {
-    if input.is_empty() || input[0] != expected_tag {
-        return Err(CryptoError::UnsupportedCertificateKey);
-    }
-    let (len, hdr_len) = der_read_len(&input[1..])?;
-    let start = 1 + hdr_len;
-    let end = start
-        .checked_add(len)
-        .ok_or(CryptoError::UnsupportedCertificateKey)?;
-    if end > input.len() {
-        return Err(CryptoError::UnsupportedCertificateKey);
-    }
-    Ok((&input[start..end], &input[end..]))
-}
-
-fn der_read_tlv_with_outer(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), CryptoError> {
-    if input.is_empty() || input[0] != expected_tag {
-        return Err(CryptoError::UnsupportedCertificateKey);
-    }
-    let (len, hdr_len) = der_read_len(&input[1..])?;
-    let end = 1usize
-        .checked_add(hdr_len)
-        .and_then(|v| v.checked_add(len))
-        .ok_or(CryptoError::UnsupportedCertificateKey)?;
-    if end > input.len() {
-        return Err(CryptoError::UnsupportedCertificateKey);
-    }
-    Ok((&input[..end], &input[end..]))
-}
-
-fn der_read_len(input: &[u8]) -> Result<(usize, usize), CryptoError> {
-    let first = *input.first().ok_or(CryptoError::UnsupportedCertificateKey)?;
-    if first & 0x80 == 0 {
-        return Ok((usize::from(first), 1));
-    }
-    let num_bytes = usize::from(first & 0x7F);
-    if num_bytes == 0 || num_bytes > std::mem::size_of::<usize>() || input.len() < 1 + num_bytes {
-        return Err(CryptoError::UnsupportedCertificateKey);
-    }
-    // Enforce minimal DER length encoding: no leading 0x00 byte, and long form only for >= 128.
-    if input[1] == 0 {
-        return Err(CryptoError::UnsupportedCertificateKey);
-    }
-    let mut len = 0usize;
-    for &b in &input[1..1 + num_bytes] {
-        len = (len << 8) | usize::from(b);
-    }
-    if len < 128 {
-        return Err(CryptoError::UnsupportedCertificateKey);
-    }
-    Ok((len, 1 + num_bytes))
+    sdr_crypto::extract_mldsa87_pubkey_from_cert(cert_der).map_err(Into::into)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,6 +234,13 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Persisted scoped Ed25519 subkey revocation tombstone (`190 §3.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokedEd25519TombstoneWire {
+    pub ed25519_pubkey: [u8; ED25519_PUBKEY_BYTES],
+    pub owner_pubkey_sha384: Vec<u8>,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedPeer {
     pub device_id: [u8; 16],
@@ -402,6 +253,16 @@ pub struct TrustedPeer {
     pub mdns_secret: Option<[u8; MDNS_SECRET_BYTES]>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub hub_only: bool,
+    pub protocol_version: u16,
+    /// Dual-signed `Ed25519` handshake subkey unlocking `HybridBalanced` without QR re-scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_pubkey: Option<[u8; ED25519_PUBKEY_BYTES]>,
+    /// Mutually authenticated in-band peer capability set (refreshed each session).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_caps: Vec<String>,
+    /// Optional strict-PQC policy flag locking this peer to `Cnsa2Strict`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force_cnsa2_strict: bool,
 }
 
 impl fmt::Debug for TrustedPeer {
@@ -417,6 +278,10 @@ impl fmt::Debug for TrustedPeer {
                 "mdns_secret",
                 &self.mdns_secret.as_ref().map(|_| "<redacted>"),
             )
+            .field("protocol_version", &self.protocol_version)
+            .field("has_ed25519_pubkey", &self.ed25519_pubkey.is_some())
+            .field("peer_caps", &self.peer_caps)
+            .field("force_cnsa2_strict", &self.force_cnsa2_strict)
             .finish()
     }
 }
@@ -430,7 +295,29 @@ impl Drop for TrustedPeer {
 }
 
 impl TrustedPeer {
+    #[must_use]
+    pub fn has_cap(&self, cap: &str) -> bool {
+        self.peer_caps.iter().any(|c| c == cap)
+    }
+
+    pub fn to_paired_peer_record(&self) -> Result<PairedPeerRecord, CryptoError> {
+        let mldsa_pk: [u8; MLDSA87_PUBKEY_BYTES] = self
+            .mldsa87_pubkey
+            .as_slice()
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPublicKeyLength(self.mldsa87_pubkey.len()))?;
+        let mut rec = PairedPeerRecord::from_mldsa87(mldsa_pk);
+        rec.ed25519_pubkey = self.ed25519_pubkey;
+        Ok(rec)
+    }
+
     pub fn validate(&self) -> Result<(), CryptoError> {
+        if self.protocol_version != CNIME_NET_PROTOCOL_VERSION {
+            return Err(CryptoError::ProtocolVersionMismatch {
+                local: CNIME_NET_PROTOCOL_VERSION,
+                remote: self.protocol_version,
+            });
+        }
         if self.pubkey_sha384.len() != SHA384_BYTES {
             return Err(CryptoError::UnsupportedCertificateKey);
         }
@@ -499,6 +386,16 @@ pub struct DeviceCredentialsBlob {
     pub relay_map_sha384: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_lan_addrs: Vec<CachedLanPeerAddrs>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_ed25519_tombstones: Vec<RevokedEd25519TombstoneWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdr_relay_map_v3: Option<sdr_wire::SdrRelayMapV3>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub sdr_relay_map_v3_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdr_relay_map_v3_sha384: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdr_relay_map_v3_hub_url: Option<String>,
 }
 
 impl fmt::Debug for DeviceCredentialsBlob {
@@ -522,6 +419,10 @@ impl fmt::Debug for DeviceCredentialsBlob {
                 "revoked_pubkey_sha384_len",
                 &self.revoked_pubkey_sha384.len(),
             )
+            .field(
+                "revoked_ed25519_tombstones_len",
+                &self.revoked_ed25519_tombstones.len(),
+            )
             .field("user_id", &self.user_id.as_ref().map(|u| encode_hex(u)))
             .field("user_epoch", &self.user_epoch)
             .field("dir_seq", &self.dir_seq)
@@ -532,6 +433,8 @@ impl fmt::Debug for DeviceCredentialsBlob {
             .field("passport", &self.passport.as_ref().map(|_| "<redacted>"))
             .field("passport_expires_at_unix", &self.passport_expires_at_unix)
             .field("relay_map_seq", &self.relay_map_seq)
+            .field("sdr_relay_map_v3_seq", &self.sdr_relay_map_v3_seq)
+            .field("has_sdr_relay_map_v3", &self.sdr_relay_map_v3.is_some())
             .field("cached_lan_addrs_len", &self.cached_lan_addrs.len())
             .finish()
     }
@@ -558,7 +461,7 @@ impl Drop for DeviceCredentialsBlob {
 impl DeviceCredentialsBlob {
     pub fn new_unlinked(device_id: [u8; 16], identity: &MlDsa87Identity) -> Self {
         Self {
-            version: 1,
+            version: DEVICE_CREDENTIALS_VERSION,
             device_id,
             mldsa87_seed: *identity.seed(),
             device_token: None,
@@ -579,12 +482,19 @@ impl DeviceCredentialsBlob {
             relay_map_seq: 0,
             relay_map_sha384: None,
             cached_lan_addrs: Vec::new(),
+            revoked_ed25519_tombstones: Vec::new(),
+            sdr_relay_map_v3: None,
+            sdr_relay_map_v3_seq: 0,
+            sdr_relay_map_v3_sha384: None,
+            sdr_relay_map_v3_hub_url: None,
         }
     }
 
     /// Zeroizes and clears all Hub account credentials, offline Passport, `PeerDirectory`
-    /// anti-rollback state, `lan_discovery_key`, and `hub_only` trusted peers while preserving
-    /// locally QR-paired (`!hub_only`) peers and the public `RelayMap`.
+    /// anti-rollback state, `lan_discovery_key`, Passport-protected `sdr_relay_map_v3`, and
+    /// `hub_only` trusted peers (WITHOUT writing permanent Ed25519 revocation tombstones so
+    /// re-logging into the same Hub account can smoothly re-bind deterministic subkeys!),
+    /// while preserving locally QR-paired (`!hub_only`) peers and the public v2 `RelayMap`.
     pub fn clear_hub_account_state(&mut self) {
         if let Some(tok) = &mut self.device_token {
             tok.zeroize();
@@ -604,10 +514,60 @@ impl DeviceCredentialsBlob {
         self.user_epoch = 0;
         self.dir_seq = 0;
         self.peer_directory_sha384 = None;
+        self.sdr_relay_map_v3 = None;
+        self.sdr_relay_map_v3_seq = 0;
+        self.sdr_relay_map_v3_sha384 = None;
+        self.sdr_relay_map_v3_hub_url = None;
         self.trusted_peers.retain(|p| !p.hub_only);
         let remaining_ids: Vec<[u8; 16]> = self.trusted_peers.iter().map(|p| p.device_id).collect();
         self.cached_lan_addrs
             .retain(|c| remaining_ids.contains(&c.device_id));
+    }
+
+    /// Records a scoped Ed25519 revocation tombstone bound to `owner_pubkey_sha384` (48 B).
+    pub fn record_revoked_ed25519_tombstone(
+        &mut self,
+        ed25519_pubkey: [u8; ED25519_PUBKEY_BYTES],
+        owner_pubkey_sha384: &[u8],
+    ) {
+        if owner_pubkey_sha384.len() != SHA384_BYTES {
+            return;
+        }
+        if self.revoked_ed25519_tombstones.iter().any(|t| {
+            t.ed25519_pubkey == ed25519_pubkey
+                && t.owner_pubkey_sha384.as_slice() == owner_pubkey_sha384
+        }) {
+            return;
+        }
+        if self.revoked_ed25519_tombstones.len() >= MAX_REVOKED_ENTRIES {
+            self.revoked_ed25519_tombstones.remove(0);
+        }
+        self.revoked_ed25519_tombstones
+            .push(RevokedEd25519TombstoneWire {
+                ed25519_pubkey,
+                owner_pubkey_sha384: owner_pubkey_sha384.to_vec(),
+            });
+    }
+
+    /// Builds an in-memory `sdr_crypto::UnifiedTrustState` hydrated from `trusted_peers` and
+    /// `revoked_ed25519_tombstones`.
+    #[must_use]
+    pub fn build_unified_trust_state(&self) -> UnifiedTrustState {
+        let mut state = UnifiedTrustState::default();
+        for tomb in &self.revoked_ed25519_tombstones {
+            if let Ok(owner_fp) = <[u8; SHA384_BYTES]>::try_from(tomb.owner_pubkey_sha384.as_slice())
+            {
+                state
+                    .revoked_ed25519_tombstones
+                    .insert(tomb.ed25519_pubkey, owner_fp);
+            }
+        }
+        for peer in &self.trusted_peers {
+            if let Ok(rec) = peer.to_paired_peer_record() {
+                let _ = state.insert_paired_record(rec);
+            }
+        }
+        state
     }
 
     /// Records a LAN `ip:port` for `device_id` ONLY after completing mutual ML-DSA-87 authentication.
@@ -685,19 +645,105 @@ impl DeviceCredentialsBlob {
                 .any(|h| h.as_slice() == pubkey_sha384)
     }
 
-    /// Clears revocation entries after an explicit in-person QR + SAS re-pairing.
+    /// Clears revocation entries (including own scoped Ed25519 tombstones) after an explicit
+    /// in-person QR + SAS re-pairing.
     pub fn unrevoke_peer(&mut self, device_id: &[u8; 16], pubkey_sha384: &[u8]) {
         self.revoked_peer_ids.retain(|id| id != device_id);
         self.revoked_pubkey_sha384
             .retain(|h| h.as_slice() != pubkey_sha384);
+        self.revoked_ed25519_tombstones
+            .retain(|t| t.owner_pubkey_sha384.as_slice() != pubkey_sha384);
     }
 
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
         serde_json::to_vec(self)
     }
 
+    /// Clean-Slate `v2` fail-closed credentials loader: strictly requires `version == 2`
+    /// and every `TrustedPeer.protocol_version == 2`. Legacy `v1` and future `v3+` blobs are
+    /// detected via lightweight schema-agnostic probes BEFORE strict typed deserialization so
+    /// schema changes (such as `v1` peers lacking `protocol_version` or `v3+` renamed fields)
+    /// always report structured version errors instead of generic missing-field serde errors.
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, serde_json::Error> {
-        serde_json::from_slice(raw)
+        #[derive(Deserialize)]
+        struct TopVersionProbe {
+            #[serde(default)]
+            version: Option<serde_json::Value>,
+        }
+        #[derive(Deserialize)]
+        struct PeerVersionProbe {
+            #[serde(default)]
+            protocol_version: Option<serde_json::Value>,
+        }
+        #[derive(Deserialize)]
+        struct PeersVersionProbe {
+            #[serde(default)]
+            trusted_peers: Option<Vec<PeerVersionProbe>>,
+        }
+
+        if let Ok(top) = serde_json::from_slice::<TopVersionProbe>(raw) {
+            if let Some(ver) = top.version.as_ref().and_then(serde_json::Value::as_u64) {
+                if ver != u64::from(DEVICE_CREDENTIALS_VERSION) {
+                    return Err(serde::de::Error::custom(format!(
+                        "unsupported credentials version {ver} (expected {}; re-pairing required)",
+                        DEVICE_CREDENTIALS_VERSION
+                    )));
+                }
+                if let Ok(peers_probe) = serde_json::from_slice::<PeersVersionProbe>(raw) {
+                    if let Some(peers) = peers_probe.trusted_peers {
+                        let expected_pv = u64::from(CNIME_NET_PROTOCOL_VERSION);
+                        let mut max_future: Option<u64> = None;
+                        let mut first_legacy: Option<u64> = None;
+                        for peer in peers {
+                            match peer.protocol_version {
+                                None => {
+                                    first_legacy.get_or_insert(1);
+                                }
+                                Some(val) => {
+                                    if let Some(pv) = val.as_u64() {
+                                        if pv > expected_pv {
+                                            max_future =
+                                                Some(max_future.map_or(pv, |cur| cur.max(pv)));
+                                        } else if pv < expected_pv {
+                                            first_legacy.get_or_insert(pv);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(future_pv) = max_future {
+                            return Err(serde::de::Error::custom(format!(
+                                "unsupported trusted peer protocol_version {future_pv} (expected {}; re-pairing required)",
+                                CNIME_NET_PROTOCOL_VERSION
+                            )));
+                        }
+                        if let Some(legacy_pv) = first_legacy {
+                            return Err(serde::de::Error::custom(format!(
+                                "unsupported trusted peer protocol_version {legacy_pv} (expected {}; re-pairing required)",
+                                CNIME_NET_PROTOCOL_VERSION
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        let blob: Self = serde_json::from_slice(raw)?;
+        if blob.version != DEVICE_CREDENTIALS_VERSION {
+            return Err(serde::de::Error::custom(format!(
+                "unsupported credentials version {} (expected {}; re-pairing required)",
+                blob.version, DEVICE_CREDENTIALS_VERSION
+            )));
+        }
+        for peer in &blob.trusted_peers {
+            if peer.protocol_version != CNIME_NET_PROTOCOL_VERSION {
+                return Err(serde::de::Error::custom(format!(
+                    "unsupported trusted peer protocol_version {} (expected {}; re-pairing required)",
+                    peer.protocol_version, CNIME_NET_PROTOCOL_VERSION
+                )));
+            }
+        }
+        Ok(blob)
     }
 }
 
@@ -741,13 +787,198 @@ impl PqcSignedManifest {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_from_json_bytes_reports_version_errors_before_typed_schema_deserialization() {
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_a = MlDsa87Identity::generate().unwrap();
+        let pc_b = MlDsa87Identity::generate().unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x11; 16], &mob_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0x22; 16],
+            device_name: "Legacy-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: pc_a.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: pc_a.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
+        });
+        let base_val: serde_json::Value =
+            serde_json::from_slice(&blob.to_json_bytes().unwrap()).unwrap();
+
+        // (a) Real legacy v1 blob with a paired PC missing `protocol_version` completely.
+        let mut v1_val = base_val.clone();
+        v1_val["version"] = serde_json::json!(1);
+        v1_val["trusted_peers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("protocol_version");
+        let err_v1 = DeviceCredentialsBlob::from_json_bytes(&serde_json::to_vec(&v1_val).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_v1.contains("unsupported credentials version 1 (expected 2; re-pairing required)"),
+            "expected v1 version error, got: {err_v1}"
+        );
+
+        // (b) Future v3 blob with renamed/incompatible required fields.
+        let v3_bytes = br#"{"version":3,"pqc_seed_v3":[1,2,3],"trusted_peers":{"schema":"v3"}}"#;
+        let err_v3 = DeviceCredentialsBlob::from_json_bytes(v3_bytes)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_v3.contains("unsupported credentials version 3 (expected 2; re-pairing required)"),
+            "expected v3 version error, got: {err_v3}"
+        );
+
+        // (c) v2 blob with a peer missing `protocol_version` -> reports peer protocol_version 1.
+        let mut v2_missing_pv = base_val.clone();
+        v2_missing_pv["trusted_peers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("protocol_version");
+        let err_missing =
+            DeviceCredentialsBlob::from_json_bytes(&serde_json::to_vec(&v2_missing_pv).unwrap())
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err_missing.contains(
+                "unsupported trusted peer protocol_version 1 (expected 2; re-pairing required)"
+            ),
+            "expected missing peer protocol_version -> 1, got: {err_missing}"
+        );
+
+        // (d) v2 blob containing BOTH a v1 peer AND a v3 peer -> future v3 takes precedence!
+        let mut mixed_blob = blob.clone();
+        mixed_blob.trusted_peers.push(TrustedPeer {
+            device_id: [0x33; 16],
+            device_name: "Future-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: pc_b.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: pc_b.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: 3,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
+        });
+        let mut mixed_val: serde_json::Value =
+            serde_json::from_slice(&mixed_blob.to_json_bytes().unwrap()).unwrap();
+        mixed_val["trusted_peers"][0]["protocol_version"] = serde_json::json!(1);
+        mixed_val["trusted_peers"][1]["protocol_version"] = serde_json::json!(3);
+        let err_mixed =
+            DeviceCredentialsBlob::from_json_bytes(&serde_json::to_vec(&mixed_val).unwrap())
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err_mixed.contains(
+                "unsupported trusted peer protocol_version 3 (expected 2; re-pairing required)"
+            ),
+            "expected future peer protocol_version 3 to take precedence over v1, got: {err_mixed}"
+        );
+    }
+
+    #[test]
+    fn test_device_identity_seed_regression_vector() {
+        let mut seed = [0_u8; MLDSA87_SEED_BYTES];
+        for (idx, b) in seed.iter_mut().enumerate() {
+            *b = idx as u8;
+        }
+        let id = MlDsa87Identity::from_seed(seed).expect("deterministic identity from 32B seed");
+        assert_eq!(id.public_key_bytes().len(), MLDSA87_PUBKEY_BYTES);
+        assert_eq!(
+            encode_hex(&id.public_key_bytes()[0..16]),
+            "9792bcec2f2430686a82fccf3c2f5ff6"
+        );
+        assert_eq!(
+            encode_hex(&id.public_key_bytes()[2576..2592]),
+            "8ba90a974073326b31212aece0a34a60"
+        );
+        assert_eq!(
+            encode_hex(&id.fingerprint_sha384()),
+            "57a8bdb8699c4db011830200874c10c134673783ba0a2b166bd32f1e780328162b7a84e6dcb43709b1851efbf9fd34ea"
+        );
+        assert_eq!(
+            encode_hex(&id.ed25519_public_key_array()),
+            "64c82a0b30ab6f08113a891cb203bc5c520a9cc7ffe90c2bbaffc329500aa76b"
+        );
+        let proof = id
+            .build_ed25519_binding_proof()
+            .expect("build dual-signed binding proof");
+        proof
+            .verify(&id.public_key_array())
+            .expect("binding proof must verify against ML-DSA-87 root pubkey");
+    }
+
+    #[test]
+    fn clear_hub_account_state_preserves_qr_peers_and_does_not_write_permanent_tombstones() {
+        let self_id = MlDsa87Identity::generate().unwrap();
+        let hub_peer_id = MlDsa87Identity::generate().unwrap();
+        let qr_peer_id = MlDsa87Identity::generate().unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &self_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0x02; 16],
+            device_name: "Hub-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: hub_peer_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: hub_peer_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: true,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some(hub_peer_id.ed25519_public_key_array()),
+            peer_caps: vec!["minisdr_ime_v1".to_owned()],
+            force_cnsa2_strict: false,
+        });
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0x03; 16],
+            device_name: "QR-PC".to_owned(),
+            platform: PlatformKind::MacOS,
+            can_serve_compute: true,
+            pubkey_sha384: qr_peer_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: qr_peer_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some(qr_peer_id.ed25519_public_key_array()),
+            peer_caps: vec!["minisdr_ime_v1".to_owned()],
+            force_cnsa2_strict: false,
+        });
+        blob.sdr_relay_map_v3_seq = 4;
+        blob.sdr_relay_map_v3_sha384 = Some(vec![0xAA; 48]);
+        blob.sdr_relay_map_v3_hub_url = Some(DEFAULT_HUB_BASE_URL.to_owned());
+
+        blob.clear_hub_account_state();
+        assert_eq!(blob.trusted_peers.len(), 1);
+        assert_eq!(blob.trusted_peers[0].device_id, [0x03; 16]);
+        assert_eq!(
+            blob.trusted_peers[0].ed25519_pubkey,
+            Some(qr_peer_id.ed25519_public_key_array())
+        );
+        assert!(blob.revoked_ed25519_tombstones.is_empty());
+        assert!(blob.sdr_relay_map_v3.is_none());
+        assert_eq!(blob.sdr_relay_map_v3_seq, 0);
+        assert!(blob.sdr_relay_map_v3_sha384.is_none());
+        assert!(blob.sdr_relay_map_v3_hub_url.is_none());
+
+        // Manual Debug must never leak relay node URLs.
+        let dbg = format!("{blob:?}");
+        assert!(dbg.contains("sdr_relay_map_v3_seq"));
+        assert!(dbg.contains("has_sdr_relay_map_v3"));
+    }
+}
+
 #[must_use]
 pub fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
+    sdr_crypto::encode_hex(bytes)
 }

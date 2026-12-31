@@ -25,4 +25,7 @@
 | **OpenCC 繁简转换词表** | Apache-2.0 | <https://github.com/BYVoid/OpenCC> — 简体/繁体词级转换表 |
 | **Unicode Emoji 15.1 & CLDR 45** | Unicode License v3 | 桌面端符号词表（`projects/cnime/assets/lexicon/cnime-symbols.tsv`）与 Android 客户端表情分组、中文关键词与字符名称数据（许可全文见 `projects/cnime/platforms/android/app/src/main/assets/licenses/cldr-LICENSE.txt`） |
 | **mozillazg/pinyin-data** | MIT | <https://github.com/mozillazg/pinyin-data> — 桌面端符号读音生成与 Android 客户端候选注音单字带调读音数据（许可全文见 `projects/cnime/platforms/android/app/src/main/assets/licenses/pinyin-data-LICENSE.txt`） |
+| **miniz_oxide / adler2** | MIT / Zlib / Apache-2.0 / 0BSD | <https://github.com/Frommi/miniz_oxide> · <https://github.com/oyvindln/adler2> — 纯 Rust 零 `unsafe` DEFLATE 分片压缩与流式有界解压（用于 `ime-user-data` CRDT 增量同步 v2） |
+| **if-addrs** | MIT / BSD-3-Clause | <https://github.com/messense/if-addrs> — 跨平台网卡地址枚举（用于桌面端多网卡优先级过滤与 Overlay 接口识别） |
+| **mini-sdr（低时延抗丢包后量子加密传输底座）** | MIT OR Apache-2.0 | <https://github.com/haloka/mini-sdr> — 提供 `sdr-wire`、`sdr-fec`（GF(2^8) 系统码 Cauchy Reed-Solomon 小包防合帧前向纠错）、`sdr-crypto`（`ML-DSA-87`/`ML-KEM-1024` 全后量子套件与 `Ed25519`/`X25519MLKEM768` 混合后量子密钥交换单端口物理隔离套件）、`sdr-orchestrator`（Sans-IO 多路径编排、双活 `0 ms` 去重切换与 `SAFE-001` 生命周期/剪贴板墓碑守卫）、`sdr-udp-relay`（`CNUR v2/v3` 全包白化 UDP 密文中继客户端）及 `sdr-quic` 传输层 |
 | **Rust 依赖包（Crates）** | MIT / Apache-2.0 / Unicode-3.0 / BSD | 完整依赖清单见 `projects/cnime/Cargo.lock` |

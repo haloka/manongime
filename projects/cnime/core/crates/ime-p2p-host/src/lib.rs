@@ -5,12 +5,14 @@
 pub mod bridge;
 pub mod clipboard;
 pub mod credentials;
+pub mod port_mapping;
 pub mod probe;
 pub mod qr;
 
 pub use bridge::*;
 pub use clipboard::*;
 pub use credentials::*;
+pub use port_mapping::*;
 pub use probe::*;
 pub use qr::*;
 
@@ -31,7 +33,7 @@ mod tests {
         )
         .unwrap();
         let sha = item.sha384_hex.clone();
-        state.record_local_item(item);
+        assert!(state.record_local_item(item));
         assert!(state.is_recent_duplicate(&sha));
         assert!(state.latest_within_ttl("other").is_some());
         assert!(state.latest_within_ttl(&sha).is_none());
@@ -42,6 +44,64 @@ mod tests {
 
         state.set_enabled(false);
         assert!(state.latest_within_ttl("other").is_none());
+    }
+
+    #[test]
+    fn clipboard_sync_state_sensitive_mode_tombstones_crlf_and_preserves_pre_password_item() {
+        let state = ClipboardSyncState::new(true);
+        let normal = ClipboardSyncItemV1::new(
+            "msg-normal".to_owned(),
+            "dev-1".to_owned(),
+            "MacBook".to_owned(),
+            1000,
+            "normal-before-pw".to_owned(),
+        )
+        .unwrap();
+        assert!(state.record_local_item(normal));
+
+        state.set_sensitive_field_active(true);
+        // Pull during sensitive mode returns None WITHOUT tombstoning the pre-password item.
+        assert!(state.latest_within_ttl("other").is_none());
+
+        let secret_crlf = ClipboardSyncItemV1::new(
+            "msg-pw-crlf".to_owned(),
+            "dev-1".to_owned(),
+            "MacBook".to_owned(),
+            1001,
+            "s3cr3t\r\nline2".to_owned(),
+        )
+        .unwrap();
+        assert!(!state.record_local_item(secret_crlf));
+
+        // Exit sensitive mode: pre-password item is still pullable, while LF variant of tombstoned
+        // secret remains permanently blocked!
+        state.set_sensitive_field_active(false);
+        assert_eq!(
+            state.latest_within_ttl("other").map(|i| i.text.clone()),
+            Some("normal-before-pw".to_owned())
+        );
+
+        let secret_lf = ClipboardSyncItemV1::new(
+            "msg-pw-lf".to_owned(),
+            "dev-1".to_owned(),
+            "MacBook".to_owned(),
+            1002,
+            "s3cr3t\nline2".to_owned(),
+        )
+        .unwrap();
+        assert!(!state.record_local_item(secret_lf));
+
+        // Unconditional post-exit tombstone works even when sensitive_active is false.
+        state.tombstone_sensitive_bytes(b"post-exit\r\nsecret");
+        let delayed_lf = ClipboardSyncItemV1::new(
+            "msg-delayed".to_owned(),
+            "dev-1".to_owned(),
+            "MacBook".to_owned(),
+            1003,
+            "post-exit\nsecret".to_owned(),
+        )
+        .unwrap();
+        assert!(!state.record_local_item(delayed_lf));
     }
 
     #[test]
@@ -82,9 +142,9 @@ mod tests {
             P2pPlatformEnv::headless(PlatformKind::MacOS),
         );
         let cloned = switch.clone_control_handle();
-        switch.apply_collaboration_config(false, true);
+        switch.apply_collaboration_config(false, true, false);
         assert!(cloned.clipboard_sync_enabled());
-        cloned.apply_collaboration_config(false, false);
+        cloned.apply_collaboration_config(false, false, false);
         assert!(!switch.clipboard_sync_enabled());
         let _ = std::fs::remove_dir_all(&dir);
     }

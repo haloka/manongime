@@ -28,12 +28,12 @@ pub mod p2p_credentials_store;
 pub mod p2p_host_bridge;
 pub mod user_data_store;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
@@ -83,14 +83,22 @@ use {
 };
 
 pub(crate) trait PersonalizationStateWinExt {
+    #[cfg(test)]
     fn open_configured(
         path: &std::path::Path,
         learning_enabled: bool,
         daily_use_log: Option<&std::path::Path>,
     ) -> io::Result<PersonalizationState>;
+
+    fn open_configured_with_crdt_v3(
+        path: &std::path::Path,
+        learning_enabled: bool,
+        daily_use_log: Option<&std::path::Path>,
+    ) -> io::Result<(PersonalizationState, Arc<user_data_store::CrdtV3SyncBridge>)>;
 }
 
 impl PersonalizationStateWinExt for PersonalizationState {
+    #[cfg(test)]
     fn open_configured(
         path: &std::path::Path,
         learning_enabled: bool,
@@ -107,10 +115,377 @@ impl PersonalizationStateWinExt for PersonalizationState {
             sink,
         )
     }
+
+    fn open_configured_with_crdt_v3(
+        path: &std::path::Path,
+        learning_enabled: bool,
+        daily_use_log: Option<&std::path::Path>,
+    ) -> io::Result<(Self, Arc<user_data_store::CrdtV3SyncBridge>)> {
+        let sink: Option<Arc<dyn ime_desktop_engine::DailyUseSink>> = daily_use_log
+            .map(DailyUseRecorder::open)
+            .transpose()?
+            .map(|r| Arc::new(r) as Arc<dyn ime_desktop_engine::DailyUseSink>);
+        let owned = path.to_owned();
+        let bridge = Arc::new(user_data_store::CrdtV3SyncBridge::new());
+        let bridge_for_store = Arc::clone(&bridge);
+        let state = PersonalizationState::open_with_backend(
+            move || {
+                Ok(Box::new(UserDataStore::open_with_crdt_v3_bridge(
+                    owned,
+                    bridge_for_store,
+                )?))
+            },
+            learning_enabled,
+            sink,
+        )?;
+        Ok((state, bridge))
+    }
 }
 
 const HOST_BUILD_ID: [u8; 16] = *b"CNIME-M05-HOST01";
 const PERSISTENT_WAIT: Duration = Duration::from_millis(u32::MAX as u64);
+pub(crate) const WINDOWS_SENSITIVE_COOLDOWN: Duration = Duration::from_millis(1_500);
+const WINDOWS_SENSITIVE_WATCHDOG_POLL: Duration = Duration::from_millis(250);
+
+fn prod_foreground_hwnd() -> isize {
+    // SAFETY: Win32 `GetForegroundWindow` takes no pointers and returns the foreground HWND (or null).
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SensitiveConnEntry {
+    #[allow(dead_code)]
+    client_pid: u32,
+    context_id: u64,
+    registered_fg_hwnd: isize,
+    currently_foreground: bool,
+    #[allow(dead_code)]
+    last_seen: Instant,
+}
+
+struct WindowsSensitiveTrackerInner {
+    active_by_conn: HashMap<u64, SensitiveConnEntry>,
+    cooldown_until: Option<Instant>,
+    last_pushed_active: bool,
+    stopped: bool,
+    sink: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+}
+
+/// Single-mutex Windows sensitive-field focus tracker that anchors each connection's
+/// `SensitiveBaseOnly` entry to the foreground `HWND` observed at registration time.
+///
+/// Design invariants:
+/// - Compatible with UWP (`ApplicationFrameHost.exe`), WebView2, and console hosts where
+///   foreground window PID differs from the TSF client PID (`fg_pid != client_pid`).
+/// - Cross-window focus loss suspends (`currently_foreground = false`) + starts the `1,500 ms`
+///   sticky cooldown WITHOUT deleting the entry, so Alt-Tabbing back and pressing `Ctrl+C`
+///   without typing immediately re-engages sensitive mode on `refresh_foreground()`.
+/// - Only a same-connection non-sensitive snapshot/decode or pipe disconnect (`Drop`) deletes
+///   the connection's entry (also starting the `1,500 ms` cooldown if foreground).
+/// - Invokes `set_sensitive_input_active(effective_active)` atomically inside the tracker mutex
+///   so concurrent IPC threads can never invert transitions.
+pub(crate) struct WindowsSensitiveFocusTracker {
+    inner: Mutex<WindowsSensitiveTrackerInner>,
+    wake: Condvar,
+    foreground_hwnd_probe: fn() -> isize,
+}
+
+impl WindowsSensitiveFocusTracker {
+    pub(crate) fn new_production() -> Self {
+        Self {
+            inner: Mutex::new(WindowsSensitiveTrackerInner {
+                active_by_conn: HashMap::new(),
+                cooldown_until: None,
+                last_pushed_active: false,
+                stopped: false,
+                sink: None,
+            }),
+            wake: Condvar::new(),
+            foreground_hwnd_probe: prod_foreground_hwnd,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_probe_and_sink(
+        foreground_hwnd_probe: fn() -> isize,
+        sink: Arc<dyn Fn(bool) + Send + Sync>,
+    ) -> Self {
+        Self {
+            inner: Mutex::new(WindowsSensitiveTrackerInner {
+                active_by_conn: HashMap::new(),
+                cooldown_until: None,
+                last_pushed_active: false,
+                stopped: false,
+                sink: Some(sink),
+            }),
+            wake: Condvar::new(),
+            foreground_hwnd_probe,
+        }
+    }
+
+    pub(crate) fn attach_phone_link(&self, phone_link: Arc<p2p_host_bridge::P2pSwitch>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.sink = Some(Arc::new(move |active| {
+            phone_link.set_sensitive_input_active(active);
+        }));
+        let fg_hwnd = (self.foreground_hwnd_probe)();
+        let effective = Self::recompute_locked(&mut inner, fg_hwnd, Instant::now());
+        inner.last_pushed_active = effective;
+        if let Some(sink) = inner.sink.as_ref() {
+            sink(effective);
+        }
+    }
+
+    pub(crate) fn detach_sink(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.stopped = true;
+        inner.sink = None;
+        self.wake.notify_all();
+    }
+
+    fn start_cooldown_locked(inner: &mut WindowsSensitiveTrackerInner, now: Instant) {
+        let next_until = now + WINDOWS_SENSITIVE_COOLDOWN;
+        inner.cooldown_until = Some(match inner.cooldown_until {
+            Some(existing) if existing > next_until => existing,
+            _ => next_until,
+        });
+    }
+
+    fn recompute_locked(
+        inner: &mut WindowsSensitiveTrackerInner,
+        fg_hwnd: isize,
+        now: Instant,
+    ) -> bool {
+        let mut any_left_foreground = false;
+        for entry in inner.active_by_conn.values_mut() {
+            let is_fg = if entry.registered_fg_hwnd == 0 {
+                // Fail-closed while unanchored until a sensitive refresh anchors a non-zero HWND
+                // or another connection's non-sensitive activity displaces it.
+                entry.currently_foreground
+            } else if fg_hwnd == 0 {
+                // Transient NULL foreground window during focus handoff or secure desktop:
+                // preserve current state instead of flickering.
+                entry.currently_foreground
+            } else {
+                fg_hwnd == entry.registered_fg_hwnd
+            };
+            if entry.currently_foreground && !is_fg {
+                any_left_foreground = true;
+            }
+            entry.currently_foreground = is_fg;
+        }
+        if any_left_foreground {
+            Self::start_cooldown_locked(inner, now);
+        }
+        if inner.cooldown_until.is_some_and(|until| now >= until) {
+            inner.cooldown_until = None;
+        }
+        let any_fg = inner
+            .active_by_conn
+            .values()
+            .any(|entry| entry.currently_foreground);
+        let in_cooldown = inner.cooldown_until.is_some_and(|until| now < until);
+        any_fg || in_cooldown
+    }
+
+    fn recompute_and_push_locked(
+        inner: &mut WindowsSensitiveTrackerInner,
+        fg_hwnd: isize,
+        now: Instant,
+    ) -> bool {
+        let effective_active = Self::recompute_locked(inner, fg_hwnd, now);
+        if effective_active != inner.last_pushed_active {
+            inner.last_pushed_active = effective_active;
+            if let Some(sink) = inner.sink.as_ref() {
+                sink(effective_active);
+            }
+        }
+        effective_active
+    }
+
+    pub(crate) fn observe_context_activity(
+        &self,
+        connection_id: u64,
+        client_pid: u32,
+        context_id: u64,
+        is_sensitive: bool,
+    ) -> bool {
+        self.observe_context_activity_at(
+            connection_id,
+            client_pid,
+            context_id,
+            is_sensitive,
+            Instant::now(),
+        )
+    }
+
+    pub(crate) fn observe_context_activity_at(
+        &self,
+        connection_id: u64,
+        client_pid: u32,
+        context_id: u64,
+        is_sensitive: bool,
+        now: Instant,
+    ) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fg_hwnd = (self.foreground_hwnd_probe)();
+        if is_sensitive {
+            let anchored_hwnd = if fg_hwnd != 0 {
+                fg_hwnd
+            } else if let Some(prev) = inner.active_by_conn.get(&connection_id)
+                && prev.context_id == context_id
+                && prev.registered_fg_hwnd != 0
+            {
+                prev.registered_fg_hwnd
+            } else {
+                0
+            };
+            inner.active_by_conn.insert(
+                connection_id,
+                SensitiveConnEntry {
+                    client_pid,
+                    context_id,
+                    registered_fg_hwnd: anchored_hwnd,
+                    currently_foreground: true,
+                    last_seen: now,
+                },
+            );
+        } else if let Some(removed) = inner.active_by_conn.remove(&connection_id) {
+            if removed.currently_foreground
+                || (removed.registered_fg_hwnd != 0 && fg_hwnd == removed.registered_fg_hwnd)
+            {
+                Self::start_cooldown_locked(&mut inner, now);
+            }
+        } else if fg_hwnd != 0 {
+            let mut suspended_unanchored = false;
+            for entry in inner.active_by_conn.values_mut() {
+                if entry.registered_fg_hwnd == 0 && entry.currently_foreground {
+                    entry.currently_foreground = false;
+                    suspended_unanchored = true;
+                }
+            }
+            if suspended_unanchored {
+                Self::start_cooldown_locked(&mut inner, now);
+            }
+        }
+        let active = Self::recompute_and_push_locked(&mut inner, fg_hwnd, now);
+        if !inner.active_by_conn.is_empty() || inner.cooldown_until.is_some() {
+            self.wake.notify_one();
+        }
+        active
+    }
+
+    pub(crate) fn disconnect_connection(&self, connection_id: u64) -> bool {
+        self.disconnect_connection_at(connection_id, Instant::now())
+    }
+
+    pub(crate) fn disconnect_connection_at(&self, connection_id: u64, now: Instant) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fg_hwnd = (self.foreground_hwnd_probe)();
+        if let Some(removed) = inner.active_by_conn.remove(&connection_id)
+            && (removed.currently_foreground
+                || (removed.registered_fg_hwnd != 0 && fg_hwnd == removed.registered_fg_hwnd))
+        {
+            Self::start_cooldown_locked(&mut inner, now);
+        }
+        let active = Self::recompute_and_push_locked(&mut inner, fg_hwnd, now);
+        if !inner.active_by_conn.is_empty() || inner.cooldown_until.is_some() {
+            self.wake.notify_one();
+        }
+        active
+    }
+
+    pub(crate) fn refresh_foreground(&self) -> bool {
+        self.refresh_foreground_at(Instant::now())
+    }
+
+    pub(crate) fn refresh_foreground_at(&self, now: Instant) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fg_hwnd = (self.foreground_hwnd_probe)();
+        Self::recompute_and_push_locked(&mut inner, fg_hwnd, now)
+    }
+
+    pub(crate) fn spawn_watchdog(self: &Arc<Self>) -> io::Result<JoinHandle<()>> {
+        let tracker = Arc::clone(self);
+        thread::Builder::new()
+            .name("cnime-sensitive-focus-watchdog".to_owned())
+            .spawn(move || {
+                let mut inner = tracker
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    if inner.stopped {
+                        break;
+                    }
+                    if inner.active_by_conn.is_empty() && inner.cooldown_until.is_none() {
+                        inner = tracker
+                            .wake
+                            .wait(inner)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        continue;
+                    }
+                    let now = Instant::now();
+                    let wait_for = inner
+                        .cooldown_until
+                        .map(|until| {
+                            until
+                                .saturating_duration_since(now)
+                                .min(WINDOWS_SENSITIVE_WATCHDOG_POLL)
+                                .max(Duration::from_millis(1))
+                        })
+                        .unwrap_or(WINDOWS_SENSITIVE_WATCHDOG_POLL);
+                    let (guard, _) = tracker
+                        .wake
+                        .wait_timeout(inner, wait_for)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    inner = guard;
+                    if inner.stopped {
+                        break;
+                    }
+                    let fg_hwnd = (tracker.foreground_hwnd_probe)();
+                    let _ = Self::recompute_and_push_locked(&mut inner, fg_hwnd, Instant::now());
+                }
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_entry_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_by_conn
+            .len()
+    }
+}
+
+struct SensitiveConnectionCleanupGuard<'a> {
+    connection_id: u64,
+    tracker: Option<&'a WindowsSensitiveFocusTracker>,
+}
+
+impl Drop for SensitiveConnectionCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tracker) = self.tracker {
+            let _ = tracker.disconnect_connection(self.connection_id);
+        }
+    }
+}
 
 fn create_data_server(
     endpoint_scope: Option<&str>,
@@ -602,18 +977,21 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         );
         return Ok(());
     }
-    let personalization = options
+    let (personalization, crdt_v3_bridge) = match options
         .user_data_store
         .as_deref()
         .map(|path| {
-            PersonalizationState::open_configured(
+            PersonalizationState::open_configured_with_crdt_v3(
                 path,
                 options.personalization_learning,
                 options.daily_use_log.as_deref(),
             )
         })
         .transpose()?
-        .map(Arc::new);
+    {
+        Some((state, bridge)) => (Some(Arc::new(state)), Some(bridge)),
+        None => (None, None),
+    };
     let input_config = options
         .input_config
         .as_deref()
@@ -874,6 +1252,7 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 lexicon,
                 abbreviation_lexicon,
                 personalization,
+                crdt_v3_bridge,
                 input_config,
                 supported_capabilities,
                 engine_generation,
@@ -1058,6 +1437,7 @@ struct PersistentRuntime {
     lexicon: Option<Arc<Lexicon>>,
     abbreviation_lexicon: Option<Arc<Lexicon>>,
     personalization: Option<Arc<PersonalizationState>>,
+    crdt_v3_bridge: Option<Arc<user_data_store::CrdtV3SyncBridge>>,
     input_config: Option<Arc<Mutex<InputConfigStore>>>,
     supported_capabilities: u64,
     engine_generation: Option<String>,
@@ -1069,6 +1449,7 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
         lexicon,
         abbreviation_lexicon,
         personalization,
+        crdt_v3_bridge,
         input_config,
         supported_capabilities,
         engine_generation,
@@ -1108,6 +1489,8 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
     } else {
         None
     };
+    let sensitive_tracker = Arc::new(WindowsSensitiveFocusTracker::new_production());
+    let mut sensitive_watchdog: Option<JoinHandle<()>> = None;
     let mut phone_link: Option<Arc<p2p_host_bridge::P2pSwitch>> = None;
     if desktop_surface && let Some(store) = &input_config {
         let directory = options
@@ -1135,11 +1518,28 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
                 p_state.set_node_id(ime_user_data::derive_node_id(&blob.device_id));
             }
         }
-        let crdt_sync_cb: Option<p2p_host_bridge::CrdtSyncHandler> =
-            personalization.as_ref().map(|p_state| {
+        let weak_tracker = Arc::downgrade(&sensitive_tracker);
+        let refresh_sensitive_hook: clipboard_watcher::SensitiveRefreshHook =
+            Arc::new(move || {
+                if let Some(tracker) = weak_tracker.upgrade() {
+                    let _ = tracker.refresh_foreground();
+                }
+            });
+        let crdt_sync_cb: Option<p2p_host_bridge::CrdtSyncHandler> = personalization
+            .as_ref()
+            .zip(crdt_v3_bridge.as_ref())
+            .map(|(p_state, bridge)| {
                 let p_sync = Arc::clone(p_state);
-                Arc::new(move |incoming: &[Vec<u8>], since_bucket: u32| {
-                    p_sync.sync_crdt_chunks(incoming, since_bucket)
+                let v3_bridge = Arc::clone(bridge);
+                let tracker_for_crdt = Arc::clone(&sensitive_tracker);
+                Arc::new(move |req: p2p_host_bridge::CrdtSyncV3Request| {
+                    if tracker_for_crdt.refresh_foreground() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "busy_retry_later",
+                        ));
+                    }
+                    v3_bridge.execute(&p_sync, req)
                 }) as p2p_host_bridge::CrdtSyncHandler
             });
         let node_id_cb: Option<p2p_host_bridge::NodeIdChangeHandler> =
@@ -1155,22 +1555,37 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
             Arc::new(|script: &str| install_host_lua_extension(script));
         // Phone collaboration listens only while the user's switch is on (off by default): until
         // then no port is opened and no device credentials are created (docs/mobile-p2p M3).
-        let switch = Arc::new(p2p_host_bridge::P2pSwitch::new_with_all_hooks(
-            directory.clone(),
-            p2p_bind,
-            crdt_sync_cb,
-            Some(lua_apply_cb),
-            node_id_cb,
-        ));
+        let switch = Arc::new(
+            p2p_host_bridge::P2pSwitch::new_with_all_hooks_and_sensitive_refresh(
+                directory.clone(),
+                p2p_bind,
+                crdt_sync_cb,
+                Some(lua_apply_cb),
+                node_id_cb,
+                Some(refresh_sensitive_hook),
+            ),
+        );
+        sensitive_tracker.attach_phone_link(Arc::clone(&switch));
+        match sensitive_tracker.spawn_watchdog() {
+            Ok(handle) => sensitive_watchdog = Some(handle),
+            Err(error) => {
+                diag_log::log_warn(
+                    "lifecycle",
+                    "sensitive_focus_watchdog_start_failed",
+                    &format!("err={error}"),
+                );
+            }
+        }
         let collab = store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .document()
             .preferences
             .collaboration;
-        switch.apply_collaboration_config(collab.listen, collab.clipboard_sync);
+        switch.apply_collaboration_config(collab.listen, collab.clipboard_sync, collab.port_mapping);
         phone_link = Some(Arc::clone(&switch));
         let switch_for_actions = Arc::clone(&switch);
+        let store_for_actions = Arc::clone(store);
         let speed = typing_speed::TypingSpeed::open(Some(
             directory.join("stats").join("typing-speed-v1.json"),
         ));
@@ -1232,9 +1647,10 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
                     let sys_dark = candidate_skin::system_dark();
                     let recent = diag_log::recent_logs_for_summary(&diag_directory, 120);
                     Ok(format!(
-                        "宿主进程：{}\n配置版本：{}\n皮肤：{} ({})\n系统深色：{}\n宿主候选窗：{}\n个性化学习：{}\n观察记录：{}\n故障诊断日志开关：{}\n{}\n{}\n",
+                        "宿主进程：{}\n配置版本：{}\n网络协议版本：v{}\n皮肤：{} ({})\n系统深色：{}\n宿主候选窗：{}\n个性化学习：{}\n观察记录：{}\n故障诊断日志开关：{}\n{}\n{}\n",
                         std::process::id(),
                         config.revision,
+                        ime_p2p_quic::local_net_protocol_version(),
                         skin_name,
                         skin_id,
                         sys_dark,
@@ -1247,6 +1663,36 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
                     ))
                 }
                 DataAction::PhoneLinkStatus => Ok(switch_for_actions.status_line()),
+                DataAction::P2pCredentialsStatus => {
+                    let creds_path = diag_directory.join("p2p-credentials.dpapi");
+                    let status = p2p_credentials_store::inspect_credentials_status(&creds_path)?;
+                    let payload = serde_json::json!({
+                        "needs_repairing": status.needs_repairing(),
+                        "status": status.status_slug(),
+                        "message": status.message(),
+                    });
+                    serde_json::to_string(&payload).map_err(io::Error::other)
+                }
+                DataAction::ResetLegacyP2pCredentials => {
+                    let creds_path = diag_directory.join("p2p-credentials.dpapi");
+                    switch_for_actions.stop();
+                    let reset_res = p2p_credentials_store::reset_legacy_credentials(&creds_path);
+                    let collab = store_for_actions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .document()
+                        .preferences
+                        .collaboration;
+                    if collab.listen {
+                        switch_for_actions.apply_collaboration_config(
+                            collab.listen,
+                            collab.clipboard_sync,
+                            collab.port_mapping,
+                        );
+                    }
+                    let reset = reset_res?;
+                    Ok(format!("{{\"reset\":{reset}}}"))
+                }
                 DataAction::StartPhonePairing => {
                     let ticket = switch_for_actions
                         .begin_pairing_window(std::time::Duration::from_secs(120))?;
@@ -1310,6 +1756,7 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
                 switch.apply_collaboration_config(
                     config.preferences.collaboration.listen,
                     config.preferences.collaboration.clipboard_sync,
+                    config.preferences.collaboration.port_mapping,
                 );
                 diag_log::set_config_enabled(config.preferences.privacy.diagnostic_log);
                 if let Some(hub) = &hub_for_settings {
@@ -1359,6 +1806,8 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
         personalization,
         dialogue_memory: Arc::new(Mutex::new(context_session::RecentDialogueMemory::default())),
         hosted_candidate_hub: hosted_candidate_hub.clone(),
+        phone_link: phone_link.clone(),
+        sensitive_tracker: Arc::clone(&sensitive_tracker),
         shutting_down: Arc::clone(&shutting_down),
         expected_client_pid: options.expected_client_pid,
         io_timeout: options.io_timeout,
@@ -1480,6 +1929,10 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
             connect_candidate_ui_client(options.endpoint_scope.as_deref(), options.io_timeout);
         let _ = handle.join();
     }
+    sensitive_tracker.detach_sink();
+    if let Some(handle) = sensitive_watchdog {
+        let _ = handle.join();
+    }
     if let Some(switch) = phone_link {
         switch.stop();
     }
@@ -1506,6 +1959,8 @@ struct DataEndpointShared {
     personalization: Option<Arc<PersonalizationState>>,
     dialogue_memory: Arc<Mutex<context_session::RecentDialogueMemory>>,
     hosted_candidate_hub: Option<candidate_window::HostedCandidateHub>,
+    phone_link: Option<Arc<p2p_host_bridge::P2pSwitch>>,
+    sensitive_tracker: Arc<WindowsSensitiveFocusTracker>,
     shutting_down: Arc<AtomicBool>,
     expected_client_pid: Option<u32>,
     io_timeout: Duration,
@@ -1582,6 +2037,8 @@ fn run_data_listener(
                         personalization: connection.personalization.as_deref(),
                         dialogue_memory: Some(&connection.dialogue_memory),
                         hosted_candidate_hub: connection.hosted_candidate_hub.as_ref(),
+                        phone_link: connection.phone_link.as_deref(),
+                        sensitive_tracker: Some(&connection.sensitive_tracker),
                         shutting_down: &connection.shutting_down,
                     },
                 );
@@ -2285,6 +2742,8 @@ struct PersistentConnectionContext<'a> {
     personalization: Option<&'a PersonalizationState>,
     dialogue_memory: Option<&'a Mutex<context_session::RecentDialogueMemory>>,
     hosted_candidate_hub: Option<&'a candidate_window::HostedCandidateHub>,
+    phone_link: Option<&'a p2p_host_bridge::P2pSwitch>,
+    sensitive_tracker: Option<&'a WindowsSensitiveFocusTracker>,
     shutting_down: &'a AtomicBool,
 }
 
@@ -2320,8 +2779,15 @@ fn serve_persistent_connection(
         personalization,
         dialogue_memory,
         hosted_candidate_hub,
+        phone_link,
+        sensitive_tracker,
         shutting_down,
     } = context;
+    let _ = phone_link;
+    let _sensitive_disconnect = SensitiveConnectionCleanupGuard {
+        connection_id,
+        tracker: sensitive_tracker,
+    };
     let _candidate_disconnect = CandidateDisconnectGuard {
         client_pid: client.process_id,
         connection_id,
@@ -2406,10 +2872,21 @@ fn serve_persistent_connection(
                     lexicon.ok_or("decode capability was negotiated without a lexicon")?;
                 let generation = engine_generation_id
                     .ok_or("decode capability was negotiated without a generation")?;
+                let context_view = context_sessions.view(frame.header.context_id);
+                if let Some(tracker) = sensitive_tracker {
+                    let sensitive = context_view
+                        .as_ref()
+                        .is_some_and(|view| view.source == ContextSnapshotSource::SensitiveBaseOnly);
+                    let _ = tracker.observe_context_activity(
+                        connection_id,
+                        client.process_id,
+                        frame.header.context_id,
+                        sensitive,
+                    );
+                }
                 let gate = decode_gate
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let context_view = context_sessions.view(frame.header.context_id);
                 let response = process_decode_request(
                     &frame,
                     nonce,
@@ -2431,6 +2908,15 @@ fn serve_persistent_connection(
                 if ack.capabilities & CAPABILITY_CONTEXT_SESSION != 0 =>
             {
                 process_context_snapshot_update(&frame, &mut context_sessions, dialogue_memory)?;
+                if let Some(tracker) = sensitive_tracker {
+                    let sensitive = is_sensitive_context(&context_sessions, frame.header.context_id);
+                    let _ = tracker.observe_context_activity(
+                        connection_id,
+                        client.process_id,
+                        frame.header.context_id,
+                        sensitive,
+                    );
+                }
             }
             MessageKind::CandidateFeedbackRequest
                 if ack.capabilities & CAPABILITY_CANDIDATE_FEEDBACK != 0 =>

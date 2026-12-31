@@ -438,6 +438,10 @@ pub struct Collaboration {
     /// Opt-in E2E encrypted clipboard sync with paired phones (default `false`; automatically
     /// skips password-manager / history-excluded clipboard formats).
     pub clipboard_sync: bool,
+    /// Opt-in automatic router UDP port mapping via PCP / NAT-PMP / UPnP IGD (default `false`;
+    /// always cleared to `false` on configuration backup import for security).
+    #[serde(default)]
+    pub port_mapping: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -841,6 +845,26 @@ fn refresh_profile_inner(force: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn collaboration_port_mapping_defaults_false_and_reads_legacy_json() {
+        let def = Collaboration::default();
+        assert!(!def.listen);
+        assert!(!def.clipboard_sync);
+        assert!(!def.port_mapping);
+
+        let legacy: Collaboration =
+            serde_json::from_str(r#"{"listen":true,"clipboard_sync":true}"#).unwrap();
+        assert!(legacy.listen);
+        assert!(legacy.clipboard_sync);
+        assert!(!legacy.port_mapping);
+
+        let enabled: Collaboration = serde_json::from_str(
+            r#"{"listen":true,"clipboard_sync":false,"port_mapping":true}"#,
+        )
+        .unwrap();
+        assert!(enabled.port_mapping);
+    }
+
     #[test]
     fn shift_sides_and_paging_groups_follow_the_selected_preferences() {
         let mut general = General::default();

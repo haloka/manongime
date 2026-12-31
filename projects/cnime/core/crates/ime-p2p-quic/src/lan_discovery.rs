@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -14,39 +14,44 @@ use tokio::sync::watch;
 use zeroize::Zeroize;
 
 use crate::passport::{LAN_DISCOVERY_KEY_BYTES, is_valid_cached_lan_addr};
+use crate::protocol::CNIME_NET_PROTOCOL_VERSION;
 
 /// L0 zero-server LAN UDP discovery port on compute PCs (passive; 0 idle broadcasts).
 pub const LAN_DISCOVERY_UDP_PORT: u16 = 41891;
-/// 10-minute rotating HMAC bucket (`docs/ime-relay-design.md` §4.1).
+/// 10-minute rotating HMAC bucket.
 pub const LAN_DISCOVERY_ROTATION_SECS: u64 = 600;
 /// Maximum distinct source IP candidates accepted per compute device per wakeup.
 pub const MAX_LAN_DISCOVERY_CANDIDATES_PER_PEER: usize = 4;
 
-const LAN_TAG_DOMAIN: &[u8] = b"mnime-lan-v1\0";
-const LAN_RESP_MAC_DOMAIN: &[u8] = b"mnime-lan-resp-v1\0";
+const LAN_TAG_DOMAIN: &[u8] = b"mnime-lan-v2\0";
+const LAN_RESP_MAC_DOMAIN: &[u8] = b"mnime-lan-resp-v2\0";
 const LAN_PROBE_MAGIC: &[u8; 4] = b"MNLP";
 const LAN_RESP_MAGIC: &[u8; 4] = b"MNLR";
-const LAN_DISCOVERY_VERSION: u8 = 1;
-pub const LAN_PROBE_PACKET_BYTES: usize = 24;
-pub const LAN_RESP_PACKET_BYTES: usize = 24;
+const LAN_DISCOVERY_VERSION: u8 = 2;
+pub const LAN_PROBE_PACKET_BYTES: usize = 26;
+pub const LAN_RESP_PACKET_BYTES: usize = 26;
 
 const RESPONDER_PER_IP_COOLDOWN: Duration = Duration::from_millis(100);
 const RESPONDER_GLOBAL_WINDOW: Duration = Duration::from_secs(1);
 const RESPONDER_GLOBAL_MAX_PER_WINDOW: usize = 64;
 const RESPONDER_GLOBAL_MAX_VERIFY_PER_WINDOW: usize = 256;
+const RESPONDER_REPLAY_RING_CAP: usize = 128;
+const RESPONDER_REPLAY_TTL: Duration = Duration::from_secs(20 * 60);
 const PROBE_MULTI_TARGET_GRACE: Duration = Duration::from_millis(25);
 
-/// Computes the 8-byte rotating anonymous LAN tag (§4.1):
-/// `Truncate8(HMAC-SHA-384(lan_discovery_key, "mnime-lan-v1\0" || device_id_16B || uint64_be(unix_sec / 600)))`
+/// Computes the 8-byte rotating anonymous LAN tag (`v2`, bound to `protocol_version` and `nonce`):
+/// `Truncate8(HMAC-SHA-384(lan_discovery_key, "mnime-lan-v2\0" || u16_be(2) || device_id_16B || u64_be(unix_sec / 600) || nonce_8B))`
 #[must_use]
 pub fn compute_lan_discovery_tag8(
     lan_discovery_key: &[u8; LAN_DISCOVERY_KEY_BYTES],
     device_id: &[u8; 16],
+    nonce: &[u8; 8],
     unix_secs: u64,
 ) -> [u8; 8] {
     compute_lan_discovery_tag8_for_bucket(
         lan_discovery_key,
         device_id,
+        nonce,
         unix_secs / LAN_DISCOVERY_ROTATION_SECS,
     )
 }
@@ -55,25 +60,29 @@ pub fn compute_lan_discovery_tag8(
 fn compute_lan_discovery_tag8_for_bucket(
     lan_discovery_key: &[u8; LAN_DISCOVERY_KEY_BYTES],
     device_id: &[u8; 16],
+    nonce: &[u8; 8],
     bucket: u64,
 ) -> [u8; 8] {
     let key = Key::new(HMAC_SHA384, lan_discovery_key);
-    let mut msg = [0_u8; 13 + 16 + 8];
+    let mut msg = [0_u8; 13 + 2 + 16 + 8 + 8];
     msg[0..13].copy_from_slice(LAN_TAG_DOMAIN);
-    msg[13..29].copy_from_slice(device_id);
-    msg[29..37].copy_from_slice(&bucket.to_be_bytes());
+    msg[13..15].copy_from_slice(&CNIME_NET_PROTOCOL_VERSION.to_be_bytes());
+    msg[15..31].copy_from_slice(device_id);
+    msg[31..39].copy_from_slice(&bucket.to_be_bytes());
+    msg[39..47].copy_from_slice(nonce);
     let mac = sign(&key, &msg);
     let mut out = [0_u8; 8];
     out.copy_from_slice(&mac.as_ref()[..8]);
     out
 }
 
-/// Verifies `tag` against `[bucket-1, bucket, bucket+1]` in constant time.
+/// Verifies `tag` (bound to `nonce`) against `[bucket-1, bucket, bucket+1]` in constant time.
 #[must_use]
 pub fn verify_lan_discovery_tag8(
     lan_discovery_key: &[u8; LAN_DISCOVERY_KEY_BYTES],
     device_id: &[u8; 16],
     tag: &[u8; 8],
+    nonce: &[u8; 8],
     unix_secs: u64,
 ) -> bool {
     let now_bucket = unix_secs / LAN_DISCOVERY_ROTATION_SECS;
@@ -84,7 +93,7 @@ pub fn verify_lan_discovery_tag8(
     ];
     let mut matched = false;
     for b in buckets {
-        let expected = compute_lan_discovery_tag8_for_bucket(lan_discovery_key, device_id, b);
+        let expected = compute_lan_discovery_tag8_for_bucket(lan_discovery_key, device_id, nonce, b);
         if verify_slices_are_equal(&expected, tag).is_ok() {
             matched = true;
         }
@@ -100,18 +109,20 @@ fn compute_lan_resp_mac8(
     quic_port: u16,
 ) -> [u8; 8] {
     let key = Key::new(HMAC_SHA384, lan_discovery_key);
-    let mut msg = [0_u8; 18 + 16 + 8 + 2];
+    let mut msg = [0_u8; 18 + 2 + 16 + 8 + 2];
     msg[0..18].copy_from_slice(LAN_RESP_MAC_DOMAIN);
-    msg[18..34].copy_from_slice(device_id);
-    msg[34..42].copy_from_slice(nonce);
-    msg[42..44].copy_from_slice(&quic_port.to_be_bytes());
+    msg[18..20].copy_from_slice(&CNIME_NET_PROTOCOL_VERSION.to_be_bytes());
+    msg[20..36].copy_from_slice(device_id);
+    msg[36..44].copy_from_slice(nonce);
+    msg[44..46].copy_from_slice(&quic_port.to_be_bytes());
     let mac = sign(&key, &msg);
     let mut out = [0_u8; 8];
     out.copy_from_slice(&mac.as_ref()[..8]);
     out
 }
 
-/// Encodes a 24-byte `MNLP` L0 LAN discovery probe packet for `target_device_id`.
+/// Encodes a 26-byte Big-Endian `MNLP` v2 L0 LAN discovery probe packet for `target_device_id`:
+/// `[0..4] "MNLP" | [4] 2 | [5] 0 | [6..8] u16_be(2) | [8..10] [0,0] | [10..18] tag8 | [18..26] nonce8`.
 #[must_use]
 pub fn encode_lan_probe(
     lan_discovery_key: &[u8; LAN_DISCOVERY_KEY_BYTES],
@@ -119,30 +130,37 @@ pub fn encode_lan_probe(
     nonce: [u8; 8],
     unix_secs: u64,
 ) -> [u8; LAN_PROBE_PACKET_BYTES] {
-    let tag = compute_lan_discovery_tag8(lan_discovery_key, target_device_id, unix_secs);
+    let tag = compute_lan_discovery_tag8(lan_discovery_key, target_device_id, &nonce, unix_secs);
     let mut pkt = [0_u8; LAN_PROBE_PACKET_BYTES];
     pkt[0..4].copy_from_slice(LAN_PROBE_MAGIC);
     pkt[4] = LAN_DISCOVERY_VERSION;
-    pkt[8..16].copy_from_slice(&tag);
-    pkt[16..24].copy_from_slice(&nonce);
+    pkt[5] = 0;
+    pkt[6..8].copy_from_slice(&CNIME_NET_PROTOCOL_VERSION.to_be_bytes());
+    pkt[8..10].copy_from_slice(&[0, 0]);
+    pkt[10..18].copy_from_slice(&tag);
+    pkt[18..26].copy_from_slice(&nonce);
     pkt
 }
 
-/// Parses an incoming 24-byte `MNLP` probe into `(tag, nonce)`.
+/// Parses an incoming 26-byte `MNLP` v2 probe into `(tag, nonce)`.
 #[must_use]
 pub fn decode_lan_probe(raw: &[u8]) -> Option<([u8; 8], [u8; 8])> {
     if raw.len() != LAN_PROBE_PACKET_BYTES
         || &raw[0..4] != LAN_PROBE_MAGIC
         || raw[4] != LAN_DISCOVERY_VERSION
+        || raw[5] != 0
+        || u16::from_be_bytes([raw[6], raw[7]]) != CNIME_NET_PROTOCOL_VERSION
+        || raw[8..10] != [0, 0]
     {
         return None;
     }
-    let tag: [u8; 8] = raw[8..16].try_into().ok()?;
-    let nonce: [u8; 8] = raw[16..24].try_into().ok()?;
+    let tag: [u8; 8] = raw[10..18].try_into().ok()?;
+    let nonce: [u8; 8] = raw[18..26].try_into().ok()?;
     Some((tag, nonce))
 }
 
-/// Encodes a 24-byte authenticated `MNLR` unicast discovery response carrying `quic_port`.
+/// Encodes a 26-byte Big-Endian authenticated `MNLR` v2 unicast discovery response carrying `quic_port`:
+/// `[0..4] "MNLR" | [4] 2 | [5] 0 | [6..8] u16_be(2) | [8..10] u16_be(quic_port) | [10..18] nonce8 | [18..26] mac8`.
 #[must_use]
 pub fn encode_lan_response(
     lan_discovery_key: &[u8; LAN_DISCOVERY_KEY_BYTES],
@@ -154,13 +172,15 @@ pub fn encode_lan_response(
     let mut pkt = [0_u8; LAN_RESP_PACKET_BYTES];
     pkt[0..4].copy_from_slice(LAN_RESP_MAGIC);
     pkt[4] = LAN_DISCOVERY_VERSION;
-    pkt[6..8].copy_from_slice(&quic_port.to_be_bytes());
-    pkt[8..16].copy_from_slice(nonce);
-    pkt[16..24].copy_from_slice(&mac);
+    pkt[5] = 0;
+    pkt[6..8].copy_from_slice(&CNIME_NET_PROTOCOL_VERSION.to_be_bytes());
+    pkt[8..10].copy_from_slice(&quic_port.to_be_bytes());
+    pkt[10..18].copy_from_slice(nonce);
+    pkt[18..26].copy_from_slice(&mac);
     pkt
 }
 
-/// Decodes and authenticates a 24-byte `MNLR` response against `(lan_key, device_id, expected_nonce)`.
+/// Decodes and authenticates a 26-byte `MNLR` v2 response against `(lan_key, device_id, expected_nonce)`.
 /// Returns the peer's advertised `quic_port` ONLY on constant-time MAC match.
 #[must_use]
 pub fn decode_and_verify_lan_response(
@@ -172,16 +192,18 @@ pub fn decode_and_verify_lan_response(
     if raw.len() != LAN_RESP_PACKET_BYTES
         || &raw[0..4] != LAN_RESP_MAGIC
         || raw[4] != LAN_DISCOVERY_VERSION
+        || raw[5] != 0
+        || u16::from_be_bytes([raw[6], raw[7]]) != CNIME_NET_PROTOCOL_VERSION
     {
         return None;
     }
-    if verify_slices_are_equal(&raw[8..16], expected_nonce).is_err() {
+    if verify_slices_are_equal(&raw[10..18], expected_nonce).is_err() {
         return None;
     }
-    let quic_port = u16::from_be_bytes([raw[6], raw[7]]);
+    let quic_port = u16::from_be_bytes([raw[8], raw[9]]);
     let expected_mac =
         compute_lan_resp_mac8(lan_discovery_key, expected_device_id, expected_nonce, quic_port);
-    if verify_slices_are_equal(&raw[16..24], &expected_mac).is_err() {
+    if verify_slices_are_equal(&raw[18..26], &expected_mac).is_err() {
         return None;
     }
     Some(quic_port)
@@ -204,7 +226,8 @@ impl Drop for LanResponderState {
 }
 
 /// Runs the passive PC L0 UDP LAN responder: zero idle packets, constant-time tag verification
-/// across `[bucket-1, bucket, bucket+1]`, per-IP + global rate limiting, and unicast replies.
+/// across `[bucket-1, bucket, bucket+1]`, 128-entry `(tag8, nonce8)` replay ring, per-IP + global
+/// rate limiting, and unicast replies.
 pub async fn run_lan_discovery_responder(
     socket: UdpSocket,
     state: Arc<Mutex<LanResponderState>>,
@@ -212,6 +235,8 @@ pub async fn run_lan_discovery_responder(
 ) {
     let mut buf = [0_u8; 64];
     let mut per_ip_last: HashMap<IpAddr, Instant> = HashMap::new();
+    let mut replay_ring: VecDeque<([u8; 8], [u8; 8], Instant)> =
+        VecDeque::with_capacity(RESPONDER_REPLAY_RING_CAP);
     let mut global_window_start = Instant::now();
     let mut global_count = 0_usize;
     let mut global_verify_count = 0_usize;
@@ -265,9 +290,25 @@ pub async fn run_lan_discovery_responder(
                 let unix_secs = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
-                if !verify_lan_discovery_tag8(&lan_key, &snap.self_device_id, &tag, unix_secs) {
+                if !verify_lan_discovery_tag8(&lan_key, &snap.self_device_id, &tag, &nonce, unix_secs) {
                     continue;
                 }
+                while replay_ring
+                    .front()
+                    .is_some_and(|(_, _, ts)| now.saturating_duration_since(*ts) > RESPONDER_REPLAY_TTL)
+                {
+                    replay_ring.pop_front();
+                }
+                if replay_ring
+                    .iter()
+                    .any(|(seen_tag, seen_nonce, _)| *seen_tag == tag && *seen_nonce == nonce)
+                {
+                    continue;
+                }
+                if replay_ring.len() >= RESPONDER_REPLAY_RING_CAP {
+                    replay_ring.pop_front();
+                }
+                replay_ring.push_back((tag, nonce, now));
 
                 per_ip_last.insert(from.ip(), now);
                 global_count += 1;
@@ -280,12 +321,6 @@ pub async fn run_lan_discovery_responder(
 
 /// Phone-side L0 LAN UDP probe targeting `target_device_ids` on `probe_destinations`
 /// (typically `[255.255.255.255:41891]` plus optional directed subnet broadcast).
-///
-/// Security invariants (§4.1):
-/// - Trusts ONLY the observed UDP packet source IP (never payload-supplied IPs);
-/// - Accepts ONLY RFC1918 / IPv6 ULA / IPv6 Link-Local (or loopback when `allow_test_local`),
-///   rejects RFC2544 `198.18.0.0/15`, and rejects `quic_port < 1024`;
-/// - Caps accepted candidates at `MAX_LAN_DISCOVERY_CANDIDATES_PER_PEER` (4) per compute device.
 pub async fn probe_lan_peers(
     lan_discovery_key: &[u8; LAN_DISCOVERY_KEY_BYTES],
     target_device_ids: &[[u8; 16]],
@@ -379,10 +414,7 @@ pub async fn probe_lan_peers(
     Ok(results)
 }
 
-/// Computes local IPv4 broadcast destination(s) for L0 LAN discovery:
-/// includes both `255.255.255.255:41891` and, when the default route is an RFC1918 IPv4 interface,
-/// its `/24` directed subnet broadcast (e.g. `192.168.1.255:41891`) for Wi-Fi APs that filter
-/// limited broadcast.
+/// Computes local IPv4 broadcast destination(s) for L0 LAN discovery.
 #[must_use]
 pub fn default_lan_probe_destinations() -> Vec<SocketAddr> {
     let mut dests = vec![SocketAddr::from((
@@ -415,28 +447,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lan_tag_rotates_every_10_minutes_and_accepts_adjacent_buckets() {
+    fn lan_v2_tag_binds_nonce_rotates_every_10_minutes_and_accepts_adjacent_buckets() {
         let key = [0x42_u8; LAN_DISCOVERY_KEY_BYTES];
         let dev = [0xAA_u8; 16];
         let other_dev = [0xBB_u8; 16];
+        let nonce = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let mut altered_nonce = nonce;
+        altered_nonce[0] ^= 0xFF;
         let t = 1_798_400_400_u64;
 
-        let tag_now = compute_lan_discovery_tag8(&key, &dev, t);
-        let tag_prev = compute_lan_discovery_tag8(&key, &dev, t - LAN_DISCOVERY_ROTATION_SECS);
-        let tag_next = compute_lan_discovery_tag8(&key, &dev, t + LAN_DISCOVERY_ROTATION_SECS);
-        let tag_old = compute_lan_discovery_tag8(&key, &dev, t - LAN_DISCOVERY_ROTATION_SECS * 2);
-        let tag_other = compute_lan_discovery_tag8(&key, &other_dev, t);
+        let tag_now = compute_lan_discovery_tag8(&key, &dev, &nonce, t);
+        let tag_prev = compute_lan_discovery_tag8(&key, &dev, &nonce, t - LAN_DISCOVERY_ROTATION_SECS);
+        let tag_next = compute_lan_discovery_tag8(&key, &dev, &nonce, t + LAN_DISCOVERY_ROTATION_SECS);
+        let tag_old = compute_lan_discovery_tag8(&key, &dev, &nonce, t - LAN_DISCOVERY_ROTATION_SECS * 2);
+        let tag_other = compute_lan_discovery_tag8(&key, &other_dev, &nonce, t);
 
         assert_ne!(tag_now, tag_prev);
-        assert!(verify_lan_discovery_tag8(&key, &dev, &tag_now, t));
-        assert!(verify_lan_discovery_tag8(&key, &dev, &tag_prev, t));
-        assert!(verify_lan_discovery_tag8(&key, &dev, &tag_next, t));
-        assert!(!verify_lan_discovery_tag8(&key, &dev, &tag_old, t));
-        assert!(!verify_lan_discovery_tag8(&key, &dev, &tag_other, t));
+        assert!(verify_lan_discovery_tag8(&key, &dev, &tag_now, &nonce, t));
+        assert!(verify_lan_discovery_tag8(&key, &dev, &tag_prev, &nonce, t));
+        assert!(verify_lan_discovery_tag8(&key, &dev, &tag_next, &nonce, t));
+        assert!(!verify_lan_discovery_tag8(&key, &dev, &tag_now, &altered_nonce, t));
+        assert!(!verify_lan_discovery_tag8(&key, &dev, &tag_old, &nonce, t));
+        assert!(!verify_lan_discovery_tag8(&key, &dev, &tag_other, &nonce, t));
+
+        // 26-byte wire format check
+        let pkt = encode_lan_probe(&key, &dev, nonce, t);
+        assert_eq!(pkt.len(), 26);
+        assert_eq!(&pkt[0..8], &[b'M', b'N', b'L', b'P', 2, 0, 0, 2]);
+        assert_eq!(decode_lan_probe(&pkt), Some((tag_now, nonce)));
+        // Mutating protocol version fails decode
+        let mut wrong_pv = pkt;
+        wrong_pv[7] = 1;
+        assert_eq!(decode_lan_probe(&wrong_pv), None);
+
+        let resp = encode_lan_response(&key, &dev, &nonce, 41890);
+        assert_eq!(resp.len(), 26);
+        assert_eq!(&resp[0..8], &[b'M', b'N', b'L', b'R', 2, 0, 0, 2]);
+        assert_eq!(
+            decode_and_verify_lan_response(&resp, &key, &dev, &nonce),
+            Some(41890)
+        );
     }
 
     #[tokio::test]
-    async fn passive_responder_replies_only_to_matching_hmac_and_caps_candidates() {
+    async fn passive_responder_replies_once_and_blocks_replayed_probes() {
         let key = [0x55_u8; LAN_DISCOVERY_KEY_BYTES];
         let wrong_key = [0x99_u8; LAN_DISCOVERY_KEY_BYTES];
         let pc_id = [0x12_u8; 16];
@@ -453,7 +507,7 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let task = tokio::spawn(run_lan_discovery_responder(sock, state, stop_rx));
 
-        // 1. Wrong key gets silent drop (0 responses).
+        // 1. Wrong key gets silent drop.
         let wrong = probe_lan_peers(
             &wrong_key,
             &[pc_id],
@@ -465,20 +519,33 @@ mod tests {
         .unwrap();
         assert!(wrong.is_empty());
 
-        // 2. Valid key discovers loopback source IP + authenticated quic_port 41890.
-        let found = probe_lan_peers(
-            &key,
-            &[pc_id],
-            &[resp_addr],
-            Duration::from_millis(200),
-            true,
-        )
-        .await
-        .unwrap();
+        // 2. Valid probe receives response, replaying the exact same probe is dropped by replay ring.
+        let client = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let nonce = [0x7A_u8; 8];
+        let probe = encode_lan_probe(&key, &pc_id, nonce, unix_secs);
+        client.send_to(&probe, resp_addr).await.unwrap();
+        let mut rbuf = [0_u8; 64];
+        let (rn, _) = tokio::time::timeout(Duration::from_millis(200), client.recv_from(&mut rbuf))
+            .await
+            .expect("first valid probe must get reply")
+            .unwrap();
         assert_eq!(
-            found.get(&pc_id).map(Vec::as_slice),
-            Some(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 41890))][..])
+            decode_and_verify_lan_response(&rbuf[..rn], &key, &pc_id, &nonce),
+            Some(41890)
         );
+
+        // Wait past per-IP cooldown (100ms) and replay exact same probe -> MUST be dropped by replay ring!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        client.send_to(&probe, resp_addr).await.unwrap();
+        let replay_res =
+            tokio::time::timeout(Duration::from_millis(100), client.recv_from(&mut rbuf)).await;
+        assert!(replay_res.is_err(), "replayed MNLP probe must be dropped");
 
         let _ = stop_tx.send(true);
         let _ = task.await;

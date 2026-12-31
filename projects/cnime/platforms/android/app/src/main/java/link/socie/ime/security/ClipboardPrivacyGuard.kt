@@ -10,9 +10,20 @@ import uniffi.ime_ffi.InputFieldClass
  * - soft-keyboard dismissal (`onFinishInputView`) where sensitive state must NOT reset early;
  * - unfocused / `TYPE_NULL` transitions (e.g., tapping "Copy" in a password manager);
  * - delayed clipboard callbacks arriving within [SENSITIVE_EXIT_COOLDOWN_MS] after leaving a
- *   password or incognito field.
+ *   password or incognito field;
+ * - delayed callbacks arriving > [SENSITIVE_EXIT_COOLDOWN_MS] later whose
+ *   `ClipDescription.timestamp` originated during a sensitive wall-clock window
+ *   `[enterUnixMs - SENSITIVE_WINDOW_LEAD_MS, exitUnixMs + SENSITIVE_EXIT_COOLDOWN_MS]`,
+ *   before guard creation, with unknown `timestamp <= 0L`, or with `EXTRA_IS_SENSITIVE`.
  */
-class InputPrivacyGuard {
+class InputPrivacyGuard(
+    private val guardCreatedUnixMs: Long = System.currentTimeMillis(),
+) {
+    private data class SensitiveWallWindow(
+        val enterUnixMs: Long,
+        val exitUnixMs: Long,
+    )
+
     private val lock = Any()
 
     @Volatile
@@ -30,6 +41,11 @@ class InputPrivacyGuard {
     @Volatile
     private var lastSensitiveExitElapsedMs: Long = Long.MIN_VALUE
 
+    private var activeSensitiveMinUnixMs: Long = Long.MIN_VALUE
+    private var activeSensitiveMaxUnixMs: Long = Long.MIN_VALUE
+    private val sensitiveWindows = ArrayDeque<SensitiveWallWindow>(MAX_SENSITIVE_WINDOWS)
+    private val blockedClipTimestamps = ArrayDeque<Long>(MAX_BLOCKED_CLIP_TIMESTAMPS)
+
     val isPassword: Boolean
         get() = fieldClass == InputFieldClass.PASSWORD
 
@@ -41,7 +57,11 @@ class InputPrivacyGuard {
      * Null or `TYPE_NULL` editors clear [hasConfirmedNonSensitiveInput] without downgrading an
      * already-active sensitive state.
      */
-    fun onInputStarted(info: EditorInfo?, nowElapsedMs: Long) {
+    fun onInputStarted(
+        info: EditorInfo?,
+        nowElapsedMs: Long,
+        nowUnixMs: Long = System.currentTimeMillis(),
+    ) {
         synchronized(lock) {
             if (info == null || info.inputType == InputType.TYPE_NULL) {
                 hasConfirmedNonSensitiveInput = false
@@ -55,10 +75,24 @@ class InputPrivacyGuard {
             fieldClass = nextClass
             noPersonalizedLearning = nextNoPersonalized
             if (nextSensitive) {
+                if (!wasSensitive || activeSensitiveMinUnixMs == Long.MIN_VALUE) {
+                    activeSensitiveMinUnixMs = nowUnixMs
+                    activeSensitiveMaxUnixMs = nowUnixMs
+                } else {
+                    activeSensitiveMinUnixMs = minOf(activeSensitiveMinUnixMs, nowUnixMs)
+                    activeSensitiveMaxUnixMs = maxOf(activeSensitiveMaxUnixMs, nowUnixMs)
+                }
                 hasConfirmedNonSensitiveInput = false
             } else {
                 if (wasSensitive) {
                     lastSensitiveExitElapsedMs = nowElapsedMs
+                    recordSensitiveWindowLocked(
+                        enterUnixMs = activeSensitiveMinUnixMs,
+                        maxSeenUnixMs = activeSensitiveMaxUnixMs,
+                        exitUnixMs = nowUnixMs,
+                    )
+                    activeSensitiveMinUnixMs = Long.MIN_VALUE
+                    activeSensitiveMaxUnixMs = Long.MIN_VALUE
                 }
                 hasConfirmedNonSensitiveInput = true
             }
@@ -97,20 +131,136 @@ class InputPrivacyGuard {
         cooldownMs: Long = SENSITIVE_EXIT_COOLDOWN_MS,
     ): Boolean {
         if (isClipSensitive) return false
+        val effectiveCooldownMs = cooldownMs.coerceAtLeast(0L)
         synchronized(lock) {
-            if (fieldClass == InputFieldClass.PASSWORD || noPersonalizedLearning) return false
-            if (!hasConfirmedNonSensitiveInput) return false
-            val exitAt = lastSensitiveExitElapsedMs
-            if (exitAt != Long.MIN_VALUE) {
-                val elapsed = nowElapsedMs - exitAt
-                if (elapsed < cooldownMs) return false
+            return canObserveClipboardLocked(nowElapsedMs, effectiveCooldownMs)
+        }
+    }
+
+    /**
+     * Toast-free gate evaluated purely on `ClipboardManager.primaryClipDescription` metadata
+     * before ever touching `primaryClip` (and re-evaluated before background persistence/sync).
+     *
+     * Rejects fail-closed when:
+     * - [isClipSensitive] is true (records [clipTimestampUnixMs] tombstone when `> 0L`);
+     * - [clipTimestampUnixMs] `<= 0L` (unknown timestamp; never pollutes [blockedClipTimestamps]);
+     * - [clipTimestampUnixMs] `< guardCreatedUnixMs - SENSITIVE_WINDOW_LEAD_MS` (pre-guard clip);
+     * - [clipTimestampUnixMs] is already tombstoned in [blockedClipTimestamps];
+     * - currently in a sensitive context or [clipTimestampUnixMs] falls inside any recorded
+     *   sensitive wall-clock window `[enterUnixMs - 250ms, exitUnixMs + cooldownMs]` (records
+     *   tombstone when `> 0L`);
+     * - [canObserveClipboard] is false (unconfirmed editor or monotonic post-sensitive cooldown,
+     *   recording tombstone when `> 0L`).
+     */
+    fun canObserveClipDescription(
+        nowElapsedMs: Long,
+        nowUnixMs: Long,
+        clipTimestampUnixMs: Long,
+        isClipSensitive: Boolean,
+        cooldownMs: Long = SENSITIVE_EXIT_COOLDOWN_MS,
+    ): Boolean {
+        val effectiveCooldownMs = cooldownMs.coerceAtLeast(0L)
+        synchronized(lock) {
+            if (isClipSensitive) {
+                recordBlockedClipTimestampLocked(clipTimestampUnixMs)
+                return false
+            }
+            if (clipTimestampUnixMs <= 0L) {
+                return false
+            }
+            if (clipTimestampUnixMs < safeSub(guardCreatedUnixMs, SENSITIVE_WINDOW_LEAD_MS)) {
+                return false
+            }
+            val currentlySensitive = fieldClass == InputFieldClass.PASSWORD || noPersonalizedLearning
+            if (currentlySensitive) {
+                if (nowUnixMs > 0L && activeSensitiveMinUnixMs != Long.MIN_VALUE) {
+                    activeSensitiveMinUnixMs = minOf(activeSensitiveMinUnixMs, nowUnixMs)
+                    activeSensitiveMaxUnixMs = maxOf(activeSensitiveMaxUnixMs, nowUnixMs)
+                }
+                recordBlockedClipTimestampLocked(clipTimestampUnixMs)
+                return false
+            }
+            if (blockedClipTimestamps.contains(clipTimestampUnixMs)) {
+                return false
+            }
+            if (isWithinRecordedSensitiveWindowLocked(clipTimestampUnixMs, effectiveCooldownMs)) {
+                recordBlockedClipTimestampLocked(clipTimestampUnixMs)
+                return false
+            }
+            if (!canObserveClipboardLocked(nowElapsedMs, effectiveCooldownMs)) {
+                recordBlockedClipTimestampLocked(clipTimestampUnixMs)
+                return false
             }
             return true
         }
     }
 
+    private fun canObserveClipboardLocked(nowElapsedMs: Long, cooldownMs: Long): Boolean {
+        if (fieldClass == InputFieldClass.PASSWORD || noPersonalizedLearning) return false
+        if (!hasConfirmedNonSensitiveInput) return false
+        val exitAt = lastSensitiveExitElapsedMs
+        if (exitAt != Long.MIN_VALUE) {
+            val elapsed = nowElapsedMs - exitAt
+            if (elapsed < cooldownMs) return false
+        }
+        return true
+    }
+
+    private fun recordSensitiveWindowLocked(
+        enterUnixMs: Long,
+        maxSeenUnixMs: Long,
+        exitUnixMs: Long,
+    ) {
+        val windowEnter = if (enterUnixMs != Long.MIN_VALUE) {
+            minOf(enterUnixMs, exitUnixMs)
+        } else {
+            exitUnixMs
+        }
+        val windowExit = if (maxSeenUnixMs != Long.MIN_VALUE) {
+            maxOf(maxSeenUnixMs, exitUnixMs)
+        } else {
+            exitUnixMs
+        }
+        if (sensitiveWindows.size >= MAX_SENSITIVE_WINDOWS) {
+            sensitiveWindows.removeFirst()
+        }
+        sensitiveWindows.addLast(SensitiveWallWindow(windowEnter, windowExit))
+    }
+
+    private fun isWithinRecordedSensitiveWindowLocked(
+        clipTimestampUnixMs: Long,
+        cooldownMs: Long,
+    ): Boolean {
+        for (window in sensitiveWindows) {
+            val start = safeSub(window.enterUnixMs, SENSITIVE_WINDOW_LEAD_MS)
+            val end = safeAdd(window.exitUnixMs, cooldownMs)
+            if (clipTimestampUnixMs in start..end) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun recordBlockedClipTimestampLocked(clipTimestampUnixMs: Long) {
+        if (clipTimestampUnixMs <= 0L) return
+        if (blockedClipTimestamps.contains(clipTimestampUnixMs)) return
+        if (blockedClipTimestamps.size >= MAX_BLOCKED_CLIP_TIMESTAMPS) {
+            blockedClipTimestamps.removeFirst()
+        }
+        blockedClipTimestamps.addLast(clipTimestampUnixMs)
+    }
+
+    private fun safeSub(value: Long, delta: Long): Long =
+        if (value > Long.MIN_VALUE + delta) value - delta else Long.MIN_VALUE
+
+    private fun safeAdd(value: Long, delta: Long): Long =
+        if (value < Long.MAX_VALUE - delta) value + delta else Long.MAX_VALUE
+
     companion object {
         const val SENSITIVE_EXIT_COOLDOWN_MS = 1_500L
+        const val SENSITIVE_WINDOW_LEAD_MS = 250L
+        const val MAX_SENSITIVE_WINDOWS = 64
+        const val MAX_BLOCKED_CLIP_TIMESTAMPS = 64
     }
 }
 

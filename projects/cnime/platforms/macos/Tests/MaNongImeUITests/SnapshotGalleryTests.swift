@@ -627,4 +627,28 @@ final class SnapshotGalleryTests: XCTestCase {
             }
         }
     }
+
+    func testNetProtocolV2ExportsAndQrVersionInspection() {
+        XCTAssertEqual(localNetProtocolVersion(), 2)
+
+        let validFp = String(repeating: "A", count: 64)
+        let validNonce = String(repeating: "A", count: 43)
+        let validQr = inspectPairingQrVersion(
+            uri: "cnime://pair?v=3&pv=2&fp=\(validFp)&addr=192.168.1.2:41890&nonce=\(validNonce)"
+        )
+        XCTAssertEqual(validQr, .compatibleV2)
+
+        let oldQr = inspectPairingQrVersion(uri: "cnime://pair?v=2&fp=abc&addr=192.168.1.2:41890&nonce=xyz")
+        XCTAssertEqual(oldQr, .remoteTooOld(localPv: 2, remotePv: 1))
+
+        let futureQr = inspectPairingQrVersion(uri: "cnime://pair?v=4&pv=3&extra=1")
+        XCTAssertEqual(futureQr, .localTooOld(localPv: 2, remotePv: 3))
+
+        let malformed = inspectPairingQrVersion(uri: "https://example.com/pair")
+        if case .malformed(let reason) = malformed {
+            XCTAssertFalse(reason.isEmpty)
+        } else {
+            XCTFail("expected .malformed for non-cnime URI, got \(malformed)")
+        }
+    }
 }

@@ -3,6 +3,7 @@ package link.socie.ime
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -49,10 +50,13 @@ import androidx.core.view.WindowInsetsCompat
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.min
+import link.socie.ime.p2p.NetProtocolV2Ui
 import uniffi.ime_ffi.decodeQrLuma
+import uniffi.ime_ffi.inspectPairingQrVersion
 
 /**
- * Minimal Camera2 + `rqrr` grayscale QR scanner for `cnime://pair?v=2...` pairing tickets.
+ * Minimal Camera2 + `rqrr` grayscale QR scanner for `cnime://pair?v=3&pv=2...` pairing tickets
+ * with zero-packet protocol version pre-check (`inspectPairingQrVersion`).
  * Zero dependency on Google Play Services / ML Kit.
  *
  * Selects a crisp ~720p YUV stream (capped at 1280x960) so dense v2 pairing QR tickets decode
@@ -60,6 +64,7 @@ import uniffi.ime_ffi.decodeQrLuma
  */
 class QrScanActivity : Activity() {
     private lateinit var textureView: TextureView
+    private var activeAlertDialog: AlertDialog? = null
     private val cameraStateLock = Any()
     private val imageReaderLock = Any()
     private var activeOpenToken = 0L
@@ -212,6 +217,10 @@ class QrScanActivity : Activity() {
 
     override fun onPause() {
         textureView.surfaceTextureListener = null
+        activeAlertDialog?.let { dlg ->
+            runCatching { dlg.dismiss() }
+            activeAlertDialog = null
+        }
         closeCameraAsync()
         super.onPause()
     }
@@ -450,9 +459,17 @@ class QrScanActivity : Activity() {
                     bytes,
                 )
                 if (decoded != null && decoded.startsWith("cnime://pair?") && found.compareAndSet(false, true)) {
+                    val decision = NetProtocolV2Ui.evaluatePairingQrVersion(
+                        inspectPairingQrVersion(decoded),
+                    )
                     runOnUiThread {
-                        setResult(RESULT_OK, Intent().putExtra(EXTRA_PAIRING_URI, decoded))
-                        finish()
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (decision.allowed) {
+                            setResult(RESULT_OK, Intent().putExtra(EXTRA_PAIRING_URI, decoded))
+                            finish()
+                        } else {
+                            showVersionBlockedDialog(decision)
+                        }
                     }
                 }
             }.onFailure { err ->
@@ -525,6 +542,31 @@ class QrScanActivity : Activity() {
             },
             handler,
         )
+    }
+
+    private fun showVersionBlockedDialog(decision: NetProtocolV2Ui.PairingQrPrecheckDecision) {
+        activeAlertDialog?.let { runCatching { it.dismiss() } }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(decision.title)
+            .setMessage(decision.message)
+            .setCancelable(true)
+            .setPositiveButton("重新扫码") { _, _ ->
+                activeAlertDialog = null
+                found.set(false)
+            }
+            .setNegativeButton("关闭") { _, _ ->
+                activeAlertDialog = null
+                setResult(RESULT_CANCELED)
+                finish()
+            }
+            .setOnCancelListener {
+                activeAlertDialog = null
+                found.set(false)
+            }
+            .create()
+        dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        activeAlertDialog = dlg
+        dlg.show()
     }
 
     private fun configureTransform(viewWidth: Int, viewHeight: Int, orientation: Int = sensorOrientation) {

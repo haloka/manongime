@@ -6221,6 +6221,7 @@ fn persistent_host_survives_clients_that_disconnect_before_handshake() {
                 lexicon: None,
                 abbreviation_lexicon: None,
                 personalization: None,
+                crdt_v3_bridge: None,
                 input_config: None,
                 supported_capabilities: CAPABILITY_HEALTH | CAPABILITY_SHUTDOWN,
                 engine_generation: None,
@@ -6317,6 +6318,7 @@ fn persistent_host_survives_clients_that_give_no_identity() {
                 lexicon: None,
                 abbreviation_lexicon: None,
                 personalization: None,
+                crdt_v3_bridge: None,
                 input_config: None,
                 supported_capabilities: CAPABILITY_HEALTH | CAPABILITY_SHUTDOWN,
                 engine_generation: None,
@@ -6405,6 +6407,7 @@ fn data_acceptance_exceeds_the_legacy_gate_and_management_stays_independent() {
                 lexicon: None,
                 abbreviation_lexicon: None,
                 personalization: None,
+                crdt_v3_bridge: None,
                 input_config: Some(input_config),
                 supported_capabilities: CAPABILITY_HEALTH | CAPABILITY_SHUTDOWN,
                 engine_generation: None,
@@ -7287,6 +7290,7 @@ fn app_container_endpoints_serve_any_client_but_never_shut_the_host_down() {
                 lexicon: None,
                 abbreviation_lexicon: None,
                 personalization: None,
+                crdt_v3_bridge: None,
                 input_config: None,
                 supported_capabilities: CAPABILITY_HEALTH | CAPABILITY_SHUTDOWN,
                 engine_generation: None,
@@ -7886,4 +7890,462 @@ fn phase2_spoken_collocations_cli_scope_and_sensitive_server_short_circuit() {
     assert!(decoded_nw.entries.is_empty());
     assert_eq!(decoded_nw.context_epoch, 1);
     assert_eq!(decoded_nw.pool_revision, 3);
+}
+
+#[test]
+fn windows_sensitive_focus_tracker_a_chrome_same_connection_ctx_switch_resumes_after_cooldown() {
+    use std::sync::atomic::AtomicIsize;
+
+    static MOCK_FG_HWND: AtomicIsize = AtomicIsize::new(0x1001);
+    fn probe() -> isize {
+        MOCK_FG_HWND.load(Ordering::SeqCst)
+    }
+
+    let transitions = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let transitions_sink = Arc::clone(&transitions);
+    let tracker = WindowsSensitiveFocusTracker::with_probe_and_sink(
+        probe,
+        Arc::new(move |active| {
+            transitions_sink.lock().unwrap().push(active);
+        }),
+    );
+
+    let t0 = Instant::now();
+    // Chrome connection 1 enters password box (ctx=1) on HWND 0x1001.
+    assert!(tracker.observe_context_activity_at(1, 4200, 1, true, t0));
+    assert_eq!(tracker.tracked_entry_count(), 1);
+    assert_eq!(*transitions.lock().unwrap(), vec![true]);
+
+    // User switches within the same Chrome connection to normal input box (ctx=2) on the same HWND.
+    let t1 = t0 + Duration::from_millis(300);
+    assert!(tracker.observe_context_activity_at(1, 4200, 2, false, t1));
+    assert_eq!(
+        tracker.tracked_entry_count(),
+        0,
+        "same-connection non-sensitive snapshot must remove the connection entry"
+    );
+    // Still protected during the 1,500 ms sticky cooldown window.
+    assert!(tracker.refresh_foreground_at(t1 + Duration::from_millis(1_499)));
+    assert_eq!(*transitions.lock().unwrap(), vec![true]);
+
+    // Once the 1,500 ms sticky cooldown elapses, sync resumes cleanly.
+    assert!(!tracker.refresh_foreground_at(t1 + WINDOWS_SENSITIVE_COOLDOWN));
+    assert_eq!(*transitions.lock().unwrap(), vec![true, false]);
+}
+
+#[test]
+fn windows_sensitive_focus_tracker_b_uwp_webview2_different_fg_pid_stays_sensitive_past_cooldown() {
+    use std::sync::atomic::AtomicIsize;
+
+    // Simulate UWP (`ApplicationFrameHost.exe`) / WebView2 where top-level HWND_A belongs to a
+    // different PID than TSF `client_pid`.
+    const HWND_UWP_A: isize = 0x200A;
+    static MOCK_FG_HWND: AtomicIsize = AtomicIsize::new(HWND_UWP_A);
+    fn probe() -> isize {
+        MOCK_FG_HWND.load(Ordering::SeqCst)
+    }
+
+    let transitions = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let transitions_sink = Arc::clone(&transitions);
+    let tracker = WindowsSensitiveFocusTracker::with_probe_and_sink(
+        probe,
+        Arc::new(move |active| {
+            transitions_sink.lock().unwrap().push(active);
+        }),
+    );
+
+    let t0 = Instant::now();
+    // Connection 7 (TSF client_pid=8800, distinct from HWND_UWP_A owner PID) registers password box.
+    assert!(tracker.observe_context_activity_at(7, 8800, 101, true, t0));
+    assert_eq!(tracker.tracked_entry_count(), 1);
+    assert_eq!(*transitions.lock().unwrap(), vec![true]);
+
+    // Well beyond the 1,500 ms cooldown, HWND_UWP_A is still foreground -> MUST remain 100% sensitive.
+    assert!(tracker.refresh_foreground_at(t0 + Duration::from_secs(5)));
+    assert!(tracker.refresh_foreground_at(t0 + Duration::from_secs(30)));
+    assert_eq!(tracker.tracked_entry_count(), 1);
+    assert_eq!(*transitions.lock().unwrap(), vec![true]);
+
+    // Even if another background connection sends a non-sensitive IPC while HWND_UWP_A stays foreground,
+    // UWP password field MUST stay sensitive.
+    assert!(tracker.observe_context_activity_at(99, 9900, 5, false, t0 + Duration::from_secs(31)));
+    assert_eq!(*transitions.lock().unwrap(), vec![true]);
+}
+
+#[test]
+fn windows_sensitive_focus_tracker_c_alt_tab_away_and_back_without_typing_reengages_and_tombstones() {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::atomic::AtomicIsize;
+
+    const HWND_PASS_A: isize = 0x300A;
+    const HWND_NORMAL_B: isize = 0x300B;
+    static MOCK_FG_HWND: AtomicIsize = AtomicIsize::new(HWND_PASS_A);
+    fn probe() -> isize {
+        MOCK_FG_HWND.load(Ordering::SeqCst)
+    }
+
+    // Wire a real ime_p2p_host::P2pSwitch with a capture clipboard adapter so we test the real
+    // ClipboardSyncState tombstoning & broadcast gating end-to-end without touching OS clipboard.
+    struct CaptureClipboardAdapter {
+        captured_state: Arc<Mutex<Option<Arc<ime_p2p_host::ClipboardSyncState>>>>,
+    }
+
+    impl ime_p2p_host::ClipboardPlatformAdapter for CaptureClipboardAdapter {
+        fn write_remote_text(
+            &self,
+            state: &ime_p2p_host::ClipboardSyncState,
+            text: &str,
+            sha384_hex: &str,
+        ) -> io::Result<()> {
+            clipboard_watcher::write_remote_text_to_windows_clipboard(state, text, sha384_hex)
+        }
+
+        fn start_watcher(
+            &self,
+            state: Arc<ime_p2p_host::ClipboardSyncState>,
+            _device_id_hex: String,
+            _device_name: String,
+            _on_local_item: ime_p2p_host::LocalClipboardCallback,
+        ) -> io::Result<Option<Box<dyn Send>>> {
+            *self.captured_state.lock().unwrap() = Some(state);
+            Ok(None)
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "cnime-win-tracker-c-{}-{}",
+        std::process::id(),
+        random_session_nonce().expect("nonce")
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let captured_state = Arc::new(Mutex::new(None));
+    let env = ime_p2p_host::P2pPlatformEnv {
+        probe: Arc::new(p2p_host_bridge::Win32SystemProbe),
+        credentials: Arc::new(p2p_credentials_store::DpapiCredentialsStore),
+        clipboard: Arc::new(CaptureClipboardAdapter {
+            captured_state: Arc::clone(&captured_state),
+        }),
+    };
+    let switch = Arc::new(ime_p2p_host::P2pSwitch::new(
+        dir.clone(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        env,
+    ));
+    switch.apply_collaboration_config(true, true, false);
+    let clip_state = captured_state
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("clipboard state captured on start_watcher");
+
+    let switch_sink = Arc::clone(&switch);
+    let tracker = Arc::new(WindowsSensitiveFocusTracker::with_probe_and_sink(
+        probe,
+        Arc::new(move |active| {
+            switch_sink.set_sensitive_input_active(active);
+        }),
+    ));
+
+    let t0 = Instant::now();
+    // 1. Register password box in HWND_PASS_A.
+    assert!(tracker.observe_context_activity_at(10, 5100, 1, true, t0));
+    assert!(clip_state.is_sensitive_field_active());
+
+    // 2. Alt-Tab away to HWND_NORMAL_B -> entry is suspended (NOT deleted), cooldown runs 1,500 ms.
+    MOCK_FG_HWND.store(HWND_NORMAL_B, Ordering::SeqCst);
+    let t1 = t0 + Duration::from_millis(200);
+    assert!(tracker.refresh_foreground_at(t1));
+    assert_eq!(
+        tracker.tracked_entry_count(),
+        1,
+        "Alt-Tab away must suspend, NOT delete, the sensitive entry"
+    );
+    assert!(tracker.refresh_foreground_at(t1 + Duration::from_millis(1_499)));
+    assert!(clip_state.is_sensitive_field_active());
+
+    // After 1,500 ms cooldown on HWND_NORMAL_B, sensitive mode disengages and normal copies sync.
+    assert!(!tracker.refresh_foreground_at(t1 + WINDOWS_SENSITIVE_COOLDOWN));
+    assert!(!clip_state.is_sensitive_field_active());
+    assert_eq!(tracker.tracked_entry_count(), 1);
+
+    // 3. Alt-Tab BACK to HWND_PASS_A WITHOUT typing any keystroke -> WM_CLIPBOARDUPDATE refresh
+    //    immediately re-engages sensitive mode BEFORE clipboard broadcast and tombstones the copy!
+    MOCK_FG_HWND.store(HWND_PASS_A, Ordering::SeqCst);
+    let broadcasts = Arc::new(Mutex::new(Vec::<ime_p2p_quic::ClipboardSyncItemV1>::new()));
+    let broadcasts_cb = Arc::clone(&broadcasts);
+    let on_local_copy: ime_p2p_host::LocalClipboardCallback = Arc::new(move |item| {
+        broadcasts_cb.lock().unwrap().push(item);
+    });
+    let tracker_for_refresh = Arc::clone(&tracker);
+    let refresh_hook = move || {
+        let _ = tracker_for_refresh.refresh_foreground();
+    };
+
+    let broadcasted = clipboard_watcher::process_local_clipboard_text(
+        &clip_state,
+        Some(&refresh_hook),
+        "aa11",
+        "Desktop-Test",
+        77,
+        "synthetic-secret-after-alttab".to_owned(),
+        &on_local_copy,
+    );
+    assert!(
+        !broadcasted,
+        "copy immediately after Alt-Tab back to password HWND MUST be blocked"
+    );
+    assert!(clip_state.is_sensitive_field_active());
+    assert!(broadcasts.lock().unwrap().is_empty());
+
+    // 4. Alt-Tab away again & wait past cooldown -> re-copying the SAME secret MUST stay blocked
+    //    by the SHA-384 tombstone, while a new ordinary text syncs normally!
+    MOCK_FG_HWND.store(HWND_NORMAL_B, Ordering::SeqCst);
+    let t2 = Instant::now();
+    assert!(tracker.refresh_foreground_at(t2));
+    assert!(!tracker.refresh_foreground_at(t2 + WINDOWS_SENSITIVE_COOLDOWN));
+    assert!(!clip_state.is_sensitive_field_active());
+
+    assert!(
+        !clipboard_watcher::process_local_clipboard_text(
+            &clip_state,
+            None,
+            "aa11",
+            "Desktop-Test",
+            78,
+            "synthetic-secret-after-alttab".to_owned(),
+            &on_local_copy,
+        ),
+        "tombstoned secret MUST remain blocked even after leaving sensitive mode"
+    );
+    assert!(broadcasts.lock().unwrap().is_empty());
+
+    assert!(
+        clipboard_watcher::process_local_clipboard_text(
+            &clip_state,
+            None,
+            "aa11",
+            "Desktop-Test",
+            79,
+            "ordinary-non-sensitive-note".to_owned(),
+            &on_local_copy,
+        ),
+        "ordinary text after cooldown MUST broadcast cleanly"
+    );
+    assert_eq!(broadcasts.lock().unwrap().len(), 1);
+    assert_eq!(broadcasts.lock().unwrap()[0].text, "ordinary-non-sensitive-note");
+
+    switch.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn windows_sensitive_focus_tracker_d_pipe_disconnect_raii_drop_cleans_up_and_resumes_after_cooldown()
+{
+    use std::sync::atomic::AtomicIsize;
+
+    const HWND_APP: isize = 0x4001;
+    static MOCK_FG_HWND: AtomicIsize = AtomicIsize::new(HWND_APP);
+    fn probe() -> isize {
+        MOCK_FG_HWND.load(Ordering::SeqCst)
+    }
+
+    let transitions = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let transitions_sink = Arc::clone(&transitions);
+    let tracker = WindowsSensitiveFocusTracker::with_probe_and_sink(
+        probe,
+        Arc::new(move |active| {
+            transitions_sink.lock().unwrap().push(active);
+        }),
+    );
+
+    let t0 = Instant::now();
+    {
+        let _guard = SensitiveConnectionCleanupGuard {
+            connection_id: 42,
+            tracker: Some(&tracker),
+        };
+        assert!(tracker.observe_context_activity_at(42, 6100, 1, true, t0));
+        assert_eq!(tracker.tracked_entry_count(), 1);
+        assert_eq!(*transitions.lock().unwrap(), vec![true]);
+    }
+    // Guard dropped on pipe disconnect -> entry immediately removed, sticky cooldown active.
+    assert_eq!(tracker.tracked_entry_count(), 0);
+    assert!(tracker.refresh_foreground_at(Instant::now()));
+    assert_eq!(*transitions.lock().unwrap(), vec![true]);
+
+    // After the 1,500 ms cooldown elapses, sensitive mode turns off cleanly.
+    assert!(!tracker.refresh_foreground_at(Instant::now() + WINDOWS_SENSITIVE_COOLDOWN + Duration::from_millis(50)));
+    assert_eq!(*transitions.lock().unwrap(), vec![true, false]);
+}
+
+#[test]
+fn windows_sensitive_focus_tracker_zero_hwnd_registration_updates_on_refresh_and_never_wedges() {
+    use std::sync::atomic::AtomicIsize;
+
+    static MOCK_FG_HWND: AtomicIsize = AtomicIsize::new(0);
+    fn probe() -> isize {
+        MOCK_FG_HWND.load(Ordering::SeqCst)
+    }
+
+    let tracker = WindowsSensitiveFocusTracker::with_probe_and_sink(probe, Arc::new(|_| {}));
+    let t0 = Instant::now();
+    // Case 1: Transient HWND=0 at registration, later updated to non-zero HWND_A on sensitive refresh.
+    assert!(tracker.observe_context_activity_at(1, 7000, 1, true, t0));
+    MOCK_FG_HWND.store(0x500A, Ordering::SeqCst);
+    assert!(tracker.observe_context_activity_at(1, 7000, 1, true, t0 + Duration::from_millis(50)));
+    // Now switching to HWND_B suspends it cleanly and resumes after cooldown.
+    MOCK_FG_HWND.store(0x500B, Ordering::SeqCst);
+    let t1 = t0 + Duration::from_millis(100);
+    assert!(tracker.refresh_foreground_at(t1));
+    assert!(!tracker.refresh_foreground_at(t1 + WINDOWS_SENSITIVE_COOLDOWN));
+
+    // Case 2: Unanchored HWND=0 entry with no further sensitive refresh is displaced when another
+    // connection reports non-sensitive activity on a non-zero foreground window.
+    MOCK_FG_HWND.store(0, Ordering::SeqCst);
+    let t2 = t1 + Duration::from_secs(3);
+    assert!(tracker.observe_context_activity_at(2, 7001, 1, true, t2));
+    MOCK_FG_HWND.store(0x500C, Ordering::SeqCst);
+    let t3 = t2 + Duration::from_millis(100);
+    assert!(tracker.observe_context_activity_at(3, 7002, 2, false, t3));
+    assert!(!tracker.refresh_foreground_at(t3 + WINDOWS_SENSITIVE_COOLDOWN));
+}
+
+#[test]
+fn clipboard_watcher_blocks_broadcast_when_record_local_item_false_and_blocks_remote_write_in_sensitive_mode()
+{
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::atomic::AtomicIsize;
+
+    // 1. Verify `record_local_item == false` (tombstoned + CRLF-normalized + disabled) blocks broadcast.
+    let state = ime_p2p_host::ClipboardSyncState::new(true);
+    let broadcasts = Arc::new(Mutex::new(Vec::<ime_p2p_quic::ClipboardSyncItemV1>::new()));
+    let broadcasts_cb = Arc::clone(&broadcasts);
+    let on_local_copy: ime_p2p_host::LocalClipboardCallback = Arc::new(move |item| {
+        broadcasts_cb.lock().unwrap().push(item);
+    });
+
+    state.tombstone_sensitive_bytes(b"synthetic-line1\nline2");
+    assert!(
+        !clipboard_watcher::process_local_clipboard_text(
+            &state,
+            None,
+            "bb22",
+            "Desktop-Test",
+            100,
+            "synthetic-line1\r\nline2".to_owned(),
+            &on_local_copy,
+        ),
+        "CRLF variant of tombstoned secret MUST return false and never invoke on_local_copy"
+    );
+    assert!(broadcasts.lock().unwrap().is_empty());
+
+    state.set_enabled(false);
+    assert!(
+        !clipboard_watcher::process_local_clipboard_text(
+            &state,
+            None,
+            "bb22",
+            "Desktop-Test",
+            101,
+            "ordinary-text-while-disabled".to_owned(),
+            &on_local_copy,
+        ),
+        "disabled clipboard state MUST return false and never invoke on_local_copy"
+    );
+    assert!(broadcasts.lock().unwrap().is_empty());
+
+    // 2. Verify sensitive mode (including Alt-Tab back via refresh hook) blocks remote clipboard write
+    //    with neutral `busy_retry_later` BEFORE touching Win32 OpenClipboard.
+    const HWND_PASS: isize = 0x600A;
+    const HWND_OTHER: isize = 0x600B;
+    static MOCK_FG_HWND: AtomicIsize = AtomicIsize::new(HWND_PASS);
+    fn probe() -> isize {
+        MOCK_FG_HWND.load(Ordering::SeqCst)
+    }
+
+    struct StateCaptureAdapter {
+        captured: Arc<Mutex<Option<Arc<ime_p2p_host::ClipboardSyncState>>>>,
+    }
+    impl ime_p2p_host::ClipboardPlatformAdapter for StateCaptureAdapter {
+        fn write_remote_text(
+            &self,
+            state: &ime_p2p_host::ClipboardSyncState,
+            text: &str,
+            sha384_hex: &str,
+        ) -> io::Result<()> {
+            clipboard_watcher::write_remote_text_to_windows_clipboard(state, text, sha384_hex)
+        }
+        fn start_watcher(
+            &self,
+            state: Arc<ime_p2p_host::ClipboardSyncState>,
+            _device_id_hex: String,
+            _device_name: String,
+            _on_local_item: ime_p2p_host::LocalClipboardCallback,
+        ) -> io::Result<Option<Box<dyn Send>>> {
+            *self.captured.lock().unwrap() = Some(state);
+            Ok(None)
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "cnime-win-clip-sensitive-write-{}-{}",
+        std::process::id(),
+        random_session_nonce().expect("nonce")
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let captured = Arc::new(Mutex::new(None));
+    let env = ime_p2p_host::P2pPlatformEnv {
+        probe: Arc::new(p2p_host_bridge::Win32SystemProbe),
+        credentials: Arc::new(p2p_credentials_store::DpapiCredentialsStore),
+        clipboard: Arc::new(StateCaptureAdapter {
+            captured: Arc::clone(&captured),
+        }),
+    };
+    let switch = Arc::new(ime_p2p_host::P2pSwitch::new(
+        dir.clone(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        env,
+    ));
+    switch.apply_collaboration_config(true, true, false);
+    let live_state = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured ClipboardSyncState");
+
+    let switch_sink = Arc::clone(&switch);
+    let tracker = Arc::new(WindowsSensitiveFocusTracker::with_probe_and_sink(
+        probe,
+        Arc::new(move |active| {
+            switch_sink.set_sensitive_input_active(active);
+        }),
+    ));
+    let t0 = Instant::now();
+    assert!(tracker.observe_context_activity_at(55, 8100, 1, true, t0));
+    // Suspend on HWND_OTHER and wait past cooldown.
+    MOCK_FG_HWND.store(HWND_OTHER, Ordering::SeqCst);
+    assert!(tracker.refresh_foreground_at(t0 + Duration::from_millis(100)));
+    assert!(!tracker.refresh_foreground_at(t0 + Duration::from_millis(100) + WINDOWS_SENSITIVE_COOLDOWN));
+    assert!(!live_state.is_sensitive_field_active());
+
+    // Now Alt-Tab back to HWND_PASS without typing -> remote inbound clipboard write MUST refresh,
+    // immediately re-engage sensitive mode, and refuse writing to Windows clipboard!
+    MOCK_FG_HWND.store(HWND_PASS, Ordering::SeqCst);
+    let tracker_refresh = Arc::clone(&tracker);
+    let refresh_hook = move || {
+        let _ = tracker_refresh.refresh_foreground();
+    };
+    let err = clipboard_watcher::write_remote_text_to_windows_clipboard_with_refresh(
+        &live_state,
+        "remote-phone-clip",
+        &"aa".repeat(48),
+        Some(&refresh_hook),
+    )
+    .expect_err("sensitive mode MUST block remote clipboard writes");
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(err.to_string(), "busy_retry_later");
+    assert!(live_state.is_sensitive_field_active());
+
+    switch.stop();
+    let _ = fs::remove_dir_all(&dir);
 }

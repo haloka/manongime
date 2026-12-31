@@ -1,3 +1,4 @@
+pub mod diag_log;
 pub mod keychain_store;
 pub mod system_probe;
 pub mod uds_server;
@@ -8,7 +9,7 @@ use std::fs;
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,6 +23,11 @@ use ime_p2p_host::{
     CallbackClipboardAdapter, DEFAULT_P2P_PORT, HostSystemProbe, P2pPlatformEnv, P2pSwitch,
     render_pairing_qr_rgba,
 };
+use ime_p2p_quic::{
+    CNIME_NET_PROTOCOL_VERSION, PairingQrVersionCheck,
+    inspect_pairing_qr_version as core_inspect_pairing_qr_version,
+    local_net_protocol_version as core_local_net_protocol_version,
+};
 use ime_preferences::{Configuration, Phrase, ShiftSide};
 use ime_ui_shared::candidate_skin::{CandidateSkinSpec, DecorationPreset};
 use ime_ui_shared::speed_readout::{
@@ -33,9 +39,10 @@ use ime_user_data::UserData;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::diag_log::MacOsP2pDiagLogger;
 use crate::keychain_store::{
-    DisabledCredentialsStore, KeychainCredentialsStore, KeychainUserDataStore, MasterKeyProvider,
-    default_master_key_provider,
+    CrdtSyncV3Bridge, CredentialsStoreStatus, DisabledCredentialsStore, KeychainCredentialsStore,
+    KeychainUserDataStore, MasterKeyProvider, default_master_key_provider,
 };
 use crate::system_probe::MacOsSystemProbe;
 use crate::uds_server::{ControlDispatcher, ControlRequest, ControlResponse, UdsControlServer};
@@ -189,9 +196,58 @@ pub struct MacPairingQrFrame {
     pub uri: String,
     pub fingerprint_short: String,
     pub listen_addr: String,
+    pub protocol_version: u16,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+/// Zero-packet pre-pairing QR/URI protocol version check outcome exposed via UniFFI.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MacPairingQrVersionStatus {
+    CompatibleV2,
+    RemoteTooOld {
+        local_pv: u16,
+        remote_pv: Option<u16>,
+    },
+    LocalTooOld {
+        local_pv: u16,
+        remote_pv: u16,
+    },
+    Malformed {
+        reason: String,
+    },
+}
+
+/// Returns the local binary's authoritative network protocol version (`2`).
+#[uniffi::export]
+pub fn local_net_protocol_version() -> u16 {
+    core_local_net_protocol_version()
+}
+
+/// Performs zero-packet two-stage version and closed-set validation on a pairing QR or pasted URI.
+#[uniffi::export]
+pub fn inspect_pairing_qr_version(uri: String) -> MacPairingQrVersionStatus {
+    match core_inspect_pairing_qr_version(&uri) {
+        PairingQrVersionCheck::CompatibleV2 => MacPairingQrVersionStatus::CompatibleV2,
+        PairingQrVersionCheck::RemoteTooOld {
+            local_pv,
+            remote_pv,
+        } => MacPairingQrVersionStatus::RemoteTooOld {
+            local_pv,
+            remote_pv,
+        },
+        PairingQrVersionCheck::LocalTooOld {
+            local_pv,
+            remote_pv,
+        } => MacPairingQrVersionStatus::LocalTooOld {
+            local_pv,
+            remote_pv,
+        },
+        PairingQrVersionCheck::Malformed { reason } => {
+            MacPairingQrVersionStatus::Malformed { reason }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, uniffi::Enum)]
@@ -323,6 +379,8 @@ pub enum P2pActionPayload {
     PollHubLink,
     UnlinkHub,
     RespondLua { accept: bool, expected_sha384_hex: String },
+    ResetLegacyCredentials,
+    InspectPairingQr { uri: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -512,6 +570,9 @@ pub struct MacImeEngine {
     config_write_lock: Mutex<()>,
     typing_speed: Arc<TypingSpeed>,
     p2p_switch: Arc<P2pSwitch>,
+    p2p_diag_logger: Arc<MacOsP2pDiagLogger>,
+    keychain_creds_store: Option<Arc<KeychainCredentialsStore>>,
+    sensitive_input_active: Arc<AtomicBool>,
     pending_remote_clipboard: Arc<Mutex<VecDeque<Zeroizing<String>>>>,
     uds_server: Mutex<Option<UdsControlServer>>,
     status_full_width: Mutex<bool>,
@@ -562,16 +623,23 @@ impl MacImeEngine {
         }
 
         let user_data_path = data_dir.join(USER_DATA_FILENAME);
-        let personalization = match boot_mode {
-            BootMode::PreviewOnly | BootMode::DegradedFallback => Arc::new(
-                PersonalizationState::open_in_memory(false)?,
+        let (personalization, crdt_v3_bridge) = match boot_mode {
+            BootMode::PreviewOnly | BootMode::DegradedFallback => (
+                Arc::new(PersonalizationState::open_in_memory(false)?),
+                None,
             ),
             BootMode::Production | BootMode::TestInMemory => {
                 let open_path = user_data_path.clone();
                 let open_keys = Arc::clone(&key_provider);
+                let bridge = Arc::new(CrdtSyncV3Bridge::new());
+                let open_bridge = Arc::clone(&bridge);
                 let state = Arc::new(PersonalizationState::open_with_backend(
                     move || {
-                        let store = KeychainUserDataStore::open(&open_path, open_keys.as_ref())?;
+                        let store = KeychainUserDataStore::open_with_crdt_v3_bridge(
+                            &open_path,
+                            open_keys.as_ref(),
+                            Arc::clone(&open_bridge),
+                        )?;
                         Ok(Box::new(store))
                     },
                     config.preferences.privacy.learning,
@@ -580,7 +648,7 @@ impl MacImeEngine {
                 let p_reader = Arc::clone(&state);
                 let _ = ime_desktop_engine::HOST_USER_DATA_READER
                     .set(Arc::new(move || p_reader.snapshot()));
-                state
+                (state, Some(bridge))
             }
         };
 
@@ -625,10 +693,18 @@ impl MacImeEngine {
             is_speed_recording_enabled(&config),
         );
 
+        let sensitive_input_active = Arc::new(AtomicBool::new(false));
         let pending_remote_clipboard: Arc<Mutex<VecDeque<Zeroizing<String>>>> =
             Arc::new(Mutex::new(VecDeque::new()));
         let remote_queue = Arc::clone(&pending_remote_clipboard);
+        let sensitive_for_cb = Arc::clone(&sensitive_input_active);
         let clipboard_adapter = Arc::new(CallbackClipboardAdapter::new(Arc::new(move |text| {
+            if sensitive_for_cb.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "busy_retry_later",
+                ));
+            }
             let mut q = remote_queue.lock().unwrap_or_else(PoisonError::into_inner);
             while q.len() >= MAX_PENDING_REMOTE_CLIPBOARD {
                 q.pop_front();
@@ -639,12 +715,16 @@ impl MacImeEngine {
         ime_desktop_engine::dynamic_companions::set_local_utc_offset_minutes(
             MacOsSystemProbe.local_utc_offset_minutes(),
         );
-        let credentials_store: Arc<dyn ime_p2p_host::CredentialsStore> = match boot_mode {
+        let (keychain_creds_store, credentials_store): (
+            Option<Arc<KeychainCredentialsStore>>,
+            Arc<dyn ime_p2p_host::CredentialsStore>,
+        ) = match boot_mode {
             BootMode::Production | BootMode::TestInMemory => {
-                Arc::new(KeychainCredentialsStore::new(Arc::clone(&key_provider)))
+                let store = Arc::new(KeychainCredentialsStore::new(Arc::clone(&key_provider)));
+                (Some(Arc::clone(&store)), store)
             }
             BootMode::DegradedFallback | BootMode::PreviewOnly => {
-                Arc::new(DisabledCredentialsStore)
+                (None, Arc::new(DisabledCredentialsStore))
             }
         };
         let p2p_env = P2pPlatformEnv {
@@ -653,26 +733,46 @@ impl MacImeEngine {
             clipboard: clipboard_adapter,
         };
 
-        let p_sync = Arc::clone(&personalization);
-        let p_node = Arc::clone(&personalization);
-        let p2p_switch = Arc::new(P2pSwitch::new_with_all_hooks(
-            data_dir.clone(),
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, DEFAULT_P2P_PORT)),
-            p2p_env,
-            Some(Arc::new(move |chunks, since_bucket| {
-                p_sync.sync_crdt_chunks(chunks, since_bucket)
-            })),
-            Some(Arc::new(|script| {
-                ime_desktop_engine::install_host_lua_extension(script)
-            })),
-            Some(Arc::new(move |node_id| p_node.set_node_id(node_id))),
+        let diag_log_dir = match boot_mode {
+            BootMode::PreviewOnly => None,
+            BootMode::Production | BootMode::TestInMemory | BootMode::DegradedFallback => {
+                Some(data_dir.as_path())
+            }
+        };
+        let p2p_diag_logger = Arc::new(MacOsP2pDiagLogger::new(
+            diag_log_dir,
+            !matches!(boot_mode, BootMode::PreviewOnly) && config.preferences.privacy.diagnostic_log,
         ));
+
+        let crdt_sync_handler: Option<ime_p2p_host::CrdtSyncHandler> =
+            crdt_v3_bridge.map(|bridge| {
+                let p_sync = Arc::clone(&personalization);
+                Arc::new(move |req| bridge.execute(p_sync.as_ref(), req))
+                    as ime_p2p_host::CrdtSyncHandler
+            });
+        let p_node = Arc::clone(&personalization);
+        let p2p_switch = Arc::new(
+            P2pSwitch::new_with_all_hooks(
+                data_dir.clone(),
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, DEFAULT_P2P_PORT)),
+                p2p_env,
+                crdt_sync_handler,
+                Some(Arc::new(|script| {
+                    ime_desktop_engine::install_host_lua_extension(script)
+                })),
+                Some(Arc::new(move |node_id| p_node.set_node_id(node_id))),
+            )
+            .with_diag_logger(
+                Arc::clone(&p2p_diag_logger) as Arc<dyn ime_p2p_host::P2pDiagLogger>
+            ),
+        );
         if matches!(boot_mode, BootMode::Production | BootMode::TestInMemory)
             && config.preferences.collaboration.listen
         {
             p2p_switch.apply_collaboration_config(
                 true,
                 config.preferences.collaboration.clipboard_sync,
+                config.preferences.collaboration.port_mapping,
             );
         }
 
@@ -738,6 +838,9 @@ impl MacImeEngine {
             config_write_lock: Mutex::new(()),
             typing_speed,
             p2p_switch,
+            p2p_diag_logger,
+            keychain_creds_store,
+            sensitive_input_active,
             pending_remote_clipboard,
             uds_server: Mutex::new(None),
             status_full_width: Mutex::new(false),
@@ -865,11 +968,19 @@ impl MacImeEngine {
         live.2 = next.full_width_punctuation;
         live.3 = next.traditional;
         drop(live);
+        if !matches!(self.boot_mode, BootMode::PreviewOnly) {
+            self.p2p_diag_logger
+                .set_config_enabled(next.preferences.privacy.diagnostic_log);
+        }
         if matches!(self.boot_mode, BootMode::Production | BootMode::TestInMemory) {
             self.p2p_switch.apply_collaboration_config(
                 next.preferences.collaboration.listen,
                 next.preferences.collaboration.clipboard_sync,
+                next.preferences.collaboration.port_mapping,
             );
+            if self.sensitive_input_active.load(Ordering::Acquire) {
+                self.p2p_switch.set_sensitive_input_active(true);
+            }
         }
         if !next.preferences.collaboration.listen || !next.preferences.collaboration.clipboard_sync {
             self.pending_remote_clipboard
@@ -1165,7 +1276,9 @@ impl MacImeEngine {
         {
             let _ = join.join();
         }
-        self.p2p_switch.apply_collaboration_config(false, false);
+        self.sensitive_input_active.store(false, Ordering::Release);
+        self.p2p_switch.set_sensitive_input_active(false);
+        self.p2p_switch.apply_collaboration_config(false, false, false);
         self.pending_remote_clipboard
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1545,11 +1658,46 @@ impl MacImeEngine {
         self.p2p_switch.listen_addr().is_some() && self.p2p_switch.clipboard_sync_enabled()
     }
 
+    /// Synchronizes macOS `SecureEventInput` sensitive-field state with the P2P bridge so
+    /// clipboard sync and background CRDT mutations are suspended during password entry.
+    pub fn set_sensitive_input_context(&self, active: bool) {
+        self.sensitive_input_active.store(active, Ordering::Release);
+        self.p2p_switch.set_sensitive_input_active(active);
+        if active {
+            self.pending_remote_clipboard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
+    }
+
+    /// Records a local sensitive clipboard item into the in-memory SHA-384 tombstone guard with
+    /// zero network broadcast so exiting a password field never retroactively syncs it.
+    pub fn tombstone_local_sensitive_clipboard_text(&self, text: String) {
+        let text = Zeroizing::new(text);
+        if text.is_empty() {
+            return;
+        }
+        self.p2p_switch
+            .tombstone_local_sensitive_clipboard_text(text.as_str());
+    }
+
     pub fn push_local_clipboard_text(&self, text: String) {
-        self.p2p_switch.push_local_clipboard_text(&text);
+        let text = Zeroizing::new(text);
+        if self.sensitive_input_active.load(Ordering::Acquire) {
+            if !text.is_empty() {
+                self.p2p_switch
+                    .tombstone_local_sensitive_clipboard_text(text.as_str());
+            }
+            return;
+        }
+        self.p2p_switch.push_local_clipboard_text(text.as_str());
     }
 
     pub fn take_pending_remote_clipboard(&self) -> Option<String> {
+        if self.sensitive_input_active.load(Ordering::Acquire) {
+            return None;
+        }
         self.pending_remote_clipboard
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1567,6 +1715,7 @@ impl MacImeEngine {
             uri: ticket.uri,
             fingerprint_short: ticket.fingerprint_short,
             listen_addr: ticket.listen_addr,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
             width: qr.width,
             height: qr.height,
             rgba: qr.rgba,
@@ -1592,49 +1741,199 @@ impl MacImeEngine {
     }
 
     pub fn p2p_state_json(&self) -> String {
+        let local_pv = core_local_net_protocol_version();
         if matches!(self.boot_mode, BootMode::DegradedFallback) {
             return serde_json::json!({
+                "net_protocol_version": local_pv,
                 "status_line": "钥匙串不可用（安全降级模式）：已禁用多端协同与凭据写入。",
                 "listen_addr": serde_json::Value::Null,
                 "devices": [],
                 "hub": serde_json::Value::Null,
                 "degraded": true,
+                "credentials_status": {
+                    "state": "unavailable",
+                    "found_version": serde_json::Value::Null,
+                    "expected_version": local_pv,
+                    "needs_repairing": false,
+                    "needs_local_upgrade": false,
+                    "message": "系统钥匙串不可用，安全降级模式下已禁止访问协同凭据。"
+                },
             })
             .to_string();
         }
         if matches!(self.boot_mode, BootMode::PreviewOnly) {
             return serde_json::json!({
+                "net_protocol_version": local_pv,
                 "status_line": "预览模式：多端协同未启用。",
                 "listen_addr": serde_json::Value::Null,
                 "devices": [],
                 "hub": serde_json::Value::Null,
                 "degraded": false,
+                "credentials_status": {
+                    "state": "not_initialized",
+                    "found_version": serde_json::Value::Null,
+                    "expected_version": local_pv,
+                    "needs_repairing": false,
+                    "needs_local_upgrade": false,
+                    "message": ""
+                },
             })
             .to_string();
         }
         let creds_path = self.data_dir.join("p2p-credentials.cnimemc2");
         let creds_bak = self.data_dir.join("p2p-credentials.cnimemc2.bak");
+        let creds_status = self
+            .keychain_creds_store
+            .as_ref()
+            .map_or(CredentialsStoreStatus::NotInitialized, |store| {
+                store.inspect_credentials_status(&creds_path)
+            });
+        let (creds_status_json, override_status_line) = match &creds_status {
+            CredentialsStoreStatus::NotInitialized => (
+                serde_json::json!({
+                    "state": "not_initialized",
+                    "found_version": serde_json::Value::Null,
+                    "expected_version": local_pv,
+                    "needs_repairing": false,
+                    "needs_local_upgrade": false,
+                    "message": ""
+                }),
+                None,
+            ),
+            CredentialsStoreStatus::CompatibleV2 => (
+                serde_json::json!({
+                    "state": "ok",
+                    "found_version": local_pv,
+                    "expected_version": local_pv,
+                    "needs_repairing": false,
+                    "needs_local_upgrade": false,
+                    "message": ""
+                }),
+                None,
+            ),
+            CredentialsStoreStatus::LegacyNeedsRepairing {
+                found_version,
+                expected_version,
+                reason,
+            } => (
+                serde_json::json!({
+                    "state": "legacy_needs_repairing",
+                    "found_version": found_version,
+                    "expected_version": expected_version,
+                    "needs_repairing": true,
+                    "needs_local_upgrade": false,
+                    "message": reason
+                }),
+                Some(reason.clone()),
+            ),
+            CredentialsStoreStatus::IncompatibleFuture {
+                found_version,
+                expected_version,
+                reason,
+            } => (
+                serde_json::json!({
+                    "state": "incompatible_future",
+                    "found_version": found_version,
+                    "expected_version": expected_version,
+                    "needs_repairing": false,
+                    "needs_local_upgrade": true,
+                    "message": reason
+                }),
+                Some(reason.clone()),
+            ),
+            CredentialsStoreStatus::Corrupted { reason } => (
+                serde_json::json!({
+                    "state": "corrupted",
+                    "found_version": serde_json::Value::Null,
+                    "expected_version": local_pv,
+                    "needs_repairing": false,
+                    "needs_local_upgrade": false,
+                    "message": reason
+                }),
+                None,
+            ),
+            CredentialsStoreStatus::Unavailable { reason } => (
+                serde_json::json!({
+                    "state": "unavailable",
+                    "found_version": serde_json::Value::Null,
+                    "expected_version": local_pv,
+                    "needs_repairing": false,
+                    "needs_local_upgrade": false,
+                    "message": reason
+                }),
+                None,
+            ),
+        };
         let has_creds_or_listening =
             self.p2p_switch.listen_addr().is_some() || creds_path.exists() || creds_bak.exists();
-        let devices = if has_creds_or_listening {
-            self.p2p_switch.list_paired_phones().unwrap_or_default()
+        let is_version_incompatible = matches!(
+            creds_status,
+            CredentialsStoreStatus::LegacyNeedsRepairing { .. }
+                | CredentialsStoreStatus::IncompatibleFuture { .. }
+        );
+        let devices: Vec<serde_json::Value> = if has_creds_or_listening && !is_version_incompatible {
+            self.p2p_switch
+                .list_paired_phones()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "device_id_hex": d.device_id_hex,
+                        "device_name": d.device_name,
+                        "platform": d.platform,
+                        "fingerprint_short": d.fingerprint_short,
+                        "protocol_version": CNIME_NET_PROTOCOL_VERSION,
+                    })
+                })
+                .collect()
         } else {
             Vec::new()
         };
-        let hub = if has_creds_or_listening {
+        let hub = if has_creds_or_listening && !is_version_incompatible {
             self.p2p_switch.hub_account_status().ok()
         } else {
             None
         };
         let listen_addr = self.p2p_switch.listen_addr().map(|a| a.to_string());
+        let status_line = override_status_line.unwrap_or_else(|| self.p2p_switch.status_line());
         serde_json::json!({
-            "status_line": self.p2p_switch.status_line(),
+            "net_protocol_version": local_pv,
+            "status_line": status_line,
             "listen_addr": listen_addr,
             "devices": devices,
             "hub": hub,
             "degraded": false,
+            "credentials_status": creds_status_json,
         })
         .to_string()
+    }
+
+    pub fn reset_legacy_credentials(&self) -> Result<bool, MacFfiError> {
+        self.ensure_collaboration_available()?;
+        let Some(ref store) = self.keychain_creds_store else {
+            return Ok(false);
+        };
+        let creds_path = self.data_dir.join("p2p-credentials.cnimemc2");
+        self.sensitive_input_active.store(false, Ordering::Release);
+        self.p2p_switch.set_sensitive_input_active(false);
+        self.p2p_switch.apply_collaboration_config(false, false, false);
+        let reset_res = store.reset_legacy_credentials(&creds_path);
+        let (listen, clip, port_mapping) = {
+            let cfg = self.config.read().unwrap_or_else(PoisonError::into_inner);
+            (
+                cfg.preferences.collaboration.listen,
+                cfg.preferences.collaboration.clipboard_sync,
+                cfg.preferences.collaboration.port_mapping,
+            )
+        };
+        if listen {
+            self.p2p_switch
+                .apply_collaboration_config(true, clip, port_mapping);
+            if self.sensitive_input_active.load(Ordering::Acquire) {
+                self.p2p_switch.set_sensitive_input_active(true);
+            }
+        }
+        Ok(reset_res?)
     }
 
     pub fn unpair_phone(&self, device_id_hex: String) -> Result<bool, MacFfiError> {
@@ -1860,15 +2159,20 @@ impl MacImeEngine {
                 if env.schema != BACKUP_MAGIC {
                     return Err(MacFfiError::from("不支持的备份文件版本".to_owned()));
                 }
-                // Never allow imported external backups to silently activate network listening or clipboard sync.
+                // Never allow imported external backups to silently activate network listening,
+                // clipboard sync, or router port mapping.
                 let mut imported_cfg = env.configuration;
                 imported_cfg.preferences.collaboration.listen = false;
                 imported_cfg.preferences.collaboration.clipboard_sync = false;
+                imported_cfg.preferences.collaboration.port_mapping = false;
                 imported_cfg
                     .validate()
                     .map_err(|e| MacFfiError::from(format!("备份配置无效：{e}")))?;
                 let raw = decode_base64(&env.user_data_b64)?;
-                let restored = UserData::decode_snapshot(&raw)?;
+                let mut restored = UserData::decode_snapshot(&raw)?;
+                // Rotate store_id across all backend modes (including in-memory/degraded) so
+                // backup restore can never roll back causal sync watermarks.
+                restored.rotate_store_id();
                 let previous_cfg = self
                     .config
                     .read()
@@ -1927,6 +2231,7 @@ impl ControlDispatcher for MacImeEngine {
                                 "uri": qr.uri,
                                 "fingerprint_short": qr.fingerprint_short,
                                 "listen_addr": qr.listen_addr,
+                                "protocol_version": qr.protocol_version,
                                 "width": qr.width,
                                 "height": qr.height,
                                 "rgba_b64": encode_base64(&qr.rgba),
@@ -1977,6 +2282,44 @@ impl ControlDispatcher for MacImeEngine {
                         ),
                         Err(e) => ControlResponse::failure(e),
                     },
+                    Ok(P2pActionPayload::ResetLegacyCredentials) => {
+                        match self.reset_legacy_credentials() {
+                            Ok(reset) => ControlResponse::success(
+                                serde_json::json!({ "ok": true, "reset": reset }).to_string(),
+                            ),
+                            Err(e) => ControlResponse::failure(e),
+                        }
+                    }
+                    Ok(P2pActionPayload::InspectPairingQr { uri }) => {
+                        let payload = match inspect_pairing_qr_version(uri) {
+                            MacPairingQrVersionStatus::CompatibleV2 => serde_json::json!({
+                                "status": "compatible_v2",
+                                "local_pv": core_local_net_protocol_version(),
+                            }),
+                            MacPairingQrVersionStatus::RemoteTooOld {
+                                local_pv,
+                                remote_pv,
+                            } => serde_json::json!({
+                                "status": "remote_too_old",
+                                "local_pv": local_pv,
+                                "remote_pv": remote_pv,
+                            }),
+                            MacPairingQrVersionStatus::LocalTooOld {
+                                local_pv,
+                                remote_pv,
+                            } => serde_json::json!({
+                                "status": "local_too_old",
+                                "local_pv": local_pv,
+                                "remote_pv": remote_pv,
+                            }),
+                            MacPairingQrVersionStatus::Malformed { reason } => serde_json::json!({
+                                "status": "malformed",
+                                "local_pv": core_local_net_protocol_version(),
+                                "reason": reason,
+                            }),
+                        };
+                        ControlResponse::success(payload.to_string())
+                    }
                     Err(e) => ControlResponse::failure(format!("无效的协同操作：{e}")),
                 }
             }
@@ -2661,6 +3004,8 @@ mod tests {
         e1.apply_data_action_json(export).unwrap();
 
         let e2 = MacImeEngine::new_in_memory_for_tests(dir2.to_string_lossy().into_owned()).unwrap();
+        let e1_store_id = e1.personalization.full_snapshot().store_id_hex();
+        let e2_store_id_before = e2.personalization.full_snapshot().store_id_hex();
         let import = serde_json::json!({
             "action": "import_backup",
             "path": bak.to_string_lossy()
@@ -2668,6 +3013,15 @@ mod tests {
         .to_string();
         e2.apply_data_action_json(import).unwrap();
         assert!(e2.config_json().contains("苹果电脑"));
+        let e2_store_id_after = e2.personalization.full_snapshot().store_id_hex();
+        assert_ne!(
+            e2_store_id_after, e1_store_id,
+            "import_backup must rotate store_id away from exported source backup"
+        );
+        assert_ne!(
+            e2_store_id_after, e2_store_id_before,
+            "import_backup must rotate store_id away from prior local store_id"
+        );
 
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
@@ -2679,6 +3033,7 @@ mod tests {
         let mut cfg: serde_json::Value = serde_json::from_str(&preview.config_json()).unwrap();
         cfg["preferences"]["collaboration"]["listen"] = serde_json::json!(true);
         cfg["preferences"]["collaboration"]["clipboard_sync"] = serde_json::json!(true);
+        cfg["preferences"]["collaboration"]["port_mapping"] = serde_json::json!(true);
         preview.update_config_json(cfg.to_string()).unwrap();
         assert!(
             preview.p2p_switch.listen_addr().is_none(),
@@ -3227,12 +3582,15 @@ mod tests {
         .to_string();
         e1.apply_data_action_json(export).unwrap();
 
-        // Simulate an external backup file that attempts to silently enable P2P listening & clipboard sync.
+        // Simulate an external backup file that attempts to silently enable P2P listening,
+        // clipboard sync, and router port mapping.
         let mut raw_env: serde_json::Value =
             serde_json::from_slice(&fs::read(&bak).unwrap()).unwrap();
         raw_env["configuration"]["preferences"]["collaboration"]["listen"] =
             serde_json::json!(true);
         raw_env["configuration"]["preferences"]["collaboration"]["clipboard_sync"] =
+            serde_json::json!(true);
+        raw_env["configuration"]["preferences"]["collaboration"]["port_mapping"] =
             serde_json::json!(true);
         fs::write(&bak, serde_json::to_vec_pretty(&raw_env).unwrap()).unwrap();
 
@@ -3253,6 +3611,10 @@ mod tests {
         assert!(
             !imported.preferences.collaboration.clipboard_sync,
             "import_backup must reset collaboration.clipboard_sync to false"
+        );
+        assert!(
+            !imported.preferences.collaboration.port_mapping,
+            "import_backup must reset collaboration.port_mapping to false"
         );
         assert!(e2.p2p_switch.listen_addr().is_none());
         assert!(!e2.clipboard_sync_active());
@@ -3333,6 +3695,290 @@ mod tests {
         assert_eq!(payload["applied"], serde_json::json!(false));
 
         engine.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn net_protocol_v2_exports_qr_inspection_and_diag_logger_wiring() {
+        use std::net::Ipv4Addr;
+        use ime_p2p_host::P2pDiagLogger;
+        use ime_p2p_quic::{MlDsa87Identity, PAIRING_NONCE_BYTES, QrPairingTicket};
+
+        assert_eq!(local_net_protocol_version(), 2);
+
+        let id = MlDsa87Identity::generate().unwrap();
+        let valid_uri = QrPairingTicket {
+            fingerprint_sha384: id.fingerprint_sha384(),
+            addr: SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), 41890)),
+            nonce: [0x5A; PAIRING_NONCE_BYTES],
+        }
+        .to_uri();
+        assert_eq!(
+            inspect_pairing_qr_version(valid_uri.clone()),
+            MacPairingQrVersionStatus::CompatibleV2
+        );
+        // Same synthetic vector used by macOS XCTest `testNetProtocolV2ExportsAndQrVersionInspection`.
+        let swift_test_uri = format!(
+            "cnime://pair?v=3&pv=2&fp={}&addr=192.168.1.2:41890&nonce={}",
+            "A".repeat(64),
+            "A".repeat(43)
+        );
+        assert_eq!(
+            inspect_pairing_qr_version(swift_test_uri),
+            MacPairingQrVersionStatus::CompatibleV2
+        );
+        assert_eq!(
+            inspect_pairing_qr_version("cnime://pair?v=2&fp=abc&addr=192.168.1.2:41890&nonce=xyz".to_owned()),
+            MacPairingQrVersionStatus::RemoteTooOld {
+                local_pv: 2,
+                remote_pv: Some(1),
+            }
+        );
+        assert_eq!(
+            inspect_pairing_qr_version("cnime://pair?v=4&pv=3&future_key=1".to_owned()),
+            MacPairingQrVersionStatus::LocalTooOld {
+                local_pv: 2,
+                remote_pv: 3,
+            }
+        );
+        assert!(matches!(
+            inspect_pairing_qr_version("https://example.com/not-cnime".to_owned()),
+            MacPairingQrVersionStatus::Malformed { .. }
+        ));
+
+        // Verify P2pSwitch has MacOsP2pDiagLogger wired and respects privacy.diagnostic_log.
+        let dir = temp_test_dir("diag-wire");
+        let engine =
+            MacImeEngine::new_in_memory_for_tests(dir.to_string_lossy().into_owned()).unwrap();
+        let state: serde_json::Value = serde_json::from_str(&engine.p2p_state_json()).unwrap();
+        assert_eq!(state["net_protocol_version"], serde_json::json!(2));
+        assert_eq!(
+            state["credentials_status"]["state"],
+            serde_json::json!("not_initialized")
+        );
+
+        let mut cfg_json: serde_json::Value = serde_json::from_str(&engine.config_json()).unwrap();
+        cfg_json["preferences"]["privacy"]["diagnostic_log"] = serde_json::json!(true);
+        cfg_json["preferences"]["collaboration"]["listen"] = serde_json::json!(true);
+        engine.update_config_json(cfg_json.to_string()).unwrap();
+        assert!(engine.p2p_diag_logger.is_enabled());
+
+        // UDS inspect_pairing_qr returns structured status.
+        let uds_inspect = serde_json::json!({
+            "op": "p2p_action",
+            "action_json": serde_json::json!({
+                "action": "inspect_pairing_qr",
+                "uri": valid_uri,
+            }).to_string()
+        })
+        .to_string();
+        let resp: ControlResponse =
+            serde_json::from_str(&dispatch_control_line(engine.as_ref(), &uds_inspect)).unwrap();
+        assert!(resp.ok);
+        let parsed: serde_json::Value = serde_json::from_str(&resp.payload_json).unwrap();
+        assert_eq!(parsed["status"], serde_json::json!("compatible_v2"));
+        assert_eq!(parsed["local_pv"], serde_json::json!(2));
+
+        engine.shutdown();
+
+        let diag_file = dir.join("logs").join(crate::diag_log::HOST_LOG_FILE);
+        let log_text = fs::read_to_string(&diag_file).expect("runtime-diag.log should be written when diagnostic_log=true");
+        assert!(
+            log_text.contains("cat=p2p event=listen_started"),
+            "missing listen_started in macOS runtime-diag.log:\n{log_text}"
+        );
+        assert!(
+            log_text.contains("cat=p2p event=listen_stopped"),
+            "missing listen_stopped in macOS runtime-diag.log:\n{log_text}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_p2p_state_reports_legacy_v1_credentials_and_resets_cleanly() {
+        let dir = temp_test_dir("legacy-v1-engine");
+        let fixed_key = [0x66_u8; 32];
+        let keys = Arc::new(keychain_store::MemoryMasterKeyProvider::with_fixed_key(
+            "p2p-credentials-v1",
+            fixed_key,
+        ));
+
+        // Seed a legacy v1 sealed credentials file before booting MacImeEngine.
+        let id = ime_p2p_quic::MlDsa87Identity::generate().unwrap();
+        let mut legacy_val =
+            serde_json::to_value(ime_p2p_quic::DeviceCredentialsBlob::new_unlinked([0x99; 16], &id))
+                .unwrap();
+        legacy_val["version"] = serde_json::json!(1);
+        let sealed = keychain_store::seal_cnimemc2(
+            &fixed_key,
+            &serde_json::to_vec(&legacy_val).unwrap(),
+        )
+        .unwrap();
+        let creds_path = dir.join("p2p-credentials.cnimemc2");
+        fs::write(&creds_path, &sealed).unwrap();
+
+        let engine = MacImeEngine::boot(
+            BootMode::TestInMemory,
+            dir.clone(),
+            None,
+            None,
+            keys,
+            false,
+        )
+        .unwrap();
+
+        let state: serde_json::Value = serde_json::from_str(&engine.p2p_state_json()).unwrap();
+        assert_eq!(
+            state["credentials_status"]["state"],
+            serde_json::json!("legacy_needs_repairing")
+        );
+        assert_eq!(
+            state["credentials_status"]["needs_repairing"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            state["credentials_status"]["found_version"],
+            serde_json::json!(1)
+        );
+        assert_eq!(state["devices"], serde_json::json!([]));
+        assert!(state["hub"].is_null());
+        assert!(
+            state["status_line"]
+                .as_str()
+                .unwrap_or("")
+                .contains("重新配对")
+        );
+
+        // Reset via UDS p2p_action cleans the legacy file and clears needs_repairing.
+        let reset_req = serde_json::json!({
+            "op": "p2p_action",
+            "action_json": r#"{"action":"reset_legacy_credentials"}"#
+        })
+        .to_string();
+        let reset_resp: ControlResponse =
+            serde_json::from_str(&dispatch_control_line(engine.as_ref(), &reset_req)).unwrap();
+        assert!(reset_resp.ok);
+        let reset_payload: serde_json::Value =
+            serde_json::from_str(&reset_resp.payload_json).unwrap();
+        assert_eq!(reset_payload["reset"], serde_json::json!(true));
+
+        let after_state: serde_json::Value = serde_json::from_str(&engine.p2p_state_json()).unwrap();
+        assert_eq!(
+            after_state["credentials_status"]["needs_repairing"],
+            serde_json::json!(false)
+        );
+
+        // Future v3 credentials must be reported as incompatible_future and protected from reset.
+        let mut future_val =
+            serde_json::to_value(ime_p2p_quic::DeviceCredentialsBlob::new_unlinked([0x88; 16], &id))
+                .unwrap();
+        future_val["version"] = serde_json::json!(3);
+        let sealed_v3 = keychain_store::seal_cnimemc2(
+            &fixed_key,
+            &serde_json::to_vec(&future_val).unwrap(),
+        )
+        .unwrap();
+        fs::write(&creds_path, &sealed_v3).unwrap();
+
+        let future_state: serde_json::Value =
+            serde_json::from_str(&engine.p2p_state_json()).unwrap();
+        assert_eq!(
+            future_state["credentials_status"]["state"],
+            serde_json::json!("incompatible_future")
+        );
+        assert_eq!(
+            future_state["credentials_status"]["needs_repairing"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            future_state["credentials_status"]["needs_local_upgrade"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            future_state["credentials_status"]["found_version"],
+            serde_json::json!(3)
+        );
+        assert_eq!(future_state["devices"], serde_json::json!([]));
+        assert!(future_state["hub"].is_null());
+
+        let reject_resp: ControlResponse =
+            serde_json::from_str(&dispatch_control_line(engine.as_ref(), &reset_req)).unwrap();
+        assert!(!reject_resp.ok, "UDS reset_legacy_credentials must refuse to delete v3 credentials");
+        assert_eq!(fs::read(&creds_path).unwrap(), sealed_v3);
+
+        engine.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sensitive_input_context_blocks_remote_queue_and_tombstones_local_clipboard_zero_broadcast() {
+        let dir = temp_test_dir("sensitive-tombstone");
+        let engine =
+            MacImeEngine::new_in_memory_for_tests(dir.to_string_lossy().into_owned()).unwrap();
+
+        // Enable collaboration listener + clipboard sync so P2pHostBridge is live.
+        let mut cfg_json: serde_json::Value = serde_json::from_str(&engine.config_json()).unwrap();
+        cfg_json["preferences"]["collaboration"]["listen"] = serde_json::json!(true);
+        cfg_json["preferences"]["collaboration"]["clipboard_sync"] = serde_json::json!(true);
+        engine.update_config_json(cfg_json.to_string()).unwrap();
+        assert!(engine.clipboard_sync_active());
+
+        // Seed a pending inbound remote clipboard item, then enter sensitive input context:
+        // queued remote items must be cleared and further pops blocked while sensitive is active.
+        {
+            let mut q = engine
+                .pending_remote_clipboard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            q.push_back(Zeroizing::new("synth-remote-before-sensitive".to_owned()));
+        }
+        engine.set_sensitive_input_context(true);
+        assert!(engine.sensitive_input_active.load(Ordering::Acquire));
+        assert!(
+            engine.take_pending_remote_clipboard().is_none(),
+            "entering sensitive context must clear pending remote clipboard items"
+        );
+        {
+            let mut q = engine
+                .pending_remote_clipboard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            q.push_back(Zeroizing::new("synth-remote-during-sensitive".to_owned()));
+        }
+        assert!(
+            engine.take_pending_remote_clipboard().is_none(),
+            "take_pending_remote_clipboard must refuse to deliver while sensitive context is active"
+        );
+
+        // Tombstone sensitive text directly (zero broadcast) and verify push_local_clipboard_text
+        // while sensitive also tombstones without broadcasting.
+        engine.tombstone_local_sensitive_clipboard_text("synth-secret-alpha\r\n".to_owned());
+        engine.tombstone_local_sensitive_clipboard_text(String::new());
+        engine.push_local_clipboard_text("synth-secret-beta".to_owned());
+
+        // Exit sensitive context: flag clears and normal remote queue draining resumes.
+        engine.set_sensitive_input_context(false);
+        assert!(!engine.sensitive_input_active.load(Ordering::Acquire));
+        assert_eq!(
+            engine.take_pending_remote_clipboard().as_deref(),
+            Some("synth-remote-during-sensitive")
+        );
+
+        // Re-pushing previously tombstoned text (including CRLF->LF normalized form) after leaving
+        // the password field must be cleanly dropped by the tombstone guard with zero broadcast.
+        engine.push_local_clipboard_text("synth-secret-alpha\n".to_owned());
+        engine.push_local_clipboard_text("synth-secret-beta".to_owned());
+
+        // Verify sensitive state persists across config reloads that toggle collaboration flags.
+        engine.set_sensitive_input_context(true);
+        let mut cfg_off: serde_json::Value = serde_json::from_str(&engine.config_json()).unwrap();
+        cfg_off["preferences"]["collaboration"]["clipboard_sync"] = serde_json::json!(false);
+        engine.update_config_json(cfg_off.to_string()).unwrap();
+        assert!(engine.sensitive_input_active.load(Ordering::Acquire));
+
+        engine.shutdown();
+        assert!(!engine.sensitive_input_active.load(Ordering::Acquire));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 use std::net::{IpAddr, SocketAddr};
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::rand as aws_rand;
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use base64::Engine as _;
@@ -20,14 +21,16 @@ use crate::hub::{
     is_valid_relay_session_id, is_valid_relay_ws_path, parse_uuid_bytes,
 };
 use crate::pairing::sanitize_device_name;
+use crate::protocol::CNIME_NET_PROTOCOL_VERSION;
 use crate::stun_mux::is_virtual_relay_ip;
 
-pub const ENVELOPE_VERSION: u32 = 1;
+pub const ENVELOPE_VERSION: u32 = 2;
 pub const MAX_ENVELOPE_SIGS: usize = 2;
 pub const MAX_KEY_SET_SIZE: usize = 4;
 pub const MAX_KID_LEN: usize = 32;
 pub const RAW_ED25519_KEY_B64_LEN: usize = 43;
 pub const ED25519_SIG_B64_LEN: usize = 86;
+pub const SHA384_B64_LEN: usize = 64;
 pub const ED25519_KEY_BYTES: usize = 32;
 pub const ED25519_SIG_BYTES: usize = 64;
 pub const LAN_DISCOVERY_KEY_BYTES: usize = 32;
@@ -36,10 +39,11 @@ pub const MAX_PEER_DIRECTORY_BYTES: usize = 256 * 1024;
 pub const MAX_RELAY_MAP_BYTES: usize = 64 * 1024;
 pub const MAX_REVOCATION_PROOF_BYTES: usize = 8 * 1024;
 
-/// Domain separation prefixes strictly matching `buildplay/internal/ime/passport`.
-pub const DOMAIN_PEER_DIRECTORY: &[u8] = b"mnime-peers-v1\0";
-pub const DOMAIN_RELAY_MAP: &[u8] = b"mnime-relaymap-v1\0";
-pub const DOMAIN_REVOCATION_PROOF: &[u8] = b"mnime-revoke-v1\0";
+/// Domain separation prefixes strictly matching `buildplay/internal/ime/passport` (Clean-Slate `v2`).
+pub const DOMAIN_PASSPORT: &[u8] = b"mnime-passport-v2\0";
+pub const DOMAIN_PEER_DIRECTORY: &[u8] = b"mnime-peers-v2\0";
+pub const DOMAIN_RELAY_MAP: &[u8] = b"mnime-relaymap-v2\0";
+pub const DOMAIN_REVOCATION_PROOF: &[u8] = b"mnime-revoke-v2\0";
 
 /// Embedded ClientKey trust root public key(s) (`<kid>:<43-char-b64url-ed25519-pub>`).
 /// Derived from production `ime.client_key` and verified against `projects/cnime-website/site/relay-map.json`.
@@ -97,6 +101,7 @@ pub enum EnvelopeError {
     InvalidEnvelope(String),
     BadSignature,
     InvalidPayload(String),
+    ProtocolVersionMismatch { local: u16, remote: u16 },
     UidMismatch,
     RollbackRejected,
     UnknownRelayNode(String),
@@ -109,6 +114,10 @@ impl Display for EnvelopeError {
             Self::InvalidEnvelope(m) => write!(f, "invalid signed envelope: {m}"),
             Self::BadSignature => write!(f, "envelope Ed25519 signature verification failed"),
             Self::InvalidPayload(m) => write!(f, "invalid envelope payload: {m}"),
+            Self::ProtocolVersionMismatch { local, remote } => write!(
+                f,
+                "envelope protocol version mismatch (local v{local}, remote v{remote})"
+            ),
             Self::UidMismatch => write!(f, "envelope uid does not match local paired user"),
             Self::RollbackRejected => write!(f, "envelope sequence rollback or equivocation rejected"),
             Self::UnknownRelayNode(id) => write!(f, "relay node {id:?} not present in verified RelayMap"),
@@ -545,7 +554,7 @@ pub fn verify_envelope<T: for<'de> Deserialize<'de>>(
 }
 
 // ---------------------------------------------------------------------------
-// PeerDirectory (`mnime-peers-v1\0`)
+// PeerDirectory (`mnime-peers-v2\0`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -558,12 +567,14 @@ pub struct PeerDirectoryDeviceWire {
     pub mldsa87_pubkey_b64: String,
     pub pubkey_sha384_hex: String,
     pub passport_gen: i64,
+    pub protocol_version: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerDirectoryWire {
     pub v: u32,
+    pub pv: u16,
     pub uid: String,
     pub user_epoch: i64,
     pub dir_seq: i64,
@@ -579,6 +590,7 @@ pub struct VerifiedPeerDirectoryDevice {
     pub platform: PlatformKind,
     pub can_serve_compute: bool,
     pub passport_gen: u64,
+    pub protocol_version: u16,
     pub trusted_peer: TrustedPeer,
 }
 
@@ -590,6 +602,7 @@ impl fmt::Debug for VerifiedPeerDirectoryDevice {
             .field("platform", &self.platform)
             .field("can_serve_compute", &self.can_serve_compute)
             .field("passport_gen", &self.passport_gen)
+            .field("protocol_version", &self.protocol_version)
             .finish()
     }
 }
@@ -674,8 +687,14 @@ pub fn verify_peer_directory(
         verify_envelope(env, DOMAIN_PEER_DIRECTORY, keys, MAX_PEER_DIRECTORY_BYTES)?;
     if wire.v != ENVELOPE_VERSION {
         return Err(EnvelopeError::InvalidPayload(
-            "peer_directory version must be 1".to_owned(),
+            "peer_directory version must be 2".to_owned(),
         ));
+    }
+    if wire.pv != CNIME_NET_PROTOCOL_VERSION {
+        return Err(EnvelopeError::ProtocolVersionMismatch {
+            local: CNIME_NET_PROTOCOL_VERSION,
+            remote: wire.pv,
+        });
     }
     let uid = parse_canonical_uuid(&wire.uid)?;
     if let Some(exp) = expected_uid
@@ -713,6 +732,11 @@ pub fn verify_peer_directory(
         if d.passport_gen < 1 {
             return Err(EnvelopeError::InvalidPayload(
                 "device passport_gen must be >= 1".to_owned(),
+            ));
+        }
+        if d.protocol_version == 0 {
+            return Err(EnvelopeError::InvalidPayload(
+                "device protocol_version must be >= 1".to_owned(),
             ));
         }
         if d.pubkey_sha384_hex.len() != 96
@@ -773,16 +797,23 @@ pub fn verify_peer_directory(
             mldsa87_pubkey: pk_bytes,
             mdns_secret: None,
             hub_only: true,
+            protocol_version: d.protocol_version,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
         };
-        trusted_peer
-            .validate()
-            .map_err(|e| EnvelopeError::InvalidPayload(e.to_string()))?;
+        if d.protocol_version == CNIME_NET_PROTOCOL_VERSION {
+            trusted_peer
+                .validate()
+                .map_err(|e| EnvelopeError::InvalidPayload(e.to_string()))?;
+        }
         devices.push(VerifiedPeerDirectoryDevice {
             device_id,
             device_name: clean_name,
             platform,
             can_serve_compute: d.can_serve_compute,
             passport_gen: u64::try_from(d.passport_gen).unwrap_or(1),
+            protocol_version: d.protocol_version,
             trusted_peer,
         });
     }
@@ -820,8 +851,8 @@ fn compute_peer_directory_content_sha384(
 ) -> [u8; SHA384_BYTES] {
     let mut sorted: Vec<&VerifiedPeerDirectoryDevice> = devices.iter().collect();
     sorted.sort_by_key(|d| d.device_id);
-    let mut buf = Vec::with_capacity(128 + sorted.len() * 128);
-    buf.extend_from_slice(b"mnime-peerdir-content-v1\0");
+    let mut buf = Vec::with_capacity(128 + sorted.len() * 136);
+    buf.extend_from_slice(b"mnime-peerdir-content-v2\0");
     buf.extend_from_slice(&v.to_le_bytes());
     buf.extend_from_slice(uid);
     buf.extend_from_slice(&user_epoch.to_le_bytes());
@@ -842,6 +873,7 @@ fn compute_peer_directory_content_sha384(
         buf.push(u8::from(d.can_serve_compute));
         buf.extend_from_slice(&d.passport_gen.to_le_bytes());
         buf.extend_from_slice(&d.trusted_peer.pubkey_sha384);
+        buf.extend_from_slice(&d.protocol_version.to_le_bytes());
     }
     let out = sha384_bytes(&buf);
     buf.zeroize();
@@ -849,7 +881,7 @@ fn compute_peer_directory_content_sha384(
 }
 
 // ---------------------------------------------------------------------------
-// RelayMap (`mnime-relaymap-v1\0`)
+// RelayMap (`mnime-relaymap-v2\0`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -861,13 +893,17 @@ pub struct RelayMapNode {
     pub relay_ws_base_url: String,
     #[serde(default)]
     pub stun_addrs: Vec<String>,
+    #[serde(default)]
+    pub udp_relay_addr: String,
     pub priority: i32,
+    pub protocol_version: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayMapWire {
     pub v: u32,
+    pub pv: u16,
     pub map_seq: i64,
     pub generated_at: i64,
     pub nodes: Vec<RelayMapNode>,
@@ -945,6 +981,25 @@ impl VerifiedRelayMap {
         Ok((node.relay_ws_base_url.as_str(), ws_path.to_owned()))
     }
 
+    /// Resolves and validates a Tier-3.5 UDP relay endpoint strictly against this ClientKey-verified
+    /// `RelayMap` (`udp_addr` MUST be non-empty and match `node.udp_relay_addr` identically).
+    pub fn resolve_relay_udp_target(
+        &self,
+        relay_id: &str,
+        udp_addr: &str,
+    ) -> Result<&str, EnvelopeError> {
+        let node = self
+            .find_node(relay_id)
+            .ok_or_else(|| EnvelopeError::UnknownRelayNode(relay_id.to_owned()))?;
+        let trimmed = udp_addr.trim();
+        if node.udp_relay_addr.is_empty() || trimmed != node.udp_relay_addr {
+            return Err(EnvelopeError::InvalidPayload(
+                "udp_addr does not match verified RelayMap node".to_owned(),
+            ));
+        }
+        Ok(node.udp_relay_addr.as_str())
+    }
+
     /// Returns STUN probe host list from the preferred node (or default dual-IP STUN hosts).
     #[must_use]
     pub fn preferred_stun_hosts(&self) -> Vec<String> {
@@ -986,8 +1041,8 @@ fn compute_relay_map_content_sha384(
 ) -> [u8; SHA384_BYTES] {
     let mut sorted: Vec<&RelayMapNode> = nodes.iter().collect();
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut buf = Vec::with_capacity(128 + sorted.len() * 192);
-    buf.extend_from_slice(b"mnime-relaymap-content-v1\0");
+    let mut buf = Vec::with_capacity(128 + sorted.len() * 224);
+    buf.extend_from_slice(b"mnime-relaymap-content-v2\0");
     buf.extend_from_slice(&v.to_le_bytes());
     buf.extend_from_slice(&map_seq.to_le_bytes());
     buf.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
@@ -1008,9 +1063,389 @@ fn compute_relay_map_content_sha384(
             buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             buf.extend_from_slice(bytes);
         }
+        let udp_bytes = n.udp_relay_addr.as_bytes();
+        buf.extend_from_slice(&(udp_bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(udp_bytes);
         buf.extend_from_slice(&n.priority.to_le_bytes());
+        buf.extend_from_slice(&n.protocol_version.to_le_bytes());
     }
     sha384_bytes(&buf)
+}
+
+/// Maximum wall-clock skew tolerated when validating `SdrRelayMapV3.expires_at`.
+pub const CLOCK_SKEW_TOLERANCE_SECS: i64 = 120;
+
+/// Verified `SdrRelayMapV3` directory returned by center `bp-ime` `GET /api/v1/sdr/relay-map`.
+/// Manual `Debug` redacts node URLs and `K_obf` secrets per `SAFE-001` (`190 §3.4`, `§6.4(1)`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedSdrRelayMapV3 {
+    pub version: u16,
+    pub map_seq: i64,
+    pub generated_at: i64,
+    pub expires_at: i64,
+    pub nodes: Vec<sdr_wire::SdrRelayMapNodeV3>,
+    pub content_sha384: [u8; SHA384_BYTES],
+}
+
+impl fmt::Debug for VerifiedSdrRelayMapV3 {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedSdrRelayMapV3")
+            .field("version", &self.version)
+            .field("map_seq", &self.map_seq)
+            .field("generated_at", &self.generated_at)
+            .field("expires_at", &self.expires_at)
+            .field("nodes_len", &self.nodes.len())
+            .finish()
+    }
+}
+
+impl VerifiedSdrRelayMapV3 {
+    /// Five-step verification chain (`190 §6.4(1)`):
+    /// 1. Ed25519 signature verification under `minisdr-relaymap-v3\0` via `client_keys.lookup(kid).copied()`;
+    /// 2. `expires_at` expiry check (with `CLOCK_SKEW_TOLERANCE_SECS`);
+    /// 3. All node URL + `udp_relay_v3_addr` SSRF checks;
+    /// 4. Canonical `content_sha384` computation for same-`map_seq` anti-equivocation.
+    pub fn verify_and_check(
+        map: &sdr_wire::SdrRelayMapV3,
+        client_keys: &ClientKeySet,
+        now_unix: i64,
+        allow_test_local: bool,
+    ) -> Result<Self, EnvelopeError> {
+        map.verify_ed25519(|kid| client_keys.lookup(kid).copied())
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("signature verification failed") {
+                    EnvelopeError::BadSignature
+                } else {
+                    EnvelopeError::InvalidPayload(msg)
+                }
+            })?;
+        if map.expires_at <= now_unix.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS) {
+            return Err(EnvelopeError::InvalidPayload(
+                "SdrRelayMapV3 has expired".to_owned(),
+            ));
+        }
+        for node in &map.nodes {
+            validate_kid(&node.id)?;
+            let compat = RelayMapNode {
+                id: node.id.clone(),
+                region: node.region.clone(),
+                signal_base_url: node.signal_base_url.clone(),
+                relay_ws_base_url: node.relay_ws_base_url.clone(),
+                stun_addrs: node.stun_addrs.clone(),
+                udp_relay_addr: node.udp_relay_addr.clone(),
+                priority: node.priority,
+                protocol_version: node.protocol_version,
+            };
+            validate_relay_node_urls(&compat, allow_test_local)?;
+            if let Some(ref v3_addr) = node.udp_relay_v3_addr
+                && !v3_addr.trim().is_empty()
+            {
+                validate_stun_addr_spec(v3_addr.trim(), allow_test_local)?;
+            }
+        }
+        let content_sha384 =
+            compute_sdr_relay_map_v3_content_sha384(map.version, map.map_seq, &map.nodes);
+        Ok(Self {
+            version: map.version,
+            map_seq: map.map_seq,
+            generated_at: map.generated_at,
+            expires_at: map.expires_at,
+            nodes: map.nodes.clone(),
+            content_sha384,
+        })
+    }
+
+    /// Scoped anti-rollback and same-`map_seq` anti-equivocation check (`NR-P2-03`, `CL-P2-03`).
+    pub fn check_anti_rollback(
+        &self,
+        current_hub_url: &str,
+        blob_hub_url: Option<&str>,
+        local_map_seq: i64,
+        local_sha384: Option<&[u8]>,
+    ) -> Result<(), EnvelopeError> {
+        let cur_norm = current_hub_url.trim().trim_end_matches('/');
+        let same_hub = blob_hub_url
+            .map(|u| u.trim().trim_end_matches('/'))
+            .is_some_and(|u| u.eq_ignore_ascii_case(cur_norm));
+        if !same_hub || local_map_seq <= 0 {
+            return Ok(());
+        }
+        if self.map_seq < local_map_seq {
+            return Err(EnvelopeError::RollbackRejected);
+        }
+        if self.map_seq == local_map_seq
+            && local_sha384 != Some(self.content_sha384.as_slice())
+        {
+            return Err(EnvelopeError::RollbackRejected);
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn find_node(&self, relay_id: &str) -> Option<&sdr_wire::SdrRelayMapNodeV3> {
+        self.nodes.iter().find(|n| n.id == relay_id)
+    }
+
+    #[must_use]
+    pub fn node_supports_cnur_v3(&self, relay_id: &str) -> bool {
+        self.find_node(relay_id).is_some_and(|n| {
+            n.udp_relay_v3_addr
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && n.udp_v3_obf_key_b64
+                    .as_ref()
+                    .is_some_and(|k| !k.is_empty())
+        })
+    }
+
+    /// Synchronous caller/callee cross-verification of offered `udp_addr` and `K_obf` against the
+    /// ClientKey-verified `SdrRelayMapV3` directory (`190 §6.4(1)` `RT190-06`).
+    pub fn resolve_relay_udp_v3_target(
+        &self,
+        relay_id: &str,
+        offered_udp_addr: &str,
+        offered_obf_key_b64: &str,
+        allow_test_local: bool,
+    ) -> Result<(SocketAddr, [u8; 32]), EnvelopeError> {
+        let (canonical_addr, obf_key) =
+            self.verify_relay_udp_v3_spec(relay_id, offered_udp_addr, offered_obf_key_b64)?;
+        let literal = canonical_addr.parse::<SocketAddr>().map_err(|_| {
+            EnvelopeError::InvalidPayload(
+                "udp_relay_v3_addr must be a literal SocketAddr for sync resolution".to_owned(),
+            )
+        })?;
+        let norm = normalize_udp_sockaddr(literal);
+        validate_resolved_udp_relay_sockaddr(norm, allow_test_local)?;
+        Ok((norm, obf_key))
+    }
+
+    /// Async caller/callee cross-verification supporting both literal `ip:port` and DNS `host:port`
+    /// while enforcing exact `node.udp_relay_v3_addr` match, constant-time `K_obf` equality, and
+    /// post-DNS IP SSRF checks.
+    pub async fn resolve_relay_udp_v3_target_async(
+        &self,
+        relay_id: &str,
+        offered_udp_addr: &str,
+        offered_obf_key_b64: &str,
+        allow_test_local: bool,
+    ) -> Result<(SocketAddr, [u8; 32]), EnvelopeError> {
+        let (canonical_addr, obf_key) =
+            self.verify_relay_udp_v3_spec(relay_id, offered_udp_addr, offered_obf_key_b64)?;
+        let resolved = crate::relay_udp::resolve_udp_relay_addr(canonical_addr, allow_test_local)
+            .await
+            .map_err(|e| EnvelopeError::InvalidPayload(e.to_string()))?;
+        Ok((resolved, obf_key))
+    }
+
+    fn verify_relay_udp_v3_spec<'a>(
+        &'a self,
+        relay_id: &str,
+        offered_udp_addr: &str,
+        offered_obf_key_b64: &str,
+    ) -> Result<(&'a str, [u8; 32]), EnvelopeError> {
+        let node = self
+            .find_node(relay_id)
+            .ok_or_else(|| EnvelopeError::UnknownRelayNode(relay_id.to_owned()))?;
+        let expected_addr = node
+            .udp_relay_v3_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                EnvelopeError::InvalidPayload(
+                    "verified SdrRelayMapV3 node lacks udp_relay_v3_addr".to_owned(),
+                )
+            })?;
+        if offered_udp_addr.trim() != expected_addr {
+            return Err(EnvelopeError::InvalidPayload(
+                "offered CNUR v3 udp_addr does not match verified SdrRelayMapV3".to_owned(),
+            ));
+        }
+        let expected_obf_b64 = node
+            .udp_v3_obf_key_b64
+            .as_ref()
+            .map(|s| s.as_str().trim())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                EnvelopeError::InvalidPayload(
+                    "verified SdrRelayMapV3 node lacks udp_v3_obf_key_b64".to_owned(),
+                )
+            })?;
+        let expected_obf_vec = decode_strict_b64url(expected_obf_b64)?;
+        let offered_obf_vec = decode_strict_b64url(offered_obf_key_b64.trim())?;
+        let expected_obf: [u8; 32] = expected_obf_vec.try_into().map_err(|_| {
+            EnvelopeError::InvalidPayload("directory udp_v3_obf_key_b64 must be 32 bytes".to_owned())
+        })?;
+        let offered_obf: [u8; 32] = offered_obf_vec.try_into().map_err(|_| {
+            EnvelopeError::InvalidPayload("offered udp_v3_obf_key_b64 must be 32 bytes".to_owned())
+        })?;
+        if verify_slices_are_equal(&expected_obf, &offered_obf).is_err() {
+            return Err(EnvelopeError::InvalidPayload(
+                "offered CNUR v3 udp_v3_obf_key_b64 mismatch".to_owned(),
+            ));
+        }
+        Ok((expected_addr, expected_obf))
+    }
+}
+
+fn normalize_udp_sockaddr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(_) => addr,
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+    }
+}
+
+fn validate_resolved_udp_relay_sockaddr(
+    norm: SocketAddr,
+    allow_test_local: bool,
+) -> Result<(), EnvelopeError> {
+    if norm.port() == 0
+        || is_virtual_relay_ip(norm.ip())
+        || norm.ip().is_unspecified()
+        || norm.ip().is_multicast()
+    {
+        return Err(EnvelopeError::InvalidPayload(
+            "disallowed CNUR v3 relay SocketAddr".to_owned(),
+        ));
+    }
+    match norm.ip() {
+        IpAddr::V4(v4) => {
+            let oct0 = v4.octets()[0];
+            if oct0 == 0 || oct0 >= 240 || v4.is_broadcast() || v4.is_link_local() {
+                return Err(EnvelopeError::InvalidPayload(
+                    "disallowed CNUR v3 relay IPv4".to_owned(),
+                ));
+            }
+            if !allow_test_local
+                && (v4.is_loopback() || v4.is_private() || is_cgnat_100_64_ipv4(v4))
+            {
+                return Err(EnvelopeError::InvalidPayload(
+                    "non-public CNUR v3 relay IPv4 rejected in production".to_owned(),
+                ));
+            }
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let seg0 = segs[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_ll = (seg0 & 0xffc0) == 0xfe80;
+            let is_sl = (seg0 & 0xffc0) == 0xfec0;
+            let is_nat64_wk = seg0 == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_nat64_loc = seg0 == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            let is_6to4 = seg0 == 0x2002;
+            if is_ll {
+                return Err(EnvelopeError::InvalidPayload(
+                    "link-local CNUR v3 relay IPv6 rejected".to_owned(),
+                ));
+            }
+            if !allow_test_local
+                && (v6.is_loopback()
+                    || is_ula
+                    || is_sl
+                    || is_nat64_wk
+                    || is_nat64_loc
+                    || is_6to4)
+            {
+                return Err(EnvelopeError::InvalidPayload(
+                    "non-public CNUR v3 relay IPv6 rejected in production".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compute_sdr_relay_map_v3_content_sha384(
+    version: u16,
+    map_seq: i64,
+    nodes: &[sdr_wire::SdrRelayMapNodeV3],
+) -> [u8; SHA384_BYTES] {
+    let mut sorted: Vec<&sdr_wire::SdrRelayMapNodeV3> = nodes.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut buf = Vec::with_capacity(128 + sorted.len() * 288);
+    buf.extend_from_slice(b"minisdr-relaymap-content-v3\0");
+    buf.extend_from_slice(&version.to_le_bytes());
+    buf.extend_from_slice(&map_seq.to_le_bytes());
+    buf.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
+    for n in sorted {
+        for field in [
+            n.id.as_str(),
+            n.region.as_str(),
+            n.signal_base_url.as_str(),
+            n.relay_ws_base_url.as_str(),
+        ] {
+            let bytes = field.as_bytes();
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        buf.extend_from_slice(&(n.stun_addrs.len() as u64).to_le_bytes());
+        for sa in &n.stun_addrs {
+            let bytes = sa.as_bytes();
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        for opt_field in [
+            n.udp_relay_addr.as_str(),
+            n.udp_relay_v3_addr.as_deref().unwrap_or(""),
+            n.udp_v3_obf_key_b64
+                .as_ref()
+                .map_or("", sdr_wire::RedactedSecretB64::as_str),
+        ] {
+            let bytes = opt_field.as_bytes();
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        buf.extend_from_slice(&n.priority.to_le_bytes());
+        buf.extend_from_slice(&n.protocol_version.to_le_bytes());
+    }
+    sha384_bytes(&buf)
+}
+
+/// Re-verifies signature AND `expires_at` on a cached `SdrRelayMapV3` stored in `blob` (`CL-P2-03`).
+/// Returns `None` if absent, tampered, or expired so callers safely fall back to v2 `RelayMap`.
+#[must_use]
+pub fn load_cached_sdr_relay_map_v3(
+    blob: &DeviceCredentialsBlob,
+    client_keys: &ClientKeySet,
+    now_unix: i64,
+    allow_test_local: bool,
+) -> Option<VerifiedSdrRelayMapV3> {
+    let raw = blob.sdr_relay_map_v3.as_ref()?;
+    VerifiedSdrRelayMapV3::verify_and_check(raw, client_keys, now_unix, allow_test_local).ok()
+}
+
+/// Applies a verified `SdrRelayMapV3` to `blob` enforcing hub-scoped anti-rollback & anti-equivocation.
+pub fn apply_verified_sdr_relay_map_v3(
+    blob: &mut DeviceCredentialsBlob,
+    current_hub_url: &str,
+    raw_map: sdr_wire::SdrRelayMapV3,
+    verified: &VerifiedSdrRelayMapV3,
+) -> Result<bool, EnvelopeError> {
+    verified.check_anti_rollback(
+        current_hub_url,
+        blob.sdr_relay_map_v3_hub_url.as_deref(),
+        blob.sdr_relay_map_v3_seq,
+        blob.sdr_relay_map_v3_sha384.as_deref(),
+    )?;
+    let cur_norm = current_hub_url.trim().trim_end_matches('/').to_owned();
+    let changed = blob.sdr_relay_map_v3_seq != verified.map_seq
+        || blob.sdr_relay_map_v3_hub_url.as_deref() != Some(cur_norm.as_str())
+        || blob.sdr_relay_map_v3.is_none()
+        || blob.sdr_relay_map_v3_sha384.as_deref() != Some(verified.content_sha384.as_slice());
+    blob.sdr_relay_map_v3 = Some(raw_map);
+    blob.sdr_relay_map_v3_seq = verified.map_seq;
+    blob.sdr_relay_map_v3_sha384 = Some(verified.content_sha384.to_vec());
+    blob.sdr_relay_map_v3_hub_url = Some(cur_norm);
+    Ok(changed)
 }
 
 /// Parses and cryptographically verifies the embedded factory-signed `relay-map.json`.
@@ -1025,8 +1460,14 @@ pub fn embedded_relay_map() -> Result<(VerifiedRelayMap, SignedEnvelope), Envelo
 fn validate_relay_map_wire(wire: &RelayMapWire, allow_dev: bool) -> Result<(), EnvelopeError> {
     if wire.v != ENVELOPE_VERSION {
         return Err(EnvelopeError::InvalidPayload(
-            "relay_map version must be 1".to_owned(),
+            "relay_map version must be 2".to_owned(),
         ));
+    }
+    if wire.pv != CNIME_NET_PROTOCOL_VERSION {
+        return Err(EnvelopeError::ProtocolVersionMismatch {
+            local: CNIME_NET_PROTOCOL_VERSION,
+            remote: wire.pv,
+        });
     }
     if wire.map_seq < 1 {
         return Err(EnvelopeError::InvalidPayload(
@@ -1059,6 +1500,12 @@ fn validate_relay_map_wire(wire: &RelayMapWire, allow_dev: bool) -> Result<(), E
 }
 
 pub fn validate_relay_node_urls(node: &RelayMapNode, allow_dev: bool) -> Result<(), EnvelopeError> {
+    if node.protocol_version != CNIME_NET_PROTOCOL_VERSION {
+        return Err(EnvelopeError::ProtocolVersionMismatch {
+            local: CNIME_NET_PROTOCOL_VERSION,
+            remote: node.protocol_version,
+        });
+    }
     let (sig_scheme, sig_auth) =
         validate_single_relay_base_url(&node.signal_base_url, "https", "http", allow_dev)?;
     let (ws_scheme, ws_auth) =
@@ -1076,6 +1523,9 @@ pub fn validate_relay_node_urls(node: &RelayMapNode, allow_dev: bool) -> Result<
     }
     for sa in &node.stun_addrs {
         validate_stun_addr_spec(sa, allow_dev)?;
+    }
+    if !node.udp_relay_addr.is_empty() {
+        validate_stun_addr_spec(&node.udp_relay_addr, allow_dev)?;
     }
     Ok(())
 }
@@ -1196,12 +1646,15 @@ fn reject_non_public_literal_host(host: &str) -> Result<(), EnvelopeError> {
         };
         let forbidden = match normalized {
             IpAddr::V4(v4) => {
+                let oct = v4.octets();
+                let is_cgnat = oct[0] == 100 && (oct[1] & 0xC0) == 64;
                 v4.is_loopback()
                     || v4.is_private()
                     || v4.is_link_local()
                     || v4.is_unspecified()
                     || v4.is_multicast()
                     || v4.is_broadcast()
+                    || is_cgnat
                     || is_virtual_relay_ip(IpAddr::V4(v4))
             }
             IpAddr::V6(v6) => {
@@ -1226,13 +1679,14 @@ fn reject_non_public_literal_host(host: &str) -> Result<(), EnvelopeError> {
 }
 
 // ---------------------------------------------------------------------------
-// RevocationProof (`mnime-revoke-v1\0`)
+// RevocationProof (`mnime-revoke-v2\0`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevocationProofWire {
     pub v: u32,
+    pub pv: u16,
     pub kind: String,
     pub uid: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1266,8 +1720,14 @@ pub fn verify_revocation_proof(
         verify_envelope(env, DOMAIN_REVOCATION_PROOF, keys, MAX_REVOCATION_PROOF_BYTES)?;
     if wire.v != ENVELOPE_VERSION {
         return Err(EnvelopeError::InvalidPayload(
-            "revocation proof version must be 1".to_owned(),
+            "revocation proof version must be 2".to_owned(),
         ));
+    }
+    if wire.pv != CNIME_NET_PROTOCOL_VERSION {
+        return Err(EnvelopeError::ProtocolVersionMismatch {
+            local: CNIME_NET_PROTOCOL_VERSION,
+            remote: wire.pv,
+        });
     }
     let uid = parse_canonical_uuid(&wire.uid)?;
     if let Some(exp) = expected_uid
@@ -1324,7 +1784,7 @@ pub fn verify_revocation_proof(
 // Passport format & RFC3339 timestamp utilities
 // ---------------------------------------------------------------------------
 
-/// Validates basic client-side structural sanity of a Passport (`v1.<kid>.<payload>.<sig>`)
+/// Validates basic client-side structural sanity of a Passport v2 (`v2.<kid>.<payload>.<sig>`)
 /// and extracts its `exp` Unix timestamp (note: signature is verified by cloud nodes holding RelayKey).
 pub fn inspect_passport_expiry_unix(token: &str) -> Result<i64, EnvelopeError> {
     if token.is_empty()
@@ -1336,9 +1796,26 @@ pub fn inspect_passport_expiry_unix(token: &str) -> Result<i64, EnvelopeError> {
         ));
     }
     let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 4 || parts[0] != "v1" {
+    if parts.len() != 4 {
         return Err(EnvelopeError::InvalidEnvelope(
-            "passport must have 4 dot-separated v1 parts".to_owned(),
+            "passport must have 4 dot-separated v2 parts".to_owned(),
+        ));
+    }
+    if let Some(ver_str) = parts[0].strip_prefix('v')
+        && !ver_str.is_empty()
+        && !ver_str.starts_with('0')
+        && ver_str.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(ver) = ver_str.parse::<u16>()
+    {
+        if ver != CNIME_NET_PROTOCOL_VERSION {
+            return Err(EnvelopeError::ProtocolVersionMismatch {
+                local: CNIME_NET_PROTOCOL_VERSION,
+                remote: ver,
+            });
+        }
+    } else {
+        return Err(EnvelopeError::InvalidEnvelope(
+            "passport must start with v2 prefix".to_owned(),
         ));
     }
     validate_kid(parts[1])?;
@@ -1350,14 +1827,28 @@ pub fn inspect_passport_expiry_unix(token: &str) -> Result<i64, EnvelopeError> {
     let _ = decode_strict_b64url(parts[3])?;
     let raw = decode_strict_b64url(parts[2])?;
     #[derive(Deserialize)]
-    struct PassportExpOnly {
+    struct PassportClaimsCheck {
         v: u32,
+        pv: u16,
         kid: String,
+        pk: String,
+        ue: i64,
         exp: i64,
     }
-    let parsed: PassportExpOnly = serde_json::from_slice(&raw)
+    let parsed: PassportClaimsCheck = serde_json::from_slice(&raw)
         .map_err(|_| EnvelopeError::InvalidPayload("invalid passport payload json".to_owned()))?;
-    if parsed.v != 1 || parsed.kid != parts[1] || parsed.exp <= 0 {
+    if parsed.v != ENVELOPE_VERSION || parsed.pv != CNIME_NET_PROTOCOL_VERSION {
+        return Err(EnvelopeError::ProtocolVersionMismatch {
+            local: CNIME_NET_PROTOCOL_VERSION,
+            remote: parsed.pv,
+        });
+    }
+    if parsed.kid != parts[1]
+        || parsed.pk.len() != SHA384_B64_LEN
+        || decode_strict_b64url(&parsed.pk).map_or(true, |b| b.len() != SHA384_BYTES)
+        || parsed.ue < 1
+        || parsed.exp <= 0
+    {
         return Err(EnvelopeError::InvalidPayload(
             "invalid passport payload claims".to_owned(),
         ));
@@ -1434,6 +1925,159 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
+/// Returns `true` if `v4` falls inside RFC 6598 Shared Address Space (`100.64.0.0/10`, used by
+/// both Tailscale/CGNAT). Must ONLY be treated as Overlay when the owning OS interface is
+/// explicitly confirmed to be a TUN/VPN tunnel (`TUN AND`), never for bare cellular interfaces.
+#[must_use]
+pub const fn is_cgnat_100_64_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    oct[0] == 100 && (oct[1] & 0xC0) == 64
+}
+
+/// Returns `true` if `v6` falls inside Tailscale's ULA overlay prefix (`fd7a:115c:a1e0::/48`).
+#[must_use]
+pub const fn is_tailscale_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    let s = v6.segments();
+    s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+}
+
+/// Returns `true` if `ip` is a candidate Overlay address (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`).
+#[must_use]
+pub fn is_overlay_candidate_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_cgnat_100_64_ipv4(v4),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or_else(|| is_tailscale_ipv6(v6), is_cgnat_100_64_ipv4),
+    }
+}
+
+/// Returns `true` for container / hypervisor virtual bridge interface names that must be excluded
+/// from Tier A physical LAN candidates (Docker, WSL, Hyper-V, VMware, VirtualBox, K8s CNI).
+#[must_use]
+pub fn is_virtual_bridge_interface_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("veth")
+        || lower.starts_with("virbr")
+        || lower.starts_with("vmnet")
+        || lower.starts_with("vboxnet")
+        || lower.starts_with("vethernet (wsl")
+        || lower.starts_with("vethernet (default switch")
+        || lower.contains("hyper-v")
+        || lower.starts_with("cni")
+        || lower.starts_with("flannel")
+        || lower.starts_with("kube-")
+        || lower.starts_with("podman")
+        || lower.starts_with("lo")
+        || lower == "loopback"
+}
+
+/// Heuristic desktop TUN / VPN interface name detector (used alongside explicit OS flags such as
+/// Android `NetworkCapabilities.TRANSPORT_VPN` to enforce strict `TUN AND` Overlay classification).
+#[must_use]
+pub fn is_tun_vpn_interface_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("tailscale")
+        || lower.contains("tailscale")
+        || lower.starts_with("utun")
+        || lower.starts_with("tun")
+        || lower.starts_with("wg")
+        || lower.contains("wireguard")
+        || lower.starts_with("zt")
+        || lower.contains("zerotier")
+        || lower.contains("wintun")
+        || lower.starts_with("tap")
+        || lower.starts_with("ppp")
+        || lower.contains("vpn")
+}
+
+/// Normalized network interface descriptor for multi-NIC / Overlay candidate ranking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalNicDescriptor {
+    pub name: String,
+    pub is_vpn_or_tun: bool,
+    pub addrs: Vec<IpAddr>,
+}
+
+/// Tiered, deduplicated local addresses ready for presence / punch advertising.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilteredLocalIps {
+    /// Tier A physical RFC1918 LAN IPv4 addresses.
+    pub lan_v4: Vec<std::net::Ipv4Addr>,
+    /// Tier B strictly TUN-verified Overlay addresses (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`,
+    /// plus RFC1918 private addresses assigned to TUN/WireGuard/ZeroTier interfaces).
+    pub overlay_v4: Vec<std::net::Ipv4Addr>,
+    pub overlay_v6: Vec<std::net::Ipv6Addr>,
+    /// Global routable IPv6 addresses (non-ULA, non-link-local, non-loopback).
+    pub global_v6: Vec<std::net::Ipv6Addr>,
+}
+
+/// Filters and ranks local NIC addresses into Tier A (physical WLAN/Ethernet) and Tier B (strict
+/// `TUN AND` Overlay), excluding virtual bridges, loopback, APIPA, link-local, `198.18.0.0/15`,
+/// and non-TUN `100.64.0.0/10` cellular CGNAT interfaces.
+#[must_use]
+pub fn filter_and_rank_local_interfaces(interfaces: &[LocalNicDescriptor]) -> FilteredLocalIps {
+    let mut out = FilteredLocalIps::default();
+    for iface in interfaces {
+        if is_virtual_bridge_interface_name(&iface.name) {
+            continue;
+        }
+        let is_tun = iface.is_vpn_or_tun;
+        for &raw_ip in &iface.addrs {
+            let ip = match raw_ip {
+                IpAddr::V4(v4) => IpAddr::V4(v4),
+                IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            };
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || is_virtual_relay_ip(ip)
+            {
+                continue;
+            }
+            match ip {
+                IpAddr::V4(v4) => {
+                    if v4.is_link_local() || v4.is_broadcast() {
+                        continue;
+                    }
+                    if is_cgnat_100_64_ipv4(v4) {
+                        // Strict `TUN AND`: NEVER promote bare cellular CGNAT `100.64.0.0/10`!
+                        if is_tun && !out.overlay_v4.contains(&v4) {
+                            out.overlay_v4.push(v4);
+                        }
+                    } else if v4.is_private() {
+                        if is_tun {
+                            if !out.overlay_v4.contains(&v4) {
+                                out.overlay_v4.push(v4);
+                            }
+                        } else if !out.lan_v4.contains(&v4) {
+                            out.lan_v4.push(v4);
+                        }
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    let seg0 = v6.segments()[0];
+                    let is_ll = (seg0 & 0xffc0) == 0xfe80;
+                    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                    if is_ll {
+                        continue;
+                    }
+                    if is_tailscale_ipv6(v6) {
+                        if is_tun && !out.overlay_v6.contains(&v6) {
+                            out.overlay_v6.push(v6);
+                        }
+                    } else if !is_ula && !is_tun && !out.global_v6.contains(&v6) {
+                        out.global_v6.push(v6);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Validates whether an IP address is a clean non-virtual socket address usable for LAN cache.
 #[must_use]
 pub fn is_valid_cached_lan_addr(addr: SocketAddr, allow_test_local: bool) -> bool {
@@ -1452,7 +2096,9 @@ pub fn is_valid_cached_lan_addr(addr: SocketAddr, allow_test_local: bool) -> boo
             if allow_test_local && v4.is_loopback() {
                 return true;
             }
-            v4.is_private() && !v4.is_broadcast() && !v4.is_link_local()
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xC0) == 64;
+            (v4.is_private() || is_cgnat) && !v4.is_broadcast() && !v4.is_link_local()
         }
         IpAddr::V6(v6) => {
             if allow_test_local && v6.is_loopback() {
@@ -1549,13 +2195,17 @@ pub fn apply_verified_peer_directory(
     let dir_by_id: HashMap<[u8; 16], &VerifiedPeerDirectoryDevice> = dir
         .devices
         .iter()
-        .filter(|d| d.device_id != blob.device_id)
+        .filter(|d| {
+            d.device_id != blob.device_id && d.protocol_version == CNIME_NET_PROTOCOL_VERSION
+        })
         .map(|d| (d.device_id, d))
         .collect();
 
     let mut evicted_pubkeys = Vec::new();
     let mut evicted_pubkey_sha384 = Vec::new();
     let mut evicted_ids = Vec::new();
+    let mut evicted_ed25519_tombstones: Vec<([u8; sdr_crypto::ED25519_PUBKEY_BYTES], Vec<u8>)> =
+        Vec::new();
     let revoked_peer_ids = &blob.revoked_peer_ids;
     let revoked_pubkey_sha384 = &blob.revoked_pubkey_sha384;
     blob.trusted_peers.retain(|existing| {
@@ -1578,15 +2228,24 @@ pub fn apply_verified_peer_directory(
             }
             evicted_pubkey_sha384.push(existing.pubkey_sha384.clone());
             evicted_ids.push(existing.device_id);
+            if let Some(ed_pk) = existing.ed25519_pubkey {
+                evicted_ed25519_tombstones.push((ed_pk, existing.pubkey_sha384.clone()));
+            }
         }
         still_active
     });
+    for (ed_pk, owner_sha) in evicted_ed25519_tombstones {
+        blob.record_revoked_ed25519_tombstone(ed_pk, &owner_sha);
+    }
     if !evicted_ids.is_empty() {
         blob.cached_lan_addrs
             .retain(|c| !evicted_ids.contains(&c.device_id));
     }
 
-    for d in dir.devices.iter().filter(|d| d.device_id != blob.device_id) {
+    let self_device_id = blob.device_id;
+    for d in dir.devices.iter().filter(|d| {
+        d.device_id != self_device_id && d.protocol_version == CNIME_NET_PROTOCOL_VERSION
+    }) {
         if blob.is_peer_revoked(&d.device_id, &d.trusted_peer.pubkey_sha384) {
             continue;
         }
@@ -1612,20 +2271,50 @@ pub fn apply_verified_peer_directory(
             local_qr.can_serve_compute = d.can_serve_compute;
             continue;
         }
+        let mut rotated_old_tombstone: Option<([u8; sdr_crypto::ED25519_PUBKEY_BYTES], Vec<u8>)> =
+            None;
         if let Some(existing) = blob.trusted_peers.iter_mut().find(|p| {
             p.hub_only
                 && (p.device_id == d.device_id || p.pubkey_sha384 == d.trusted_peer.pubkey_sha384)
         }) {
-            if existing.mldsa87_pubkey != d.trusted_peer.mldsa87_pubkey
-                && let Ok(old_pk) =
+            let same_identity = existing.device_id == d.device_id
+                && existing.pubkey_sha384 == d.trusted_peer.pubkey_sha384;
+            let preserved_ed = if same_identity {
+                existing.ed25519_pubkey
+            } else {
+                None
+            };
+            let preserved_caps = if same_identity {
+                existing.peer_caps.clone()
+            } else {
+                Vec::new()
+            };
+            let preserved_strict = if same_identity {
+                existing.force_cnsa2_strict
+            } else {
+                false
+            };
+            if existing.mldsa87_pubkey != d.trusted_peer.mldsa87_pubkey {
+                if let Ok(old_pk) =
                     <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(existing.mldsa87_pubkey.as_slice())
-            {
-                evicted_pubkeys.push(old_pk);
-                evicted_pubkey_sha384.push(existing.pubkey_sha384.clone());
+                {
+                    evicted_pubkeys.push(old_pk);
+                    evicted_pubkey_sha384.push(existing.pubkey_sha384.clone());
+                }
+                if let Some(old_ed) = existing.ed25519_pubkey {
+                    rotated_old_tombstone = Some((old_ed, existing.pubkey_sha384.clone()));
+                }
             }
-            *existing = d.trusted_peer.clone();
+            let mut updated = d.trusted_peer.clone();
+            updated.ed25519_pubkey = preserved_ed;
+            updated.peer_caps = preserved_caps;
+            updated.force_cnsa2_strict = preserved_strict;
+            *existing = updated;
         } else {
             blob.trusted_peers.push(d.trusted_peer.clone());
+        }
+        if let Some((old_ed, old_sha)) = rotated_old_tombstone {
+            blob.record_revoked_ed25519_tombstone(old_ed, &old_sha);
         }
     }
 
@@ -1710,6 +2399,8 @@ pub fn apply_verified_revocation_proof(
             }
             let mut evicted_pubkeys = Vec::new();
             let mut evicted_pubkey_sha384 = Vec::new();
+            let mut evicted_tombstones: Vec<([u8; sdr_crypto::ED25519_PUBKEY_BYTES], Vec<u8>)> =
+                Vec::new();
             for p in &blob.trusted_peers {
                 if p.device_id == device_id {
                     if let Ok(pk) =
@@ -1718,7 +2409,13 @@ pub fn apply_verified_revocation_proof(
                         evicted_pubkeys.push(pk);
                     }
                     evicted_pubkey_sha384.push(p.pubkey_sha384.clone());
+                    if let Some(ed_pk) = p.ed25519_pubkey {
+                        evicted_tombstones.push((ed_pk, p.pubkey_sha384.clone()));
+                    }
                 }
+            }
+            for (ed_pk, owner_sha) in evicted_tombstones {
+                blob.record_revoked_ed25519_tombstone(ed_pk, &owner_sha);
             }
             if evicted_pubkey_sha384.is_empty() {
                 blob.record_revoked_peer(device_id, &[]);
@@ -1761,11 +2458,12 @@ mod tests {
 
     #[test]
     fn embedded_client_pubkey_verifies_factory_relay_map_json() {
-        let (rm, env) = embedded_relay_map().expect("embedded relay-map.json must verify");
-        assert_eq!(env.v, 1);
-        assert_eq!(rm.map_seq, 1);
+        let (rm, env) = embedded_relay_map().expect("embedded relay-map.json must verify as v2");
+        assert_eq!(env.v, 2);
+        assert!(rm.map_seq >= 1);
         assert_eq!(rm.nodes.len(), 1);
         assert_eq!(rm.nodes[0].id, "jp-osaka-1");
+        assert_eq!(rm.nodes[0].protocol_version, CNIME_NET_PROTOCOL_VERSION);
         assert_eq!(rm.nodes[0].signal_base_url, "https://relay-jp1.socie.link");
         assert_eq!(rm.nodes[0].relay_ws_base_url, "wss://relay-jp1.socie.link");
         assert_eq!(
@@ -1805,7 +2503,8 @@ mod tests {
         let lan_key = [0x77_u8; 32];
 
         let dir_wire = PeerDirectoryWire {
-            v: 1,
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
             uid: format_uuid(&uid_a),
             user_epoch: 1,
             dir_seq: 5,
@@ -1819,6 +2518,7 @@ mod tests {
                 mldsa87_pubkey_b64: BASE64_STD.encode(id_pc.public_key_bytes()),
                 pubkey_sha384_hex: encode_hex(&id_pc.fingerprint_sha384()),
                 passport_gen: 1,
+                protocol_version: CNIME_NET_PROTOCOL_VERSION,
             }],
         };
 
@@ -1856,7 +2556,7 @@ mod tests {
 
         // Shadow outer `payload` field rejected by deny_unknown_fields!
         let shadow_json = format!(
-            r#"{{"v":1,"payload":{{"uid":"{}"}},"payload_b64":"{}","sigs":{}}}"#,
+            r#"{{"v":2,"payload":{{"uid":"{}"}},"payload_b64":"{}","sigs":{}}}"#,
             format_uuid(&uid_b),
             env.payload_b64,
             serde_json::to_string(&env.sigs).unwrap()
@@ -1876,7 +2576,8 @@ mod tests {
 
         // RevocationProof verification + cross-UID rejection.
         let rev = RevocationProofWire {
-            v: 1,
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
             kind: "device_revoke".to_owned(),
             uid: format_uuid(&uid_a),
             did: format_uuid(&did_pc),
@@ -1927,7 +2628,8 @@ mod tests {
         let lan_key = [0x43_u8; 32];
 
         let mut dir1 = PeerDirectoryWire {
-            v: 1,
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
             uid: format_uuid(&uid_a),
             user_epoch: 1,
             dir_seq: 3,
@@ -1941,6 +2643,7 @@ mod tests {
                 mldsa87_pubkey_b64: BASE64_STD.encode(id_pc.public_key_bytes()),
                 pubkey_sha384_hex: encode_hex(&id_pc.fingerprint_sha384()),
                 passport_gen: 1,
+                protocol_version: CNIME_NET_PROTOCOL_VERSION,
             }],
         };
         let env1 = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir1, &[&sk]).unwrap();
@@ -1970,8 +2673,9 @@ mod tests {
         );
 
         // RelayMap: same map_seq=1 across static CDN vs imehub with different generated_at -> MUST succeed!
-        let make_rm = |gen_at: i64, prio: i32| RelayMapWire {
-            v: 1,
+        let make_rm = |gen_at: i64, prio: i32, udp_addr: &str| RelayMapWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
             map_seq: 1,
             generated_at: gen_at,
             nodes: vec![RelayMapNode {
@@ -1983,33 +2687,55 @@ mod tests {
                     "relay-jp1.socie.link:3478".to_owned(),
                     "v4.p.socie.link:3478".to_owned(),
                 ],
+                udp_relay_addr: udp_addr.to_owned(),
                 priority: prio,
+                protocol_version: CNIME_NET_PROTOCOL_VERSION,
             }],
         };
-        let rm_cdn_env = sign_envelope(DOMAIN_RELAY_MAP, &make_rm(1_798_419_674, 100), &[&sk]).unwrap();
+        let rm_cdn_env =
+            sign_envelope(DOMAIN_RELAY_MAP, &make_rm(1_798_419_674, 100, "relay-jp1.socie.link:3478"), &[&sk]).unwrap();
         let rm_cdn = verify_relay_map(&rm_cdn_env, &ks, false).unwrap();
         assert_eq!(apply_verified_relay_map(&mut blob, &rm_cdn, rm_cdn_env), Ok(true));
 
-        let rm_hub_env = sign_envelope(DOMAIN_RELAY_MAP, &make_rm(1_798_436_136, 100), &[&sk]).unwrap();
+        let rm_hub_env =
+            sign_envelope(DOMAIN_RELAY_MAP, &make_rm(1_798_436_136, 100, "relay-jp1.socie.link:3478"), &[&sk]).unwrap();
         let rm_hub = verify_relay_map(&rm_hub_env, &ks, false).unwrap();
         assert_ne!(rm_cdn.raw_sha384, rm_hub.raw_sha384);
         assert_eq!(rm_cdn.content_sha384, rm_hub.content_sha384);
         assert_eq!(apply_verified_relay_map(&mut blob, &rm_hub, rm_hub_env), Ok(false));
 
-        // Same map_seq=1 with altered priority (equivocation) -> MUST fail!
-        let rm_equiv_env = sign_envelope(DOMAIN_RELAY_MAP, &make_rm(1_798_436_200, 99), &[&sk]).unwrap();
+        // Same map_seq=1 with altered priority OR altered udp_relay_addr (equivocation) -> MUST fail!
+        let rm_equiv_env =
+            sign_envelope(DOMAIN_RELAY_MAP, &make_rm(1_798_436_200, 99, "relay-jp1.socie.link:3478"), &[&sk]).unwrap();
         let rm_equiv = verify_relay_map(&rm_equiv_env, &ks, false).unwrap();
         assert_eq!(
             apply_verified_relay_map(&mut blob, &rm_equiv, rm_equiv_env),
             Err(EnvelopeError::RollbackRejected)
         );
+        let rm_udp_tamper_env =
+            sign_envelope(DOMAIN_RELAY_MAP, &make_rm(1_798_436_200, 100, "relay-jp2.socie.link:3478"), &[&sk]).unwrap();
+        let rm_udp_tamper = verify_relay_map(&rm_udp_tamper_env, &ks, false).unwrap();
+        assert_eq!(
+            apply_verified_relay_map(&mut blob, &rm_udp_tamper, rm_udp_tamper_env),
+            Err(EnvelopeError::RollbackRejected)
+        );
+
+        // Non-public udp_relay_addr including CGNAT 100.64.0.0/10 MUST be rejected in production!
+        for bad_udp in ["100.64.0.1:3478", "100.127.255.254:3478", "192.168.1.1:3478", "198.18.0.1:3478", "127.0.0.1:3478"] {
+            let bad_env = sign_envelope(DOMAIN_RELAY_MAP, &make_rm(1_798_436_300, 100, bad_udp), &[&sk]).unwrap();
+            assert!(
+                verify_relay_map(&bad_env, &ks, false).is_err(),
+                "expected non-public udp_relay_addr {bad_udp} to be rejected"
+            );
+        }
 
         // RevocationProof against unlinked blob (user_id == None) MUST be rejected with UidMismatch!
         let mut unlinked = DeviceCredentialsBlob::new_unlinked(did_pc, &id_pc);
         let rev_env = sign_envelope(
             DOMAIN_REVOCATION_PROOF,
             &RevocationProofWire {
-                v: 1,
+                v: 2,
+                pv: CNIME_NET_PROTOCOL_VERSION,
                 kind: "user_revoke".to_owned(),
                 uid: format_uuid(&uid_a),
                 did: String::new(),
@@ -2025,5 +2751,88 @@ mod tests {
             apply_verified_revocation_proof(&mut unlinked, &vrev),
             Err(EnvelopeError::UidMismatch)
         );
+
+        // inspect_passport_expiry_unix maps any v<N> prefix != 2 (both v1 and future v3+) to
+        // ProtocolVersionMismatch while keeping non-version prefixes as InvalidEnvelope.
+        let fake_sig = encode_b64url(&[0x11_u8; 64]);
+        let fake_payload = encode_b64url(b"{}");
+        assert_eq!(
+            inspect_passport_expiry_unix(&format!("v1.rk-1.{fake_payload}.{fake_sig}")),
+            Err(EnvelopeError::ProtocolVersionMismatch {
+                local: 2,
+                remote: 1,
+            })
+        );
+        assert_eq!(
+            inspect_passport_expiry_unix(&format!("v3.rk-1.{fake_payload}.{fake_sig}")),
+            Err(EnvelopeError::ProtocolVersionMismatch {
+                local: 2,
+                remote: 3,
+            })
+        );
+        assert!(matches!(
+            inspect_passport_expiry_unix(&format!("v02.rk-1.{fake_payload}.{fake_sig}")),
+            Err(EnvelopeError::InvalidEnvelope(_))
+        ));
+    }
+
+    #[test]
+    fn wave4_strict_tun_and_overlay_filter_and_cgnat_rejection() {
+        let interfaces = vec![
+            LocalNicDescriptor {
+                name: "wlan0".to_owned(),
+                is_vpn_or_tun: false,
+                addrs: vec![
+                    "192.168.1.42".parse().unwrap(),
+                    "169.254.1.9".parse().unwrap(),
+                    "fe80::1".parse().unwrap(),
+                    "2409:8a00::42".parse().unwrap(),
+                ],
+            },
+            // Cellular CGNAT interface (`is_vpn_or_tun == false`) MUST NOT be promoted to Overlay!
+            LocalNicDescriptor {
+                name: "rmnet_data0".to_owned(),
+                is_vpn_or_tun: false,
+                addrs: vec!["100.64.12.34".parse().unwrap()],
+            },
+            // Confirmed Tailscale TUN interface (`is_vpn_or_tun == true`) IS admitted as Overlay.
+            LocalNicDescriptor {
+                name: "tailscale0".to_owned(),
+                is_vpn_or_tun: true,
+                addrs: vec![
+                    "100.100.10.5".parse().unwrap(),
+                    "fd7a:115c:a1e0::5".parse().unwrap(),
+                ],
+            },
+            // Virtual bridges & WSL switches MUST be excluded.
+            LocalNicDescriptor {
+                name: "docker0".to_owned(),
+                is_vpn_or_tun: false,
+                addrs: vec!["172.17.0.1".parse().unwrap()],
+            },
+            LocalNicDescriptor {
+                name: "vEthernet (WSL (Hyper-V firewall))".to_owned(),
+                is_vpn_or_tun: false,
+                addrs: vec!["172.25.16.1".parse().unwrap()],
+            },
+            // Virtual relay subnet 198.18.0.0/15 MUST be excluded.
+            LocalNicDescriptor {
+                name: "eth0".to_owned(),
+                is_vpn_or_tun: false,
+                addrs: vec!["198.18.0.1".parse().unwrap(), "127.0.0.1".parse().unwrap()],
+            },
+        ];
+
+        let filtered = filter_and_rank_local_interfaces(&interfaces);
+        assert_eq!(filtered.lan_v4, vec!["192.168.1.42".parse::<std::net::Ipv4Addr>().unwrap()]);
+        assert_eq!(filtered.overlay_v4, vec!["100.100.10.5".parse::<std::net::Ipv4Addr>().unwrap()]);
+        assert_eq!(filtered.overlay_v6, vec!["fd7a:115c:a1e0::5".parse::<std::net::Ipv6Addr>().unwrap()]);
+        assert_eq!(filtered.global_v6, vec!["2409:8a00::42".parse::<std::net::Ipv6Addr>().unwrap()]);
+
+        // Non-public literal host rejection blocks 100.64.0.0/10 and IPv4-mapped IPv6 form.
+        assert!(reject_non_public_literal_host("100.64.0.1").is_err());
+        assert!(reject_non_public_literal_host("::ffff:100.64.0.1").is_err());
+        assert!(reject_non_public_literal_host("198.18.0.5").is_err());
+        assert!(reject_non_public_literal_host("relay-jp1.socie.link").is_ok());
     }
 }

@@ -1,21 +1,26 @@
 package link.socie.ime
 
 import android.app.ActivityManager
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.SystemClock
 import android.text.InputType
 import android.util.Log
@@ -37,11 +42,16 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import link.socie.ime.p2p.CrdtV3SyncCommitHelper
+import link.socie.ime.p2p.LocalNetworkInterfaceCollector
 import link.socie.ime.p2p.MdnsPeerDiscovery
+import link.socie.ime.p2p.NetProtocolV2Ui
 import link.socie.ime.p2p.NetworkReconnectCoordinator
+import link.socie.ime.p2p.P2pIdleCutoffCoordinator
 import link.socie.ime.p2p.PeerChannelLabels
 import link.socie.ime.p2p.PeerLinkStateCoordinator
 import link.socie.ime.p2p.RemoteRerankCoordinator
+import link.socie.ime.p2p.SensitiveP2pLifecycleCoordinator
 import link.socie.ime.p2p.WifiLowLatencyLockGuard
 import link.socie.ime.security.ClipboardEntry
 import link.socie.ime.security.ClipboardSecurityPolicy
@@ -236,15 +246,22 @@ class CnimeInputMethodService :
                             val snap = s.exportUserDataSnapshot()
                             userDataStore.save(snap.bytes)
                             s.markUserDataSaved(snap.seq)
+                            runCatching { File(filesDir, CrdtV3SyncCommitHelper.SYNC_WATERMARKS_V2_FILE).delete() }
                         } else {
                             // Never delete the file raw — preserve bumped clear_epoch so peers don't resurrect old terms.
                             val existing = userDataStore.load()
                             val tmp = MobileImeSession(RunMode.LOCAL_ONLY)
                             try {
+                                runCatching {
+                                    tmp.setSyncWatermarksPath(File(filesDir, CrdtV3SyncCommitHelper.SYNC_WATERMARKS_V2_FILE).absolutePath)
+                                }
                                 if (existing != null) tmp.loadUserDataBytes(existing)
                                 tmp.clearUserData()
                                 tmp.setLearningEnabled(learningOn)
-                                userDataStore.save(tmp.exportUserDataSnapshot().bytes)
+                                val snap = tmp.exportUserDataSnapshot()
+                                userDataStore.save(snap.bytes)
+                                tmp.markUserDataSaved(snap.seq)
+                                runCatching { File(filesDir, CrdtV3SyncCommitHelper.SYNC_WATERMARKS_V2_FILE).delete() }
                             } finally {
                                 runCatching { tmp.close() }
                             }
@@ -277,8 +294,10 @@ class CnimeInputMethodService :
                 runMode = nextMode
                 session?.setRunMode(nextMode)
                 if (nextMode == RunMode.LOCAL_ONLY) {
+                    idleCutoffCoordinator.cancelPendingCheck()
                     remoteRerankCoordinator.cancelPendingAndInFlight()
                     networkReconnectCoordinator.onLocalOnlyModeEntered()
+                    ImePrefs.lastPeerFailReason = ""
                     updateActivePeer(null)
                     peerLinkStateCoordinator.onLocalOnlyModeEntered()
                     cancelActiveMdns()
@@ -341,6 +360,7 @@ class CnimeInputMethodService :
     private val autoCrdtSyncInFlight = AtomicBoolean(false)
     private val wifiLowLatencyLockGuard by lazy { WifiLowLatencyLockGuard.createSystem(this) }
     private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
+    private var screenStateReceiver: BroadcastReceiver? = null
 
     private var root: KeyboardRoot? = null
 
@@ -479,6 +499,88 @@ class CnimeInputMethodService :
                 remoteRerankCoordinator.backoffRemainingMs(SystemClock.elapsedRealtime()) > 0L)
         if (needsTick) {
             mainHandler.postDelayed(retryCountdownRunnable, 1_000L)
+        }
+    }
+
+    private val idleCutoffCoordinator: P2pIdleCutoffCoordinator by lazy {
+        P2pIdleCutoffCoordinator(
+            scheduler = object : PeerLinkStateCoordinator.RetryScheduler {
+                override fun postDelayed(delayMs: Long, runnable: Runnable) {
+                    mainHandler.postDelayed(runnable, delayMs)
+                }
+
+                override fun removeCallbacks(runnable: Runnable) {
+                    mainHandler.removeCallbacks(runnable)
+                }
+            },
+            hooks = object : P2pIdleCutoffCoordinator.Hooks {
+                override fun isInputViewVisible(): Boolean = inputViewVisible
+
+                override fun isCrdtSyncInFlight(): Boolean = autoCrdtSyncInFlight.get()
+
+                override fun hasActivePeer(): Boolean = activePeer != null
+
+                override fun notifyRustKeyboardShown(inputClass: InputFieldClass) {
+                    val s = session ?: return
+                    val capturedEpoch = epoch
+                    submitSafe(p2pExecutor) {
+                        if (capturedEpoch != epoch || isSensitiveInput || sensitiveP2pLifecycle.isScreenOff ||
+                            runMode == RunMode.LOCAL_ONLY
+                        ) {
+                            return@submitSafe
+                        }
+                        runCatching { s.notifyKeyboardShown(inputClass) }
+                    }
+                }
+
+                override fun notifyRustKeyboardHidden() {
+                    val s = session ?: return
+                    val capturedEpoch = epoch
+                    submitSafe(p2pExecutor) {
+                        if (capturedEpoch != epoch || inputViewVisible) return@submitSafe
+                        runCatching { s.notifyKeyboardHidden() }
+                    }
+                }
+
+                override fun tickRustIdleCutoff(onResult: (closed: Boolean) -> Unit) {
+                    val s = session
+                    if (s == null || p2pExecutor.isShutdown) {
+                        onResult(false)
+                        return
+                    }
+                    submitSafe(p2pExecutor) {
+                        val closed = runCatching { s.tickP2pIdleCutoff() }.getOrDefault(false)
+                        mainHandler.post { onResult(closed) }
+                    }
+                }
+
+                override fun onIdleCutoffClosed() {
+                    mainHandler.removeCallbacks(sleepRunnable)
+                    wifiLowLatencyLockGuard.forceRelease()
+                    mainHandler.removeCallbacks(retryCountdownRunnable)
+                    cancelActiveMdns()
+                    updateActivePeer(null)
+                    peerLinkStateCoordinator.syncState()
+                    refreshLink()
+                    renderTopBar(resetCandidateScroll = false)
+                }
+            },
+        )
+    }
+
+    private fun refreshLocalNetworkInterfacesOnExecutor(s: MobileImeSession) {
+        if (isSensitiveInput || sensitiveP2pLifecycle.isScreenOff || runMode == RunMode.LOCAL_ONLY) return
+        val ifaces = runCatching {
+            LocalNetworkInterfaceCollector.collectFromConnectivityManager(applicationContext)
+        }.getOrDefault(emptyList())
+        runCatching { s.updateLocalNetworkInterfaces(ifaces) }
+    }
+
+    private fun refreshLocalNetworkInterfacesAsync() {
+        val s = session ?: return
+        if (isSensitiveInput || sensitiveP2pLifecycle.isScreenOff || runMode == RunMode.LOCAL_ONLY) return
+        submitSafe(p2pExecutor) {
+            refreshLocalNetworkInterfacesOnExecutor(s)
         }
     }
 
@@ -804,7 +906,42 @@ class CnimeInputMethodService :
         )
     }
 
+    private val sensitiveP2pLifecycle: SensitiveP2pLifecycleCoordinator = SensitiveP2pLifecycleCoordinator(
+        object : SensitiveP2pLifecycleCoordinator.Hooks {
+            override fun setRustSensitiveInputContext(isSensitive: Boolean) {
+                runCatching { session?.setSensitiveInputContext(isSensitive) }
+            }
+
+            override fun cutoffSensitiveP2p() {
+                cutoffP2pAndClipboardForSensitive(epoch)
+            }
+
+            override fun onScreenOffSuspendP2p() {
+                val curEpoch = bumpEpoch()
+                inputViewVisible = false
+                idleCutoffCoordinator.cancelPendingCheck()
+                wifiLowLatencyLockGuard.forceRelease()
+                mainHandler.removeCallbacks(sleepRunnable)
+                mainHandler.removeCallbacks(pollIncomingClipboardRunnable)
+                mainHandler.removeCallbacks(retryCountdownRunnable)
+                dismissClipboardPill()
+                remoteRerankCoordinator.cancelPendingAndInFlight()
+                networkReconnectCoordinator.onInputViewHidden()
+                updateActivePeer(null)
+                peerLinkStateCoordinator.onInputViewHidden()
+                cancelActiveMdns(curEpoch)
+                flushUserDataAsync()
+                val s = session
+                if (s != null) submitSafe(p2pExecutor) { runCatching { s.sleepP2p() } }
+            }
+        },
+    )
+
     private fun cutoffP2pAndClipboardForSensitive(curEpoch: ULong) {
+        val s = session
+        // Lock-free synchronous sensitive_epoch bump & neutral b"idle" cutoff BEFORE queuing sleepP2p.
+        if (s != null) runCatching { s.setSensitiveInputContext(true) }
+        idleCutoffCoordinator.cancelPendingCheck()
         wifiLowLatencyLockGuard.forceRelease()
         mainHandler.removeCallbacks(pollIncomingClipboardRunnable)
         mainHandler.removeCallbacks(retryCountdownRunnable)
@@ -815,10 +952,10 @@ class CnimeInputMethodService :
         invalidateSlotOptionsCache()
         remoteRerankCoordinator.cancelPendingAndInFlight()
         networkReconnectCoordinator.onSensitiveCutoff()
+        ImePrefs.lastPeerFailReason = ""
         updateActivePeer(null)
         peerLinkStateCoordinator.onSensitiveCutoff()
         cancelActiveMdns(curEpoch)
-        val s = session
         if (s != null) submitSafe(p2pExecutor) { runCatching { s.sleepP2p() } }
     }
 
@@ -838,6 +975,7 @@ class CnimeInputMethodService :
                 mainHandler.post { networkReconnectCoordinator.markPendingRebind() }
                 return@submitSafe
             }
+            refreshLocalNetworkInterfacesOnExecutor(s)
             runCatching { s.notifyNetworkChanged() }
         }
     }
@@ -894,6 +1032,9 @@ class CnimeInputMethodService :
         if (s != null) {
             s.setTraditionalOutput(traditionalOutput)
             s.setFuzzyPinyin(fuzzyInitials, fuzzyFinals)
+            runCatching {
+                s.setSyncWatermarksPath(File(filesDir, CrdtV3SyncCommitHelper.SYNC_WATERMARKS_V2_FILE).absolutePath)
+            }.onFailure { Log.w(TAG, "setSyncWatermarksPath failed", it) }
             val learningOn = ImePrefs.learning(this)
             submitSafe(userDataExecutor) {
                 runCatching {
@@ -925,6 +1066,7 @@ class CnimeInputMethodService :
             runCatching { s.setTimezoneOffsetMinutes(TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000) }
             submitSafe(p2pExecutor) {
                 applyP2pCredentialsFromDisk(s)
+                refreshLocalNetworkInterfacesOnExecutor(s)
                 mainHandler.post {
                     if (inputViewVisible && !isSensitiveInput) {
                         peerLinkStateCoordinator.onKeyboardShown()
@@ -937,6 +1079,7 @@ class CnimeInputMethodService :
             }
             registerNetworkChangeCallback()
         }
+        registerScreenStateReceiver()
         registerClipboardMonitor()
         // Publish activeServiceRef only after stores, executors, and session are initialized.
         activeServiceRef = WeakReference(this)
@@ -954,10 +1097,17 @@ class CnimeInputMethodService :
         val credentials = runCatching { credentialsStore.load() }.getOrNull()
         try {
             val addr = if (peerFile.isFile) runCatching { peerFile.readText().trim() }.getOrNull().orEmpty() else ""
+            val peersRes = if (credentials != null) runCatching { listTrustedPeers(credentials) } else null
+            if (peersRes != null && NetProtocolV2Ui.isLegacyCredentialsError(peersRes.exceptionOrNull()?.message)) {
+                Log.w(TAG, "P2P credentials require v2 re-pairing; clearing active P2P config")
+                ImePrefs.lastPeerFailReason = ""
+                s.clearP2pPeer()
+                return
+            }
             val hasHubOrPeers = credentials != null && (
                 addr.isNotEmpty() ||
                     isHubAccountLinked(credentials) ||
-                    runCatching { listTrustedPeers(credentials).isNotEmpty() }.getOrDefault(false)
+                    peersRes?.getOrDefault(emptyList())?.isNotEmpty() == true
                 )
             if (credentials != null && hasHubOrPeers) {
                 runCatching { s.configureP2pPeer(credentials, addr) }
@@ -977,16 +1127,59 @@ class CnimeInputMethodService :
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                mainHandler.post { networkReconnectCoordinator.onNetworkAvailable() }
+                mainHandler.post {
+                    refreshLocalNetworkInterfacesAsync()
+                    networkReconnectCoordinator.onNetworkAvailable()
+                }
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                mainHandler.post { refreshLocalNetworkInterfacesAsync() }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                mainHandler.post { refreshLocalNetworkInterfacesAsync() }
             }
 
             override fun onLost(network: Network) {
-                mainHandler.post { networkReconnectCoordinator.onNetworkLost() }
+                mainHandler.post {
+                    refreshLocalNetworkInterfacesAsync()
+                    networkReconnectCoordinator.onNetworkLost()
+                }
             }
         }
         if (runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess) {
             connectivityCallback = cb
         }
+    }
+
+    private fun registerScreenStateReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> sensitiveP2pLifecycle.onScreenOff()
+                    Intent.ACTION_SCREEN_ON -> sensitiveP2pLifecycle.onScreenOn()
+                }
+            }
+        }
+        val registered = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(receiver, filter)
+            }
+        }.isSuccess
+        if (registered) {
+            screenStateReceiver = receiver
+        }
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val interactive = runCatching { pm?.isInteractive }.getOrNull() ?: true
+        sensitiveP2pLifecycle.syncInitialScreenInteractive(interactive)
     }
 
     private fun reloadP2pConfiguration() {
@@ -1008,6 +1201,7 @@ class CnimeInputMethodService :
     override fun onDestroy() {
         if (activeServiceRef?.get() === this) activeServiceRef = null
         wifiLowLatencyLockGuard.forceRelease()
+        idleCutoffCoordinator.onDestroy()
         remoteRerankCoordinator.onDestroy()
         networkReconnectCoordinator.onDestroy()
         peerLinkStateCoordinator.onDestroy()
@@ -1022,6 +1216,10 @@ class CnimeInputMethodService :
             runCatching { cm?.unregisterNetworkCallback(cb) }
         }
         connectivityCallback = null
+        screenStateReceiver?.let { receiver ->
+            runCatching { unregisterReceiver(receiver) }
+        }
+        screenStateReceiver = null
         ImePrefs.unregisterListener(this, prefsListener)
         mainHandler.removeCallbacksAndMessages(null)
         flushUserDataAsync()
@@ -1139,12 +1337,11 @@ class CnimeInputMethodService :
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
-        val curEpoch = bumpEpoch()
-        privacyGuard.onInputStarted(attribute, SystemClock.elapsedRealtime())
+        bumpEpoch()
+        privacyGuard.onInputStarted(attribute, SystemClock.elapsedRealtime(), System.currentTimeMillis())
         syncWindowSecureFlag()
-        if (isSensitiveInput) {
-            cutoffP2pAndClipboardForSensitive(curEpoch)
-        } else {
+        sensitiveP2pLifecycle.onInputContextChanged(isSensitiveInput, fieldClass)
+        if (!isSensitiveInput) {
             syncWifiLowLatencyLock()
         }
     }
@@ -1159,8 +1356,8 @@ class CnimeInputMethodService :
         inputViewVisible = true
         mainHandler.removeCallbacks(sleepRunnable)
         root?.cancelAllTouches()
-        val curEpoch = bumpEpoch()
-        privacyGuard.onInputStarted(info, SystemClock.elapsedRealtime())
+        bumpEpoch()
+        privacyGuard.onInputStarted(info, SystemClock.elapsedRealtime(), System.currentTimeMillis())
         inlineComposing.reset()
         clearComposition(clearInline = false)
         clearPrediction(clearChain = true)
@@ -1179,15 +1376,17 @@ class CnimeInputMethodService :
         if (!isSensitiveInput) {
             flushPendingNetworkRebindIfNeeded()
         }
-        // The keyboard's slide-in (~150-300 ms) is the lazy wake-up window for QUIC 0/1-RTT probing.
-        // ADR-01 / P0-2: entering a Password or Incognito field cancels mDNS discovery and cuts active P2P sockets at once.
-        if (isSensitiveInput) {
-            cutoffP2pAndClipboardForSensitive(curEpoch)
+        // The keyboard's slide-in (~150-300 ms) is the lazy wake-up window for 1-RTT PQC prewarm.
+        // SAFE-001: entering a Password/Incognito field or screen-off cancels mDNS and cuts P2P with b"idle".
+        val allowPrewarm = sensitiveP2pLifecycle.onInputViewShown(isSensitiveInput, fieldClass)
+        if (!allowPrewarm) {
+            idleCutoffCoordinator.cancelPendingCheck()
             refreshLink()
             refreshAutoCaps()
             render()
         } else {
             syncWifiLowLatencyLock()
+            idleCutoffCoordinator.onKeyboardShown(fieldClass)
             peerLinkStateCoordinator.onKeyboardShown()
             refreshLink()
             refreshAutoCaps()
@@ -1237,17 +1436,34 @@ class CnimeInputMethodService :
                 val submitted = try {
                     p2pExecutor.execute {
                         try {
-                            if (isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@execute
-                            val outcome = runCatching { s.syncUserDataAutoDirectOnly() }.getOrNull()
-                            drainHubUnauthorizedIfNeeded(s)
+                            if (isSensitiveInput || sensitiveP2pLifecycle.isScreenOff || runMode == RunMode.LOCAL_ONLY) {
+                                return@execute
+                            }
+                            val outcome = runCatching {
+                                CrdtV3SyncCommitHelper.runWithCrashSafePersistence(
+                                    hasDirty = { s.hasDirtyUserData() },
+                                    exportSnapshot = {
+                                        val snap = s.exportUserDataSnapshot()
+                                        snap.seq to snap.bytes
+                                    },
+                                    saveEncryptedSnapshot = { bytes ->
+                                        saveUserDataOnExecutorSync(bytes)
+                                    },
+                                    markSaved = { seq ->
+                                        s.markUserDataSaved(seq)
+                                    },
+                                    runSync = {
+                                        val res = s.syncUserDataAutoDirectOnly()
+                                        drainHubUnauthorizedIfNeeded(s)
+                                        res
+                                    },
+                                    didSyncChange = { it == AutoCrdtSyncOutcomeFfi.SYNCED_CHANGED },
+                                )
+                            }.getOrNull()
                             when (outcome) {
-                                AutoCrdtSyncOutcomeFfi.SYNCED_CHANGED -> {
-                                    lastAutoCrdtSyncElapsed = SystemClock.elapsedRealtime()
-                                    flushUserDataAsync()
-                                }
-                                AutoCrdtSyncOutcomeFfi.SYNCED_UNCHANGED -> {
-                                    lastAutoCrdtSyncElapsed = SystemClock.elapsedRealtime()
-                                }
+                                AutoCrdtSyncOutcomeFfi.SYNCED_CHANGED,
+                                AutoCrdtSyncOutcomeFfi.SYNCED_UNCHANGED,
+                                -> lastAutoCrdtSyncElapsed = SystemClock.elapsedRealtime()
                                 AutoCrdtSyncOutcomeFfi.SKIPPED_NOT_DIRECT, null -> Unit
                             }
                         } finally {
@@ -1264,6 +1480,9 @@ class CnimeInputMethodService :
             }
         }
         mainHandler.removeCallbacks(sleepRunnable)
+        if (!wasSensitive && !sensitiveP2pLifecycle.isScreenOff && runMode != RunMode.LOCAL_ONLY) {
+            idleCutoffCoordinator.onKeyboardHidden()
+        }
         mainHandler.postDelayed(sleepRunnable, SLEEP_TIMEOUT_MS)
     }
 
@@ -1962,6 +2181,16 @@ class CnimeInputMethodService :
                 }
             }.onFailure { Log.w(TAG, "user data flush failed", it) }
         }
+    }
+
+    private fun saveUserDataOnExecutorSync(bytes: ByteArray) {
+        if (userDataExecutor.isShutdown) {
+            userDataStore.save(bytes)
+            return
+        }
+        userDataExecutor.submit<Unit> {
+            userDataStore.save(bytes)
+        }.get(USER_DATA_SYNC_FLUSH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
     }
 
     private fun updateComposition() {
@@ -2888,6 +3117,9 @@ class CnimeInputMethodService :
         }
         activePeer = info
         ImePrefs.activePeerSnapshot = info
+        if (info != null) {
+            ImePrefs.lastPeerFailReason = ""
+        }
         syncWifiLowLatencyLock()
         if (info != null) {
             peerSessionGen += 1L
@@ -2933,29 +3165,32 @@ class CnimeInputMethodService :
                     contentDescription = "正在尝试连接电脑，长按进入协同设置",
                 )
             else -> {
-                val remS = peerLinkStateCoordinator.remainingRetrySeconds()
-                val text = if (remS > 0) "待重连 ${remS}s · 点按" else "待重连 · 点按"
-                TopBar.LinkStatus(
-                    text = text,
-                    tone = TopBar.Tone.OFF,
-                    compactText = "待重连",
-                    clickable = true,
-                    contentDescription = "等待下一次自动检测，点按立即发起连接，长按进入协同设置",
-                )
+                val specialChip = NetProtocolV2Ui.topBarOfflineChipForFailReason(ImePrefs.lastPeerFailReason)
+                if (specialChip != null) {
+                    TopBar.LinkStatus(
+                        text = specialChip.text,
+                        tone = TopBar.Tone.WARN,
+                        compactText = specialChip.compactText,
+                        clickable = true,
+                        contentDescription = specialChip.contentDescription,
+                    )
+                } else {
+                    val remS = peerLinkStateCoordinator.remainingRetrySeconds()
+                    val text = if (remS > 0) "待重连 ${remS}s · 点按" else "待重连 · 点按"
+                    TopBar.LinkStatus(
+                        text = text,
+                        tone = TopBar.Tone.OFF,
+                        compactText = "待重连",
+                        clickable = true,
+                        contentDescription = "等待下一次自动检测，点按立即发起连接，长按进入协同设置",
+                    )
+                }
             }
         }
     }
 
-    private fun describeFailReasonShort(slug: String): String = when (slug) {
-        "peer_offline" -> "暂未发现电脑在线 · 点按可重试"
-        "relay_pair_timeout" -> "中继配对超时 · 请检查电脑协同"
-        "relay_unreachable" -> "云端中继节点暂不可达 · 点按可重试"
-        "stun_blocked" -> "UDP 打洞受限 · 等待下次重试"
-        "symmetric_nat" -> "跨网穿透受限 · 等待下次重试"
-        "lan_timeout" -> "局域网未响应 · 等待下次重试"
-        "dial_failed" -> "暂未连上电脑 · 点按可立即重试"
-        else -> ""
-    }
+    private fun describeFailReasonShort(slug: String): String =
+        NetProtocolV2Ui.describeFailReasonShort(slug)
 
     private fun dispatchLinkStateBeacon(
         s: MobileImeSession,
@@ -3049,16 +3284,22 @@ class CnimeInputMethodService :
         }
         val e = epoch
         val gen = networkGen
+        val capturedFieldClass = fieldClass
+        if (!force && !sensitiveP2pLifecycle.shouldAllowPrewarm(capturedFieldClass, runMode == RunMode.LOCAL_ONLY)) {
+            mainHandler.post { peerLinkStateCoordinator.onWakeupAborted(seq) }
+            return
+        }
         submitSafe(p2pExecutor) {
-            if (e != epoch || gen != networkGen || isSensitiveInput || runMode == RunMode.LOCAL_ONLY ||
-                seq != peerLinkStateCoordinator.currentAttemptSeq
+            if (e != epoch || gen != networkGen || isSensitiveInput || sensitiveP2pLifecycle.isScreenOff ||
+                runMode == RunMode.LOCAL_ONLY || seq != peerLinkStateCoordinator.currentAttemptSeq
             ) {
                 mainHandler.post { peerLinkStateCoordinator.onWakeupAborted(seq) }
                 return@submitSafe
             }
+            refreshLocalNetworkInterfacesOnExecutor(s)
             val preCooldownMs = if (force) 0L else runCatching { s.p2pReconnectCooldownMs().toLong() }.getOrDefault(0L)
             val connected = runCatching {
-                if (force) s.wakeupPeerForce() else s.wakeupPeer()
+                if (force) s.wakeupPeerForce() else s.prewarmP2pForInput(capturedFieldClass)
             }.getOrDefault(false)
             drainHubUnauthorizedIfNeeded(s)
             if (e != epoch || gen != networkGen || isSensitiveInput || runMode == RunMode.LOCAL_ONLY ||
@@ -3201,8 +3442,15 @@ class CnimeInputMethodService :
                     return@post
                 }
                 updateActivePeer(info)
-                peerLinkStateCoordinator.onWakeupFinished(seq, connected && info != null, rustCooldownMs)
-                if (force && (!connected || info == null) && failReason.isNotEmpty()) {
+                val connectedOk = connected && info != null
+                ImePrefs.lastPeerFailReason = if (connectedOk) "" else failReason
+                peerLinkStateCoordinator.onWakeupFinished(
+                    seq = seq,
+                    connected = connectedOk,
+                    rustCooldownMs = rustCooldownMs,
+                    suppressAutoRetry = !connectedOk && NetProtocolV2Ui.shouldSuppressAutoRetry(failReason),
+                )
+                if ((force || NetProtocolV2Ui.shouldSuppressAutoRetry(failReason)) && !connectedOk && failReason.isNotEmpty()) {
                     val hint = describeFailReasonShort(failReason)
                     if (hint.isNotEmpty()) root?.topBar?.flashStatus(hint)
                 }
@@ -3346,10 +3594,15 @@ class CnimeInputMethodService :
                     }
                     updateActivePeer(info)
                     if (ok && info != null) {
+                        ImePrefs.lastPeerFailReason = ""
                         peerLinkStateCoordinator.onExternalConnected()
                     } else {
-                        peerLinkStateCoordinator.onPeerLost(scheduleRetryIfVisible = true, rustCooldownMs = rustCooldownMs)
-                        if (force && failReason.isNotEmpty()) {
+                        ImePrefs.lastPeerFailReason = failReason
+                        peerLinkStateCoordinator.onPeerLost(
+                            scheduleRetryIfVisible = !NetProtocolV2Ui.shouldSuppressAutoRetry(failReason),
+                            rustCooldownMs = rustCooldownMs,
+                        )
+                        if ((force || NetProtocolV2Ui.shouldSuppressAutoRetry(failReason)) && failReason.isNotEmpty()) {
                             val hint = describeFailReasonShort(failReason)
                             if (hint.isNotEmpty()) root?.topBar?.flashStatus(hint)
                         }
@@ -4430,24 +4683,32 @@ class CnimeInputMethodService :
 
     /**
      * Android 12+ zero-Toast clipboard observer (spec 05 §2.4):
-     * Inspects `primaryClipDescription` FIRST (never triggers the system paste Toast).
-     * Skips password fields, non-text MIME, `EXTRA_IS_SENSITIVE`, and duplicate timestamps before
-     * calling `primaryClip`.
+     * Inspects `primaryClipDescription` FIRST (never triggers the system paste Toast), even when
+     * the input view is hidden, so sensitive clip timestamps are always tombstoned.
+     * Skips password fields, sensitive wall-clock windows, unknown/pre-guard timestamps,
+     * `EXTRA_IS_SENSITIVE`, non-text MIME, and duplicate timestamps before calling `primaryClip`.
      */
     private fun onSystemPrimaryClipChanged(cm: ClipboardManager) {
         val nowElapsed = SystemClock.elapsedRealtime()
-        if (!privacyGuard.canObserveClipboard(nowElapsed, isClipSensitive = false) ||
-            (!inputViewVisible && !ImePrefs.clipboardSync(this))
+        val nowUnix = System.currentTimeMillis()
+        val desc = runCatching { cm.primaryClipDescription }.getOrNull() ?: return
+        val ts = desc.timestamp
+        val isSensitive = desc.extras?.getBoolean(EXTRA_IS_SENSITIVE_KEY, false) == true
+        if (!privacyGuard.canObserveClipDescription(
+                nowElapsedMs = nowElapsed,
+                nowUnixMs = nowUnix,
+                clipTimestampUnixMs = ts,
+                isClipSensitive = isSensitive,
+            )
         ) {
             return
         }
-        val desc = runCatching { cm.primaryClipDescription }.getOrNull() ?: return
+        if (!inputViewVisible && !ImePrefs.clipboardSync(this)) {
+            return
+        }
         val isText = desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
             desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
         if (!isText) return
-        val isSensitive = desc.extras?.getBoolean(EXTRA_IS_SENSITIVE_KEY, false) == true
-        if (!privacyGuard.canObserveClipboard(nowElapsed, isClipSensitive = isSensitive)) return
-        val ts = desc.timestamp
         if (ts > 0L && ts == lastHandledClipTs) return
         lastHandledClipTs = ts
 
@@ -4467,7 +4728,13 @@ class CnimeInputMethodService :
         val cls = fieldClass
         val devName = localDeviceName()
         submitSafe(userDataExecutor) {
-            if (!privacyGuard.canObserveClipboard(SystemClock.elapsedRealtime(), isClipSensitive = false)) {
+            if (!privacyGuard.canObserveClipDescription(
+                    nowElapsedMs = SystemClock.elapsedRealtime(),
+                    nowUnixMs = System.currentTimeMillis(),
+                    clipTimestampUnixMs = ts,
+                    isClipSensitive = false,
+                )
+            ) {
                 return@submitSafe
             }
             val saved = runCatching {
@@ -4490,7 +4757,12 @@ class CnimeInputMethodService :
         val s = session
         if (syncOn && s != null && peerReady()) {
             submitSafe(p2pExecutor) {
-                if (!privacyGuard.canObserveClipboard(SystemClock.elapsedRealtime(), isClipSensitive = false) ||
+                if (!privacyGuard.canObserveClipDescription(
+                        nowElapsedMs = SystemClock.elapsedRealtime(),
+                        nowUnixMs = System.currentTimeMillis(),
+                        clipTimestampUnixMs = ts,
+                        isClipSensitive = false,
+                    ) ||
                     !ImePrefs.clipboardSync(this)
                 ) {
                     return@submitSafe
@@ -4824,6 +5096,7 @@ class CnimeInputMethodService :
         private const val USER_LUA_FILE = "user_rules.lua"
         private const val SLEEP_TIMEOUT_MS = 30_000L
         private const val USER_DATA_FLUSH_DELAY_MS = 5_000L
+        private const val USER_DATA_SYNC_FLUSH_TIMEOUT_MS = 2_500L
         private const val CRDT_AUTO_SYNC_INTERVAL_MS = 120_000L
         private const val MDNS_COOLDOWN_MS = 15_000L
         private const val BEACON_THROTTLE_MS = 20_000L
@@ -4989,6 +5262,7 @@ class CnimeInputMethodService :
                     val snap = s.exportUserDataSnapshot()
                     svc.userDataStore.save(snap.bytes)
                     s.markUserDataSaved(snap.seq)
+                    runCatching { File(svc.filesDir, CrdtV3SyncCommitHelper.SYNC_WATERMARKS_V2_FILE).delete() }
                     svc.clipboardStore.clearAll()
                 }.get()
                 svc.mainHandler.post {
@@ -5006,9 +5280,17 @@ class CnimeInputMethodService :
          */
         fun triggerForceReconnectOnActiveService(): Boolean {
             val svc = activeServiceRef?.get() ?: return false
-            if (svc.isSensitiveInput || svc.runMode == RunMode.LOCAL_ONLY) return false
+            if (svc.isSensitiveInput ||
+                !svc.sensitiveP2pLifecycle.shouldAllowForceReconnect(svc.runMode == RunMode.LOCAL_ONLY)
+            ) {
+                return false
+            }
             svc.mainHandler.post {
-                if (svc.isSensitiveInput || svc.runMode == RunMode.LOCAL_ONLY) return@post
+                if (svc.isSensitiveInput ||
+                    !svc.sensitiveP2pLifecycle.shouldAllowForceReconnect(svc.runMode == RunMode.LOCAL_ONLY)
+                ) {
+                    return@post
+                }
                 svc.resetMdnsCooldown()
                 svc.peerLinkStateCoordinator.requestWakeup(force = true)
             }
@@ -5018,31 +5300,38 @@ class CnimeInputMethodService :
         fun syncUserDataNowOnActiveService(): Result<Boolean>? {
             val svc = activeServiceRef?.get() ?: return null
             val s = svc.session ?: return null
-            if (svc.isSensitiveInput) {
-                return Result.failure(IllegalStateException("密码或无痕输入框内禁止网络同步"))
+            if (svc.isSensitiveInput || svc.sensitiveP2pLifecycle.isScreenOff) {
+                return Result.failure(IllegalStateException("密码、无痕或息屏状态下禁止网络同步"))
             }
             if (svc.runMode == RunMode.LOCAL_ONLY) {
                 return Result.failure(IllegalStateException("当前处于仅本机离线模式"))
             }
             return runCatching {
-                val changed = try {
-                    s.syncUserDataNow()
-                } finally {
-                    svc.drainHubUnauthorizedIfNeeded(s)
-                }
+                val changed = CrdtV3SyncCommitHelper.runWithCrashSafePersistence(
+                    hasDirty = { s.hasDirtyUserData() },
+                    exportSnapshot = {
+                        val snap = s.exportUserDataSnapshot()
+                        snap.seq to snap.bytes
+                    },
+                    saveEncryptedSnapshot = { bytes ->
+                        svc.saveUserDataOnExecutorSync(bytes)
+                    },
+                    markSaved = { seq ->
+                        s.markUserDataSaved(seq)
+                    },
+                    runSync = {
+                        try {
+                            s.syncUserDataNow()
+                        } finally {
+                            svc.drainHubUnauthorizedIfNeeded(s)
+                        }
+                    },
+                    didSyncChange = { it },
+                )
                 if (!svc.isSensitiveInput) {
                     runCatching { s.activePeerInfo() }.getOrNull()?.let { info ->
                         ImePrefs.activePeerSnapshot = info
                     }
-                }
-                if (s.hasDirtyUserData() && !svc.userDataExecutor.isShutdown) {
-                    svc.userDataExecutor.submit<Unit> {
-                        if (s.hasDirtyUserData()) {
-                            val snap = s.exportUserDataSnapshot()
-                            svc.userDataStore.save(snap.bytes)
-                            s.markUserDataSaved(snap.seq)
-                        }
-                    }.get()
                 }
                 changed
             }

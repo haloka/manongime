@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 base64.workspace = true
+bytes = "1"
 camino = { version = "1.2.6", optional = true }
 ime-context = { path = "../ime-context" }
 ime-engine = { path = "../ime-engine", default-features = false }
@@ -22,7 +23,14 @@ ime-p2p-quic = { path = "../ime-p2p-quic" }
 ime-pinyin = { path = "../ime-pinyin" }
 ime-script-convert = { path = "../ime-script-convert" }
 ime-user-data = { path = "../ime-user-data" }
+quinn.workspace = true
 rqrr.workspace = true
+sdr-crypto.workspace = true
+sdr-fec.workspace = true
+sdr-orchestrator.workspace = true
+sdr-quic.workspace = true
+sdr-udp-relay.workspace = true
+sdr-wire.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

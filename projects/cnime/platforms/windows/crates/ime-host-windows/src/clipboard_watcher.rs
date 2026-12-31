@@ -38,6 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCCREATE, WM_NCDESTROY, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{PCWSTR, w};
+use zeroize::Zeroizing;
 
 const CF_UNICODETEXT_ID: u32 = 13;
 const WATCHER_CLASS: PCWSTR = w!("MaNongIme.ClipboardWatcher.v1");
@@ -45,7 +46,22 @@ const WATCHER_CLASS: PCWSTR = w!("MaNongIme.ClipboardWatcher.v1");
 static WATCHER_CLASS_ONCE: Once = Once::new();
 static NEXT_CLIP_ITEM_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) struct Win32ClipboardAdapter;
+/// Synchronous foreground-focus refresh hook invoked before reading/writing the Windows clipboard
+/// so Alt-Tab transitions back to a sensitive window re-engage before any clipboard access.
+pub(crate) type SensitiveRefreshHook = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct Win32ClipboardAdapter {
+    refresh_sensitive: Option<SensitiveRefreshHook>,
+}
+
+impl Win32ClipboardAdapter {
+    pub(crate) fn with_sensitive_refresh(
+        refresh_sensitive: Option<SensitiveRefreshHook>,
+    ) -> Self {
+        Self { refresh_sensitive }
+    }
+}
 
 impl ime_p2p_host::ClipboardPlatformAdapter for Win32ClipboardAdapter {
     fn write_remote_text(
@@ -54,7 +70,12 @@ impl ime_p2p_host::ClipboardPlatformAdapter for Win32ClipboardAdapter {
         text: &str,
         sha384_hex: &str,
     ) -> io::Result<()> {
-        write_remote_text_to_windows_clipboard(state, text, sha384_hex)
+        write_remote_text_to_windows_clipboard_with_refresh(
+            state,
+            text,
+            sha384_hex,
+            self.refresh_sensitive.as_deref(),
+        )
     }
 
     fn start_watcher(
@@ -64,20 +85,45 @@ impl ime_p2p_host::ClipboardPlatformAdapter for Win32ClipboardAdapter {
         device_name: String,
         on_local_item: LocalClipboardCallback,
     ) -> io::Result<Option<Box<dyn Send>>> {
-        let handle = ClipboardWatcherHandle::start(state, device_id_hex, device_name, on_local_item)?;
+        let handle = ClipboardWatcherHandle::start_with_sensitive_refresh(
+            state,
+            device_id_hex,
+            device_name,
+            on_local_item,
+            self.refresh_sensitive.clone(),
+        )?;
         Ok(Some(Box::new(handle)))
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn write_remote_text_to_windows_clipboard(
     state: &ClipboardSyncState,
     text: &str,
     sha384_hex: &str,
 ) -> io::Result<()> {
+    write_remote_text_to_windows_clipboard_with_refresh(state, text, sha384_hex, None)
+}
+
+pub(crate) fn write_remote_text_to_windows_clipboard_with_refresh(
+    state: &ClipboardSyncState,
+    text: &str,
+    sha384_hex: &str,
+    refresh_sensitive: Option<&(dyn Fn() + Send + Sync)>,
+) -> io::Result<()> {
+    if let Some(refresh) = refresh_sensitive {
+        refresh();
+    }
     if !state.is_enabled() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "clipboard sync disabled",
+        ));
+    }
+    if state.is_sensitive_field_active() {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "busy_retry_later",
         ));
     }
     if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
@@ -105,6 +151,12 @@ pub(crate) fn write_remote_text_to_windows_clipboard(
     }
 
     let write_res = (|| -> io::Result<()> {
+        if state.is_sensitive_field_active() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "busy_retry_later",
+            ));
+        }
         unsafe { EmptyClipboard() }.map_err(io::Error::other)?;
         let mem = unsafe { GlobalAlloc(GMEM_MOVEABLE, utf16_bytes.len()) }
             .map_err(io::Error::other)?;
@@ -311,6 +363,61 @@ struct WatcherCtx {
     device_name: String,
     formats: WatcherFormats,
     on_local_copy: LocalClipboardCallback,
+    refresh_sensitive: Option<SensitiveRefreshHook>,
+}
+
+/// Processes a local clipboard copy with SAFE-001 sensitive-field tombstoning and
+/// `#[must_use] record_local_item -> bool` broadcast gating. Returns `true` iff broadcast.
+pub(crate) fn process_local_clipboard_text(
+    state: &ClipboardSyncState,
+    refresh_sensitive: Option<&(dyn Fn() + Send + Sync)>,
+    device_id_hex: &str,
+    device_name: &str,
+    seq: u32,
+    text: String,
+    on_local_copy: &LocalClipboardCallback,
+) -> bool {
+    if let Some(refresh) = refresh_sensitive {
+        refresh();
+    }
+    if state.is_sensitive_field_active() {
+        let secret = Zeroizing::new(text);
+        if !secret.is_empty() && !state.is_remote_echo(seq, None) {
+            let sha = encode_hex(&sha384_bytes(secret.as_bytes()));
+            if !state.is_remote_echo(seq, Some(&sha)) {
+                state.tombstone_sensitive_bytes(secret.as_bytes());
+            }
+        }
+        return false;
+    }
+    if !state.is_enabled() {
+        let _zeroized = Zeroizing::new(text);
+        return false;
+    }
+    let sha = encode_hex(&sha384_bytes(text.as_bytes()));
+    if state.is_remote_echo(seq, Some(&sha)) || state.matches_recent_hash(&sha) {
+        return false;
+    }
+    let created_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let seq_id = NEXT_CLIP_ITEM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let item_id = format!("pc-{created_unix_ms}-{seq_id}");
+    let Ok(item) = ClipboardSyncItemV1::new(
+        item_id,
+        device_id_hex.to_owned(),
+        device_name.to_owned(),
+        created_unix_ms,
+        text,
+    ) else {
+        return false;
+    };
+    if state.record_local_item(item.clone()) {
+        on_local_copy(item);
+        true
+    } else {
+        false
+    }
 }
 
 unsafe extern "system" fn watcher_wnd_proc(
@@ -342,32 +449,24 @@ unsafe fn watcher_wnd_proc_inner(
         WM_CLIPBOARDUPDATE => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WatcherCtx;
             if let Some(ctx) = unsafe { ptr.as_ref() } {
-                if ctx.state.is_enabled() {
+                if let Some(refresh) = ctx.refresh_sensitive.as_deref() {
+                    refresh();
+                }
+                if ctx.state.is_enabled() || ctx.state.is_sensitive_field_active() {
                     let seq = unsafe { GetClipboardSequenceNumber() };
                     if !ctx.state.is_remote_echo(seq, None) {
                         if let Some(text) =
                             unsafe { read_clipboard_text_if_allowed(hwnd, &ctx.formats) }
                         {
-                            let sha = encode_hex(&sha384_bytes(text.as_bytes()));
-                            if !ctx.state.is_remote_echo(seq, Some(&sha))
-                                && !ctx.state.matches_recent_hash(&sha)
-                            {
-                                let created_unix_ms = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                                let seq_id = NEXT_CLIP_ITEM_SEQ.fetch_add(1, Ordering::Relaxed);
-                                let item_id = format!("pc-{created_unix_ms}-{seq_id}");
-                                if let Ok(item) = ClipboardSyncItemV1::new(
-                                    item_id,
-                                    ctx.device_id_hex.clone(),
-                                    ctx.device_name.clone(),
-                                    created_unix_ms,
-                                    text,
-                                ) {
-                                    ctx.state.record_local_item(item.clone());
-                                    (ctx.on_local_copy)(item);
-                                }
-                            }
+                            let _ = process_local_clipboard_text(
+                                &ctx.state,
+                                ctx.refresh_sensitive.as_deref(),
+                                &ctx.device_id_hex,
+                                &ctx.device_name,
+                                seq,
+                                text,
+                                &ctx.on_local_copy,
+                            );
                         }
                     }
                 }
@@ -402,11 +501,22 @@ pub(crate) struct ClipboardWatcherHandle {
 }
 
 impl ClipboardWatcherHandle {
+    #[allow(dead_code)]
     pub(crate) fn start(
         state: Arc<ClipboardSyncState>,
         device_id_hex: String,
         device_name: String,
         on_local_copy: LocalClipboardCallback,
+    ) -> io::Result<Self> {
+        Self::start_with_sensitive_refresh(state, device_id_hex, device_name, on_local_copy, None)
+    }
+
+    pub(crate) fn start_with_sensitive_refresh(
+        state: Arc<ClipboardSyncState>,
+        device_id_hex: String,
+        device_name: String,
+        on_local_copy: LocalClipboardCallback,
+        refresh_sensitive: Option<SensitiveRefreshHook>,
     ) -> io::Result<Self> {
         let hwnd_slot = Arc::new(AtomicIsize::new(0));
         let hwnd_bg = Arc::clone(&hwnd_slot);
@@ -437,6 +547,7 @@ impl ClipboardWatcherHandle {
                     device_name,
                     formats: WatcherFormats::register(),
                     on_local_copy,
+                    refresh_sensitive,
                 });
                 let ctx_ptr = Box::into_raw(ctx);
                 let hwnd = match unsafe {
@@ -621,7 +732,7 @@ mod tests {
         )
         .unwrap();
         let hash = item.sha384_hex.clone();
-        state.record_local_item(item);
+        assert!(state.record_local_item(item));
         assert!(state.matches_recent_hash(&hash));
         assert!(state.latest_within_ttl("other-hash").is_some());
         assert!(state.latest_within_ttl(&hash).is_none());

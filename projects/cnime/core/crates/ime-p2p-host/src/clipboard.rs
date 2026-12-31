@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ime_p2p_quic::{ClipboardSyncItemV1, MAX_CLIPBOARD_TEXT_BYTES};
+use ime_p2p_quic::{ClipboardSyncItemV1, ImeClipboardTombstoneGuard, MAX_CLIPBOARD_TEXT_BYTES};
 
 pub const CLIPBOARD_RECENT_TTL: Duration = Duration::from_secs(5 * 60);
 pub const CLIPBOARD_ANTI_LOOP_WINDOW: Duration = Duration::from_secs(10);
@@ -17,9 +17,12 @@ struct LastRemoteWrite {
     written_at: Instant,
 }
 
-/// Shared pure-Rust state for E2E encrypted clipboard synchronization, TTL expiry, and echo suppression.
+/// Shared pure-Rust state for E2E encrypted clipboard synchronization, TTL expiry, echo suppression,
+/// and SAFE-001 sensitive-field CRLF-normalized clipboard tombstoning (`190 §5.1`, `§9.1`).
 pub struct ClipboardSyncState {
     enabled: AtomicBool,
+    sensitive_active: AtomicBool,
+    tombstone_guard: Mutex<ImeClipboardTombstoneGuard>,
     recent: Mutex<Option<(Instant, ClipboardSyncItemV1)>>,
     last_remote: Mutex<VecDeque<LastRemoteWrite>>,
 }
@@ -34,6 +37,8 @@ impl ClipboardSyncState {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
+            sensitive_active: AtomicBool::new(false),
+            tombstone_guard: Mutex::new(ImeClipboardTombstoneGuard::new()),
             recent: Mutex::new(None),
             last_remote: Mutex::new(VecDeque::with_capacity(8)),
         }
@@ -50,6 +55,49 @@ impl ClipboardSyncState {
         }
     }
 
+    pub fn set_sensitive_field_active(&self, active: bool) {
+        let mut guard = self
+            .tombstone_guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.set_sensitive_active(active);
+        self.sensitive_active.store(active, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_sensitive_field_active(&self) -> bool {
+        self.sensitive_active.load(Ordering::Acquire)
+    }
+
+    /// Unconditionally tombstones `utf8_bytes` (raw + CRLF-normalized SHA-384) regardless of
+    /// whether `sensitive_active` has already flipped back to `false` (`190 §5.1(2)`).
+    pub fn tombstone_sensitive_bytes(&self, utf8_bytes: &[u8]) {
+        if utf8_bytes.is_empty() {
+            return;
+        }
+        let is_tombstoned = {
+            let mut guard = self
+                .tombstone_guard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.tombstone_sensitive_bytes(utf8_bytes);
+            true
+        };
+        if is_tombstoned {
+            let guard = self
+                .tombstone_guard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut slot = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, ref mut item)) = *slot
+                && guard.is_tombstoned(item.text.as_bytes())
+            {
+                item.zeroize_text();
+                *slot = None;
+            }
+        }
+    }
+
     pub fn clear_recent_zeroized(&self) {
         let mut slot = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, ref mut item)) = *slot {
@@ -58,16 +106,37 @@ impl ClipboardSyncState {
         *slot = None;
     }
 
-    pub fn record_local_item(&self, mut item: ClipboardSyncItemV1) {
+    /// Records a local clipboard item if sync is enabled and the item is NOT suppressed by
+    /// active sensitive mode or a CRLF-normalized tombstone (`190 §5.1(2)`, `§9.1`).
+    /// Returns `true` iff recorded and permitted for peer broadcast.
+    #[must_use]
+    pub fn record_local_item(&self, mut item: ClipboardSyncItemV1) -> bool {
         if !self.is_enabled() {
             item.zeroize_text();
-            return;
+            return false;
+        }
+        let allowed = {
+            let mut guard = self
+                .tombstone_guard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.is_sensitive_field_active() {
+                guard.tombstone_sensitive_bytes(item.text.as_bytes());
+                false
+            } else {
+                guard.should_sync_clipboard_bytes(item.text.as_bytes())
+            }
+        };
+        if !allowed {
+            item.zeroize_text();
+            return false;
         }
         let mut slot = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, ref mut old)) = *slot {
             old.zeroize_text();
         }
         *slot = Some((Instant::now(), item));
+        true
     }
 
     pub fn is_recent_duplicate(&self, sha384_hex: &str) -> bool {
@@ -87,10 +156,16 @@ impl ClipboardSyncState {
         self.is_recent_duplicate(sha384_hex)
     }
 
+    /// Non-mutating pull query: during sensitive input returns `None` immediately WITHOUT touching
+    /// `tombstone_guard` (preventing pre-password clipboard items from being falsely tombstoned).
     pub fn latest_within_ttl(&self, last_seen_sha384_hex: &str) -> Option<ClipboardSyncItemV1> {
-        if !self.is_enabled() {
+        if !self.is_enabled() || self.is_sensitive_field_active() {
             return None;
         }
+        let guard = self
+            .tombstone_guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut slot = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
         let expired = slot
             .as_ref()
@@ -103,6 +178,9 @@ impl ClipboardSyncState {
             return None;
         }
         let (_, item) = slot.as_ref()?;
+        if guard.is_tombstoned(item.text.as_bytes()) {
+            return None;
+        }
         if !last_seen_sha384_hex.trim().is_empty()
             && item
                 .sha384_hex
@@ -183,6 +261,9 @@ impl ClipboardPlatformAdapter for NoopClipboardAdapter {
                 "clipboard sync disabled",
             ));
         }
+        if state.is_sensitive_field_active() {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "busy_retry_later"));
+        }
         if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -227,6 +308,9 @@ impl ClipboardPlatformAdapter for CallbackClipboardAdapter {
                 io::ErrorKind::PermissionDenied,
                 "clipboard sync disabled",
             ));
+        }
+        if state.is_sensitive_field_active() {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "busy_retry_later"));
         }
         if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return Err(io::Error::new(

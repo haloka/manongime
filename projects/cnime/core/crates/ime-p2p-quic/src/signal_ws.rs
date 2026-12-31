@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hub::{PunchSignal, RelayInviteSignal};
 use crate::passport::{NatType, SignedEnvelope};
+use crate::protocol::RelayTransportKind;
 use crate::relay_ws::{
     CLOSE_FLUSH_TIMEOUT, FrameDecoder, MAX_SIGNAL_SERVER_TEXT_BYTES, OP_CLOSE, OP_PING, OP_PONG,
     OP_TEXT, RelayError, RelayStream, WsFrame, connect_ws_stream, encode_client_frame,
@@ -103,6 +104,10 @@ struct RawSignalFrame {
     #[serde(default)]
     sent_at: String,
     #[serde(default)]
+    protocol_version: u16,
+    #[serde(default)]
+    transport: RelayTransportKind,
+    #[serde(default)]
     session_id: String,
     #[serde(default)]
     relay_id: String,
@@ -110,6 +115,28 @@ struct RawSignalFrame {
     ws_path: String,
     #[serde(default)]
     expires_in_s: u64,
+    #[serde(default)]
+    udp_addr: String,
+    #[serde(default)]
+    udp_session_token_b64: String,
+    #[serde(default)]
+    udp_binding_key_b64: String,
+    #[serde(default)]
+    udp_max_payload_bytes: usize,
+    #[serde(default)]
+    udp_idle_timeout_s: u64,
+    #[serde(default)]
+    tier: Option<String>,
+    #[serde(default)]
+    server_unix_ms: Option<u64>,
+    #[serde(default)]
+    hard_expire_unix_ms: Option<u64>,
+    #[serde(default)]
+    hard_expire_in_ms: Option<u64>,
+    #[serde(default)]
+    udp_v3_obf_key_b64: String,
+    #[serde(default)]
+    legs: Option<Vec<sdr_wire::PathLegDescriptor>>,
     #[serde(default)]
     proof: Option<SignedEnvelope>,
 }
@@ -132,12 +159,25 @@ fn decode_signal_text(payload: &[u8]) -> Result<SignalServerEvent, RelayError> {
             sent_at: raw.sent_at,
         })),
         "relay_invite" => Ok(SignalServerEvent::RelayInvite(RelayInviteSignal {
+            protocol_version: raw.protocol_version,
+            transport: raw.transport,
             session_id: raw.session_id,
             from_device_id: raw.from_device_id,
             relay_id: raw.relay_id,
             ws_path: raw.ws_path,
             expires_in_s: raw.expires_in_s,
             sent_at: raw.sent_at,
+            udp_addr: raw.udp_addr,
+            udp_session_token_b64: raw.udp_session_token_b64,
+            udp_binding_key_b64: raw.udp_binding_key_b64,
+            udp_max_payload_bytes: raw.udp_max_payload_bytes,
+            udp_idle_timeout_s: raw.udp_idle_timeout_s,
+            tier: raw.tier,
+            server_unix_ms: raw.server_unix_ms,
+            hard_expire_unix_ms: raw.hard_expire_unix_ms,
+            hard_expire_in_ms: raw.hard_expire_in_ms,
+            udp_v3_obf_key_b64: raw.udp_v3_obf_key_b64,
+            legs: raw.legs,
         })),
         "peer_revoked" => {
             let proof = raw.proof.ok_or_else(|| {
@@ -320,7 +360,7 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
 
-    const TEST_PASSPORT: &str = "v1.rk2026.eyJ2IjoxLCJraWQiOiJyazIwMjYiLCJleHAiOjE5OTk5OTk5OTl9.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const TEST_PASSPORT: &str = "v2.rk2026.eyJ2IjoyLCJwdiI6Miwia2lkIjoicmsyMDI2IiwicGsiOiJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBIiwidWUiOjEsImV4cCI6MTk5OTk5OTk5OX0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     fn server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -380,7 +420,8 @@ mod tests {
         let rev_env = sign_envelope(
             DOMAIN_REVOCATION_PROOF,
             &RevocationProofWire {
-                v: 1,
+                v: 2,
+                pv: crate::protocol::CNIME_NET_PROTOCOL_VERSION,
                 kind: "device_revoke".to_owned(),
                 uid: format_uuid(&uid),
                 did: format_uuid(&revoked_did),
@@ -405,6 +446,7 @@ mod tests {
             let (mut s, _) = listener.accept().await.unwrap();
             let req = read_http_req(&mut s).await;
             assert!(req.starts_with("GET /api/v1/ime/signal HTTP/1.1\r\n"));
+            assert!(req.contains("X-CNIME-Proto: 2\r\n"));
             assert!(req.contains(&format!("Authorization: Bearer {TEST_PASSPORT}")));
             assert!(!req.to_ascii_lowercase().contains("\r\norigin:"));
             let ws_key = req
@@ -446,7 +488,7 @@ mod tests {
             .unwrap();
             s.write_all(&server_frame(
                 OP_TEXT,
-                br#"{"type":"relay_invite","session_id":"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_","from_device_id":"33333333-3333-3333-3333-333333333333","relay_id":"jp-osaka-1","ws_path":"/api/v1/ime/relay?session=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_","expires_in_s":10,"sent_at":"2026-12-28T00:00:02Z"}"#,
+                br#"{"type":"relay_invite","protocol_version":2,"transport":"wss","session_id":"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_","from_device_id":"33333333-3333-3333-3333-333333333333","relay_id":"jp-osaka-1","ws_path":"/api/v1/ime/relay?session=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_","expires_in_s":10,"sent_at":"2026-12-28T00:00:02Z"}"#,
             ))
             .await
             .unwrap();

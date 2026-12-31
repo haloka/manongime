@@ -110,6 +110,221 @@ class ClipboardPrivacyGuardTest {
     }
 
     @Test
+    fun clipDescriptionRejectsZeroOrNegativeTimestampWithoutPollutingTombstoneRing() {
+        val baseUnix = 1_750_000_000_000L
+        val guard = InputPrivacyGuard(guardCreatedUnixMs = baseUnix)
+        guard.onInputStarted(editor(InputType.TYPE_CLASS_TEXT), nowElapsedMs = 1_000L, nowUnixMs = baseUnix + 1_000L)
+
+        // Record a real sensitive timestamp tombstone first.
+        val sensitiveTs = baseUnix + 1_500L
+        assertFalse(
+            guard.canObserveClipDescription(
+                nowElapsedMs = 1_500L,
+                nowUnixMs = baseUnix + 1_500L,
+                clipTimestampUnixMs = sensitiveTs,
+                isClipSensitive = true,
+            ),
+        )
+
+        // Repeatedly reject 0L / negative timestamps (both sensitive and non-sensitive);
+        // they must fail closed AND never evict real tombstones from the 64-slot ring.
+        for (i in 0 until InputPrivacyGuard.MAX_BLOCKED_CLIP_TIMESTAMPS + 32) {
+            assertFalse(
+                guard.canObserveClipDescription(
+                    nowElapsedMs = 2_000L + i,
+                    nowUnixMs = baseUnix + 2_000L + i,
+                    clipTimestampUnixMs = if (i % 2 == 0) 0L else -5L,
+                    isClipSensitive = (i % 3 == 0),
+                ),
+            )
+        }
+
+        // The earlier sensitive tombstone is still intact and blocked.
+        assertFalse(
+            guard.canObserveClipDescription(
+                nowElapsedMs = 10_000L,
+                nowUnixMs = baseUnix + 10_000L,
+                clipTimestampUnixMs = sensitiveTs,
+                isClipSensitive = false,
+            ),
+        )
+
+        // Subsequent valid non-sensitive clip still passes cleanly.
+        assertTrue(
+            guard.canObserveClipDescription(
+                nowElapsedMs = 10_500L,
+                nowUnixMs = baseUnix + 10_500L,
+                clipTimestampUnixMs = baseUnix + 10_500L,
+                isClipSensitive = false,
+            ),
+        )
+    }
+
+    @Test
+    fun clipDescriptionRejectsPreGuardClipCreatedBeforeLeadWindow() {
+        val createdUnix = 1_750_000_000_000L
+        val guard = InputPrivacyGuard(guardCreatedUnixMs = createdUnix)
+        guard.onInputStarted(editor(InputType.TYPE_CLASS_TEXT), nowElapsedMs = 1_000L, nowUnixMs = createdUnix + 1_000L)
+
+        // Clip created strictly before guardCreatedUnixMs - 250ms (e.g. before IME process restart) is rejected.
+        assertFalse(
+            guard.canObserveClipDescription(
+                nowElapsedMs = 2_000L,
+                nowUnixMs = createdUnix + 2_000L,
+                clipTimestampUnixMs = createdUnix - InputPrivacyGuard.SENSITIVE_WINDOW_LEAD_MS - 1L,
+                isClipSensitive = false,
+            ),
+        )
+
+        // Clip at exact lead boundary guardCreatedUnixMs - 250ms is accepted in a confirmed normal editor.
+        assertTrue(
+            guard.canObserveClipDescription(
+                nowElapsedMs = 2_000L,
+                nowUnixMs = createdUnix + 2_000L,
+                clipTimestampUnixMs = createdUnix - InputPrivacyGuard.SENSITIVE_WINDOW_LEAD_MS,
+                isClipSensitive = false,
+            ),
+        )
+    }
+
+    @Test
+    fun clipDescriptionBlocksDelayedSensitiveWindowClipArrivingAfterCooldown() {
+        val baseUnix = 1_750_000_000_000L
+        val guard = InputPrivacyGuard(guardCreatedUnixMs = baseUnix)
+        val passwordEditor = editor(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val normalEditor = editor(InputType.TYPE_CLASS_TEXT)
+
+        // Enter password box at T+10s, leave to normal editor at T+20s.
+        val enterUnix = baseUnix + 10_000L
+        val exitUnix = baseUnix + 20_000L
+        guard.onInputStarted(passwordEditor, nowElapsedMs = 10_000L, nowUnixMs = enterUnix)
+        guard.onInputStarted(normalEditor, nowElapsedMs = 20_000L, nowUnixMs = exitUnix)
+
+        // Delayed callback arrives > 2,000ms after exiting password box (monotonic cooldown elapsed!).
+        val lateElapsed = 25_000L
+        val lateUnix = baseUnix + 25_000L
+
+        // Clip timestamp inside [enterUnixMs - 250ms, exitUnixMs + 1500ms] MUST be blocked
+        // even when EXTRA_IS_SENSITIVE is false and cooldown has long elapsed.
+        assertFalse(
+            guard.canObserveClipDescription(
+                nowElapsedMs = lateElapsed,
+                nowUnixMs = lateUnix,
+                clipTimestampUnixMs = enterUnix - InputPrivacyGuard.SENSITIVE_WINDOW_LEAD_MS,
+                isClipSensitive = false,
+            ),
+        )
+        assertFalse(
+            guard.canObserveClipDescription(
+                nowElapsedMs = lateElapsed,
+                nowUnixMs = lateUnix,
+                clipTimestampUnixMs = enterUnix + 4_000L,
+                isClipSensitive = false,
+            ),
+        )
+        assertFalse(
+            guard.canObserveClipDescription(
+                nowElapsedMs = lateElapsed,
+                nowUnixMs = lateUnix,
+                clipTimestampUnixMs = exitUnix + InputPrivacyGuard.SENSITIVE_EXIT_COOLDOWN_MS,
+                isClipSensitive = false,
+            ),
+        )
+
+        // A normal clip copied strictly AFTER the sensitive window & cooldown passes cleanly.
+        assertTrue(
+            guard.canObserveClipDescription(
+                nowElapsedMs = lateElapsed,
+                nowUnixMs = lateUnix,
+                clipTimestampUnixMs = exitUnix + InputPrivacyGuard.SENSITIVE_EXIT_COOLDOWN_MS + 1L,
+                isClipSensitive = false,
+            ),
+        )
+    }
+
+    @Test
+    fun clipDescriptionTombstonesExtraIsSensitiveAndStaysBlockedAfterExit() {
+        val baseUnix = 1_750_000_000_000L
+        val guard = InputPrivacyGuard(guardCreatedUnixMs = baseUnix)
+        val normalEditor = editor(InputType.TYPE_CLASS_TEXT)
+        guard.onInputStarted(normalEditor, nowElapsedMs = 1_000L, nowUnixMs = baseUnix + 1_000L)
+
+        // Clip marked EXTRA_IS_SENSITIVE == true (e.g., from a password manager overlay) is rejected and tombstoned.
+        val secretClipTs = baseUnix + 3_000L
+        assertFalse(
+            guard.canObserveClipDescription(
+                nowElapsedMs = 3_000L,
+                nowUnixMs = baseUnix + 3_000L,
+                clipTimestampUnixMs = secretClipTs,
+                isClipSensitive = true,
+            ),
+        )
+
+        // Later re-check (e.g., delayed executor or re-delivered callback without EXTRA_IS_SENSITIVE) stays blocked.
+        assertFalse(
+            guard.canObserveClipDescription(
+                nowElapsedMs = 8_000L,
+                nowUnixMs = baseUnix + 8_000L,
+                clipTimestampUnixMs = secretClipTs,
+                isClipSensitive = false,
+            ),
+        )
+
+        // A distinct normal clip copied later passes cleanly.
+        assertTrue(
+            guard.canObserveClipDescription(
+                nowElapsedMs = 8_500L,
+                nowUnixMs = baseUnix + 8_500L,
+                clipTimestampUnixMs = baseUnix + 8_500L,
+                isClipSensitive = false,
+            ),
+        )
+    }
+
+    @Test
+    fun clipDescriptionEnforcesMonotonicCooldownAgainstWallClockRollback() {
+        val baseUnix = 1_750_000_000_000L
+        val guard = InputPrivacyGuard(guardCreatedUnixMs = baseUnix)
+        val passwordEditor = editor(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val normalEditor = editor(InputType.TYPE_CLASS_TEXT)
+
+        guard.onInputStarted(passwordEditor, nowElapsedMs = 10_000L, nowUnixMs = baseUnix + 10_000L)
+        guard.onInputStarted(normalEditor, nowElapsedMs = 20_000L, nowUnixMs = baseUnix + 20_000L)
+
+        // Even if system wall clock jumps forward past exitUnix + 1500ms while monotonic elapsed
+        // is still inside the 1500ms cooldown, monotonic cooldown MUST reject and tombstone the clip.
+        val jumpedClipTs = baseUnix + 30_000L
+        assertFalse(
+            guard.canObserveClipDescription(
+                nowElapsedMs = 21_499L,
+                nowUnixMs = jumpedClipTs,
+                clipTimestampUnixMs = jumpedClipTs,
+                isClipSensitive = false,
+            ),
+        )
+
+        // Because jumpedClipTs was tombstoned during cooldown, it stays blocked even after cooldown elapses.
+        assertFalse(
+            guard.canObserveClipDescription(
+                nowElapsedMs = 25_000L,
+                nowUnixMs = baseUnix + 35_000L,
+                clipTimestampUnixMs = jumpedClipTs,
+                isClipSensitive = false,
+            ),
+        )
+
+        // Fresh normal clip after monotonic cooldown elapses passes cleanly.
+        assertTrue(
+            guard.canObserveClipDescription(
+                nowElapsedMs = 25_000L,
+                nowUnixMs = baseUnix + 35_000L,
+                clipTimestampUnixMs = baseUnix + 35_000L,
+                isClipSensitive = false,
+            ),
+        )
+    }
+
+    @Test
     fun clampRemoteTimestampPreventsFutureTtlBypassAndUlongOverflow() {
         val nowMs = 1_750_000_000_000L
         // Past timestamp is preserved so 24h expiry continues to work normally.

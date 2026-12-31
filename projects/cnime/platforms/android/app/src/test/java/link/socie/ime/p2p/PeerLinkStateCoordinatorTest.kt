@@ -263,4 +263,32 @@ class PeerLinkStateCoordinatorTest {
         assertEquals(PeerLinkStateCoordinator.Phase.WAITING_RETRY, coord.phase)
         assertFalse(coord.hasPendingRetry)
     }
+
+    @Test
+    fun terminalProtocolMismatchSuppressesAutoRetryUntilManualTap() {
+        val scheduler = FakeScheduler()
+        val hooks = FakeHooks()
+        val coord = PeerLinkStateCoordinator(scheduler, hooks) { scheduler.nowMs }
+
+        coord.onKeyboardShown()
+        val seq1 = hooks.dispatched[0].first
+
+        // Protocol mismatch (426 / 4004) or quota fuse (4008 / 4009) stops pointless auto-retries.
+        coord.onWakeupFinished(
+            seq = seq1,
+            connected = false,
+            rustCooldownMs = 60_000L,
+            suppressAutoRetry = true,
+        )
+        assertEquals(PeerLinkStateCoordinator.Phase.WAITING_RETRY, coord.phase)
+        assertFalse(coord.hasPendingRetry)
+        assertEquals(0L, coord.nextRetryDelayMs)
+        scheduler.advanceBy(120_000L)
+        assertEquals(1, hooks.dispatched.size)
+
+        // Manual user tap after upgrading can still explicitly trigger a forced probe.
+        assertEquals(PeerLinkStateCoordinator.TapOutcome.TRIGGERED_RECONNECT, coord.onUserTapStatusChip())
+        assertEquals(2, hooks.dispatched.size)
+        assertTrue(hooks.dispatched[1].second)
+    }
 }

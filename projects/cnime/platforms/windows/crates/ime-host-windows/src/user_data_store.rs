@@ -4,7 +4,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use ime_p2p_host::{CrdtSyncV3Request, CrdtSyncV3Response};
 use ime_user_data::{LearningOutcome, TermInput, UserData};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
@@ -79,6 +81,69 @@ impl Drop for WriterLockHandle {
     }
 }
 
+/// Serialized, deadlock-free bridge that routes Wave 3 CRDT v3 sync requests onto
+/// `PersonalizationState`'s single-threaded `UserDataStore` writer without lock inversion.
+#[derive(Default)]
+pub struct CrdtV3SyncBridge {
+    call_lock: Mutex<()>,
+    slot: Mutex<CrdtV3SlotState>,
+}
+
+#[derive(Default)]
+struct CrdtV3SlotState {
+    pending_req: Option<CrdtSyncV3Request>,
+    last_resp: Option<io::Result<CrdtSyncV3Response>>,
+}
+
+impl CrdtV3SyncBridge {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn execute(
+        &self,
+        personalization: &ime_desktop_engine::PersonalizationState,
+        req: CrdtSyncV3Request,
+    ) -> io::Result<CrdtSyncV3Response> {
+        let _call_guard = self.call_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.pending_req = Some(req);
+            slot.last_resp = None;
+        }
+        struct ClearSlotGuard<'a>(&'a Mutex<CrdtV3SlotState>);
+        impl Drop for ClearSlotGuard<'_> {
+            fn drop(&mut self) {
+                let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                slot.pending_req = None;
+            }
+        }
+        let _clear = ClearSlotGuard(&self.slot);
+        let _ = personalization.sync_crdt_chunks(&[], 0)?;
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.pending_req = None;
+        slot.last_resp
+            .take()
+            .unwrap_or_else(|| Err(io::Error::other("CRDT v3 sync bridge did not produce a response")))
+    }
+
+    fn take_pending_req(&self) -> Option<CrdtSyncV3Request> {
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_req
+            .take()
+    }
+
+    fn store_response(&self, resp: io::Result<CrdtSyncV3Response>) {
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_resp = Some(resp);
+    }
+}
+
 /// The model host is the sole writer for a per-user encrypted snapshot.
 ///
 /// Mutations use copy-on-write and are published through an atomic file
@@ -97,10 +162,25 @@ pub struct UserDataStore {
     /// Learning changed the data since the last write.
     dirty: bool,
     key: SnapshotKey,
+    crdt_v3_bridge: Option<Arc<CrdtV3SyncBridge>>,
 }
 
 impl UserDataStore {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_inner(path, None)
+    }
+
+    pub fn open_with_crdt_v3_bridge(
+        path: impl AsRef<Path>,
+        bridge: Arc<CrdtV3SyncBridge>,
+    ) -> io::Result<Self> {
+        Self::open_inner(path, Some(bridge))
+    }
+
+    fn open_inner(
+        path: impl AsRef<Path>,
+        crdt_v3_bridge: Option<Arc<CrdtV3SyncBridge>>,
+    ) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let parent = path
             .parent()
@@ -115,6 +195,7 @@ impl UserDataStore {
             recovered_corruption,
             dirty: false,
             key,
+            crdt_v3_bridge,
         })
     }
 
@@ -279,13 +360,45 @@ impl UserDataStore {
         }
     }
 
-    /// Merges remote CRDT sync chunks into live memory (marking dirty for periodic flush without
-    /// blocking decoding) and exports local chunks changed since `since_bucket`.
+    /// Executes a Wave 3 CRDT v3 causal sync round with atomic persistence BEFORE export/ACK
+    /// and full rollback on disk persistence failure.
+    pub fn sync_crdt_v3(&mut self, req: &CrdtSyncV3Request) -> io::Result<CrdtSyncV3Response> {
+        let mut candidate = self.data.clone();
+        let mut persisted_any = false;
+        let resp = ime_p2p_host::execute_crdt_sync_v3_on_userdata(
+            &mut candidate,
+            |data| {
+                persist(&self.path, data, &self.key)?;
+                persisted_any = true;
+                Ok(())
+            },
+            req,
+        )?;
+        self.data = candidate;
+        if persisted_any {
+            self.dirty = false;
+        }
+        Ok(resp)
+    }
+
+    /// Merges remote CRDT sync chunks into live memory; when a `CrdtV3SyncBridge` request is
+    /// pending, executes the causal v3 sync round with durable persistence before export/ACK.
     pub fn sync_crdt_chunks(
         &mut self,
         incoming_chunks: &[Vec<u8>],
         since_bucket: u32,
     ) -> io::Result<(bool, Vec<Vec<u8>>)> {
+        if let Some(bridge) = self.crdt_v3_bridge.clone()
+            && let Some(req) = bridge.take_pending_req()
+        {
+            let res = self.sync_crdt_v3(&req);
+            let changed = matches!(
+                &res,
+                Ok(CrdtSyncV3Response::Ok { changed: true, .. })
+            );
+            bridge.store_response(res);
+            return Ok((changed, Vec::new()));
+        }
         let changed = if incoming_chunks.is_empty() {
             false
         } else {
@@ -300,7 +413,8 @@ impl UserDataStore {
     }
 
     /// Replaces the local `UserData` snapshot (preserving this device's non-zero CRDT node ID and
-    /// learning switch) and writes the result atomically to disk.
+    /// learning switch), rotates `store_id` so peer causal watermarks force a safe full resync,
+    /// and writes the result atomically to disk.
     pub fn replace_snapshot(&mut self, mut restored: UserData) -> io::Result<()> {
         let local_node = self.data.node_id();
         let learning_enabled = self.data.learning_enabled();
@@ -309,6 +423,7 @@ impl UserDataStore {
                 restored.set_node_id(local_node);
             }
             restored.set_learning_enabled(learning_enabled);
+            restored.rotate_store_id();
             *data = restored;
             Ok(())
         })
@@ -322,10 +437,11 @@ impl UserDataStore {
     /// Writes the learning changed since the last write, if any. On failure the changes stay in
     /// memory (still used for ranking) and the next flush or edit writes them.
     pub fn flush(&mut self) -> io::Result<()> {
-        if !self.dirty {
+        if !self.dirty && !self.data.needs_snapshot_persist() {
             return Ok(());
         }
         persist(&self.path, &self.data, &self.key)?;
+        self.data.mark_persisted();
         self.dirty = false;
         Ok(())
     }
@@ -345,6 +461,7 @@ impl UserDataStore {
         let result = mutation(&mut candidate)?;
         // The snapshot also carries any learning not yet written.
         persist(&self.path, &candidate, &self.key)?;
+        candidate.mark_persisted();
         self.data = candidate;
         self.dirty = false;
         Ok(result)
@@ -497,15 +614,27 @@ fn load_with_recovery(path: &Path) -> io::Result<(UserData, SnapshotKey, bool)> 
         return Ok((UserData::default(), SnapshotKey::generate()?, false));
     }
     match load(path) {
-        Ok((data, key)) => Ok((data, key, false)),
+        Ok((mut data, key)) => {
+            // Legacy v1..v4 snapshots receive a fresh random v5 `store_id` in memory on decode;
+            // persist the upgraded v5 snapshot immediately so restarts keep a stable `store_id`.
+            if data.needs_snapshot_persist() {
+                persist(path, &data, &key)?;
+                data.mark_persisted();
+            }
+            Ok((data, key, false))
+        }
         Err(primary_error) => {
             let backup = backup_path(path);
             let recovered = backup.exists().then(|| load(&backup)).transpose();
             let quarantine = quarantine_path(path);
             fs::rename(path, &quarantine)?;
             match recovered {
-                Ok(Some((data, key))) => {
-                    restore_backup(&backup, path)?;
+                Ok(Some((mut data, key))) => {
+                    // Rotating `store_id` on backup recovery prevents peer causal watermarks
+                    // from skipping mutations that were lost in the corrupted primary snapshot.
+                    data.rotate_store_id();
+                    persist(path, &data, &key)?;
+                    data.mark_persisted();
                     Ok((data, key, true))
                 }
                 Ok(None) | Err(_) => {
@@ -583,17 +712,6 @@ fn persist(path: &Path, data: &UserData, key: &SnapshotKey) -> io::Result<()> {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
-    sync_parent(path)
-}
-
-fn restore_backup(backup: &Path, path: &Path) -> io::Result<()> {
-    let temporary = temporary_path(path, "recover");
-    fs::copy(backup, &temporary)?;
-    OpenOptions::new()
-        .write(true)
-        .open(&temporary)?
-        .sync_all()?;
-    fs::rename(&temporary, path)?;
     sync_parent(path)
 }
 
@@ -1114,5 +1232,225 @@ mod tests {
         );
         drop(reopened);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replace_snapshot_and_corruption_backup_recovery_rotate_store_id() {
+        let directory = test_directory("rotate-store-id");
+        let path = directory.join("user-data.dpapi");
+        let mut store = UserDataStore::open(&path).unwrap();
+        let initial_store_id = store.data().store_id();
+        store
+            .add_explicit(TermInput::new("原始词条", "yuan shi ci tiao"))
+            .unwrap();
+        assert_eq!(
+            store.data().persisted_mutation_seq(),
+            store.data().next_mutation_seq()
+        );
+
+        // 1. Replacing with a backup snapshot MUST rotate `store_id` away from both the current
+        //    live store_id and the restored backup's embedded store_id.
+        let mut backup_snapshot = UserData::default();
+        let backup_orig_id = backup_snapshot.store_id();
+        backup_snapshot
+            .add_explicit(TermInput::new("恢复词条", "hui fu ci tiao"))
+            .unwrap();
+        store.replace_snapshot(backup_snapshot).unwrap();
+        let after_replace_id = store.data().store_id();
+        assert_ne!(after_replace_id, initial_store_id);
+        assert_ne!(after_replace_id, backup_orig_id);
+        assert_eq!(
+            store.data().persisted_mutation_seq(),
+            store.data().next_mutation_seq()
+        );
+        assert!(store.data().next_mutation_seq() > 0);
+
+        // Perform a second write so `.dpapi.bak` holds `after_replace_id`.
+        store
+            .add_explicit(TermInput::new("后续词条", "hou xu ci tiao"))
+            .unwrap();
+        drop(store);
+
+        // 2. Corrupt primary -> backup recovery MUST also rotate `store_id` so peer watermarks
+        //    force a clean full sync rather than missing lost mutations.
+        fs::write(&path, b"corrupted-primary-bytes").unwrap();
+        let recovered = UserDataStore::open(&path).unwrap();
+        assert!(recovered.recovered_corruption());
+        assert_ne!(recovered.data().store_id(), after_replace_id);
+        assert_eq!(
+            recovered.data().persisted_mutation_seq(),
+            recovered.data().next_mutation_seq()
+        );
+        assert_eq!(
+            recovered.data().query("hui fu ci tiao", 4, false).unwrap().len(),
+            1
+        );
+        drop(recovered);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn sync_crdt_v3_persists_unflushed_learning_before_export_and_survives_reopen() {
+        let directory = test_directory("crdt-v3-persist");
+        let path = directory.join("user-data.dpapi");
+        let mut store = UserDataStore::open(&path).unwrap();
+        store.set_node_id(ime_user_data::derive_node_id(b"win-pc-v3"));
+        let tid = store
+            .add_explicit(TermInput::new("桌面词条", "zhuo mian ci tiao"))
+            .unwrap();
+        // Record in-memory learning without calling `flush()`.
+        store.record_term_selection(tid, 300).unwrap();
+        assert!(store.has_unwritten_learning());
+        assert!(store.data().persisted_mutation_seq() < store.data().next_mutation_seq());
+
+        // Prepare one remote CNIMEUDZ chunk from a synthetic phone replica.
+        let mut phone = UserData::default();
+        phone.set_node_id(ime_user_data::derive_node_id(b"phone-v3"));
+        phone
+            .add_explicit(TermInput::new("手机词条", "shou ji ci tiao"))
+            .unwrap();
+        phone.mark_persisted();
+        let phone_batch = phone
+            .export_sync_chunks_v2(0, None, None, None, 64 * 1024)
+            .unwrap();
+
+        let resp = store
+            .sync_crdt_v3(&CrdtSyncV3Request {
+                incoming_chunks_v2: phone_batch.chunks,
+                peer_since_seq: 0,
+                expected_store_id_hex: None,
+                expected_clear_epoch: None,
+                expected_clear_all_epoch: None,
+            })
+            .unwrap();
+
+        let CrdtSyncV3Response::Ok {
+            changed,
+            outgoing_chunks_v2,
+            batch_max_seq,
+            has_more,
+            ..
+        } = resp
+        else {
+            panic!("expected CrdtSyncV3Response::Ok");
+        };
+        assert!(changed);
+        assert!(!has_more);
+        assert!(!store.has_unwritten_learning());
+        assert_eq!(store.data().persisted_mutation_seq(), store.data().next_mutation_seq());
+        assert_eq!(batch_max_seq, store.data().persisted_mutation_seq());
+        assert!(phone.apply_sync_chunks_v2(&outgoing_chunks_v2).unwrap());
+        assert_eq!(
+            phone.query("zhuo mian ci tiao", 4, false).unwrap()[0]
+                .entry
+                .selection_count,
+            1
+        );
+
+        // Reopen from disk without calling `flush()` explicitly: merged phone term + local learning
+        // MUST already be durably persisted before `sync_crdt_v3` returned.
+        drop(store);
+        let reopened = UserDataStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.data().query("shou ji ci tiao", 4, false).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            reopened.data().query("zhuo mian ci tiao", 4, false).unwrap()[0]
+                .entry
+                .selection_count,
+            1
+        );
+        drop(reopened);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn test_crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn encode_synthetic_v4_snapshot(ud: &UserData) -> Vec<u8> {
+        let v5 = ud.encode_snapshot().unwrap();
+        let mut val: serde_json::Value = serde_json::from_slice(&v5[16..]).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.insert("schema_version".to_owned(), serde_json::json!(4));
+        for v5_key in [
+            "store_id",
+            "next_mutation_seq",
+            "tombstone_seqs",
+            "source_revocation_seqs",
+            "term_seqs",
+            "learned_candidate_seqs",
+            "contextual_entry_seqs",
+            "new_term_evidence_seqs",
+            "next_word_pair_seqs",
+        ] {
+            obj.remove(v5_key);
+        }
+        let payload = serde_json::to_vec(&val).unwrap();
+        let mut raw = Vec::with_capacity(16 + payload.len());
+        raw.extend_from_slice(&v5[..8]);
+        raw.extend_from_slice(&4_u32.to_le_bytes());
+        raw.extend_from_slice(&test_crc32_ieee(&payload).to_le_bytes());
+        raw.extend_from_slice(&payload);
+        raw
+    }
+
+    #[test]
+    fn v4_to_v5_upgrade_persists_immediately_and_keeps_store_id_stable_across_restarts() {
+        for (case_name, with_term) in [("nonempty", true), ("empty", false)] {
+            let directory = test_directory(&format!("v4-upgrade-{case_name}"));
+            fs::create_dir_all(&directory).unwrap();
+            let path = directory.join("user-data.dpapi");
+
+            let mut seed = UserData::default();
+            seed.set_node_id(ime_user_data::derive_node_id(b"win-v4-upgrade"));
+            if with_term {
+                seed.add_explicit(TermInput::new("升级词", "sheng ji ci"))
+                    .unwrap();
+            }
+            let v4_snapshot = encode_synthetic_v4_snapshot(&seed);
+            let key = SnapshotKey::generate().unwrap();
+            let sealed_v4 = seal_envelope(&key, &v4_snapshot).unwrap();
+            fs::write(&path, sealed_v4).unwrap();
+
+            // Opening a legacy v4 file MUST atomically upgrade to v5 on disk and mark persisted.
+            let store = UserDataStore::open(&path).unwrap();
+            assert!(!store.recovered_corruption());
+            assert!(!store.data().needs_snapshot_persist());
+            assert_eq!(
+                store.data().persisted_mutation_seq(),
+                store.data().next_mutation_seq()
+            );
+            let upgraded_store_id = store.data().store_id();
+            if with_term {
+                assert_eq!(
+                    store.data().query("sheng ji ci", 4, false).unwrap().len(),
+                    1
+                );
+            }
+            drop(store);
+
+            // Reopening after restart MUST observe the exact same persisted `store_id` and v5 format.
+            let reopened = UserDataStore::open(&path).unwrap();
+            assert_eq!(reopened.data().store_id(), upgraded_store_id);
+            assert!(!reopened.data().needs_snapshot_persist());
+            if with_term {
+                assert_eq!(
+                    reopened.data().query("sheng ji ci", 4, false).unwrap().len(),
+                    1
+                );
+            }
+            drop(reopened);
+            fs::remove_dir_all(directory).unwrap();
+        }
     }
 }

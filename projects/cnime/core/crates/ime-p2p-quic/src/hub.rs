@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ureq::Agent;
 use ureq::config::Config;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{
     CryptoError, DEFAULT_HUB_BASE_URL, DEVICE_TOKEN_BYTES, MlDsa87Identity, PlatformKind,
@@ -18,8 +18,13 @@ use crate::crypto::{
 use crate::pairing::strip_disallowed_and_truncate;
 use crate::passport::{
     ClientKeySet, EnvelopeError, NatType, SignedEnvelope, VerifiedPeerDirectory, VerifiedRelayMap,
-    inspect_passport_expiry_unix, parse_canonical_uuid, parse_rfc3339_unix_secs, validate_kid,
-    verify_peer_directory, verify_relay_map,
+    VerifiedSdrRelayMapV3, decode_strict_b64url, inspect_passport_expiry_unix,
+    parse_canonical_uuid, parse_rfc3339_unix_secs, validate_kid, verify_peer_directory,
+    verify_relay_map,
+};
+use crate::protocol::{
+    CNIME_NET_PROTOCOL_VERSION, CNIME_PROTO_HTTP_HEADER, CNIME_PROTO_HTTP_HEADER_VALUE,
+    CNIME_PROTOCOL_MISMATCH_CODE, RelayTransportKind, parse_retry_after_secs,
 };
 
 pub const RELAY_WS_PATH_PREFIX: &str = "/api/v1/ime/relay?session=";
@@ -46,7 +51,12 @@ pub enum AuthRejectKind {
 pub enum HubError {
     InvalidUrl(String),
     Http(String),
-    Status { status: u16, code: String, message: String },
+    Status {
+        status: u16,
+        code: String,
+        message: String,
+        retry_after_secs: Option<u64>,
+    },
     Decode(String),
     Crypto(CryptoError),
     Envelope(EnvelopeError),
@@ -60,10 +70,71 @@ impl HubError {
 
     #[must_use]
     pub fn auth_reject_kind(&self) -> Option<AuthRejectKind> {
-        let Self::Status { status: 401, code, .. } = self else {
+        let Self::Status {
+            status: 401, code, ..
+        } = self
+        else {
             return None;
         };
         Some(classify_http_401_code(code))
+    }
+
+    #[must_use]
+    pub fn is_protocol_version_mismatch(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                status: 426,
+                code,
+                ..
+            } if code == CNIME_PROTOCOL_MISMATCH_CODE
+        )
+    }
+
+    #[must_use]
+    pub fn is_daily_quota_exceeded(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                status: 429,
+                code,
+                ..
+            } if code == "daily_quota_exceeded"
+        )
+    }
+
+    #[must_use]
+    pub fn is_monthly_fuse_or_table_full(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                status: 503,
+                code,
+                ..
+            } if matches!(code.as_str(), "monthly_fuse_tripped" | "quota_table_full")
+        )
+    }
+
+    #[must_use]
+    pub fn is_udp_relay_disabled(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                status: 503,
+                code,
+                ..
+            } if code == "udp_relay_disabled"
+        )
+    }
+
+    #[must_use]
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::Status {
+                retry_after_secs, ..
+            } => *retry_after_secs,
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -98,6 +169,7 @@ impl Display for HubError {
                 status,
                 code,
                 message,
+                ..
             } => write!(f, "hub HTTP {status} ({code}): {message}"),
             Self::Decode(m) => write!(f, "hub decode error: {m}"),
             Self::Crypto(e) => write!(f, "hub crypto error: {e}"),
@@ -168,6 +240,7 @@ pub struct HubPeerEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloudOnlinePeer {
     pub device_id: [u8; 16],
+    pub protocol_version: u16,
     pub lan_addrs: Vec<String>,
     pub ipv6_addrs: Vec<String>,
     pub stun_ipv4: Option<String>,
@@ -192,6 +265,8 @@ pub struct RelayPingResponse {
     pub ready: bool,
     #[serde(default)]
     pub node_id: String,
+    #[serde(default)]
+    pub protocol_version: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,33 +354,108 @@ pub struct PunchSignal {
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct RelayInviteSignal {
+    #[serde(default)]
+    pub protocol_version: u16,
+    #[serde(default)]
+    pub transport: RelayTransportKind,
     pub session_id: String,
     pub from_device_id: String,
     pub relay_id: String,
+    #[serde(default)]
     pub ws_path: String,
     #[serde(default)]
     pub expires_in_s: u64,
     #[serde(default)]
     pub sent_at: String,
+    #[serde(default)]
+    pub udp_addr: String,
+    #[serde(default)]
+    pub udp_session_token_b64: String,
+    #[serde(default)]
+    pub udp_binding_key_b64: String,
+    #[serde(default)]
+    pub udp_max_payload_bytes: usize,
+    #[serde(default)]
+    pub udp_idle_timeout_s: u64,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub server_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub hard_expire_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub hard_expire_in_ms: Option<u64>,
+    #[serde(default)]
+    pub udp_v3_obf_key_b64: String,
+    #[serde(default)]
+    pub legs: Option<Vec<sdr_wire::PathLegDescriptor>>,
+}
+
+impl RelayInviteSignal {
+    /// Returns the CNUR v3 leg descriptor when this invite targets `:3479` `CNUR v3`.
+    #[must_use]
+    pub fn cnur_v3_leg(&self) -> Option<&sdr_wire::PathLegDescriptor> {
+        self.legs
+            .as_ref()?
+            .iter()
+            .find(|l| l.kind == sdr_wire::PathLegKind::CnurV3)
+    }
+
+    /// Returns the effective server-anchored Unix timestamp (seconds) for CNUR v3 bucket derivation.
+    #[must_use]
+    pub fn server_open_unix_sec(&self) -> Option<u64> {
+        if let Some(ms) = self.server_unix_ms
+            && ms > 0
+        {
+            return Some(ms / 1000);
+        }
+        match (self.hard_expire_unix_ms, self.hard_expire_in_ms) {
+            (Some(exp), Some(in_ms)) if exp >= in_ms => Some((exp - in_ms) / 1000),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Debug for RelayInviteSignal {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("RelayInviteSignal")
+            .field("protocol_version", &self.protocol_version)
+            .field("transport", &self.transport)
             .field("session_id", &"<redacted>")
             .field("from_device_id", &self.from_device_id)
             .field("relay_id", &self.relay_id)
             .field("ws_path", &"/api/v1/ime/relay?session=<redacted>")
             .field("expires_in_s", &self.expires_in_s)
+            .field("udp_addr", &self.udp_addr)
+            .field("udp_session_token_b64", &"<redacted>")
+            .field("udp_binding_key_b64", &"<redacted>")
+            .field("udp_v3_obf_key_b64", &"<redacted>")
+            .field("udp_max_payload_bytes", &self.udp_max_payload_bytes)
+            .field("udp_idle_timeout_s", &self.udp_idle_timeout_s)
+            .field("has_cnur_v3_leg", &self.cnur_v3_leg().is_some())
             .finish()
+    }
+}
+
+impl Drop for RelayInviteSignal {
+    fn drop(&mut self) {
+        self.session_id.zeroize();
+        self.ws_path.zeroize();
+        self.udp_session_token_b64.zeroize();
+        self.udp_binding_key_b64.zeroize();
+        self.udp_v3_obf_key_b64.zeroize();
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayOpenResponse {
+    pub protocol_version: u16,
+    #[serde(default)]
+    pub transport: RelayTransportKind,
     pub session_id: String,
     pub relay_id: String,
+    #[serde(default)]
     pub ws_path: String,
     #[serde(default)]
     pub expires_at: Option<String>,
@@ -315,11 +465,23 @@ pub struct RelayOpenResponse {
     pub pair_timeout_s: u64,
     pub idle_timeout_s: u64,
     pub max_lifetime_s: u64,
+    #[serde(default)]
+    pub udp_addr: String,
+    #[serde(default)]
+    pub udp_session_token_b64: String,
+    #[serde(default)]
+    pub udp_binding_key_b64: String,
+    #[serde(default)]
+    pub udp_max_payload_bytes: usize,
+    #[serde(default)]
+    pub udp_idle_timeout_s: u64,
 }
 
 impl fmt::Debug for RelayOpenResponse {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("RelayOpenResponse")
+            .field("protocol_version", &self.protocol_version)
+            .field("transport", &self.transport)
             .field("session_id", &"<redacted>")
             .field("relay_id", &self.relay_id)
             .field("ws_path", &"/api/v1/ime/relay?session=<redacted>")
@@ -329,7 +491,21 @@ impl fmt::Debug for RelayOpenResponse {
             .field("pair_timeout_s", &self.pair_timeout_s)
             .field("idle_timeout_s", &self.idle_timeout_s)
             .field("max_lifetime_s", &self.max_lifetime_s)
+            .field("udp_addr", &self.udp_addr)
+            .field("udp_session_token_b64", &"<redacted>")
+            .field("udp_binding_key_b64", &"<redacted>")
+            .field("udp_max_payload_bytes", &self.udp_max_payload_bytes)
+            .field("udp_idle_timeout_s", &self.udp_idle_timeout_s)
             .finish()
+    }
+}
+
+impl Drop for RelayOpenResponse {
+    fn drop(&mut self) {
+        self.session_id.zeroize();
+        self.ws_path.zeroize();
+        self.udp_session_token_b64.zeroize();
+        self.udp_binding_key_b64.zeroize();
     }
 }
 
@@ -701,7 +877,7 @@ impl HubClient {
         }
 
         let url = format!("{}/api/v1/ime/link/poll", self.base_url);
-        let (status, bytes) = post_json_raw(
+        let (status, bytes, retry_after) = post_json_raw(
             &self.agent,
             &url,
             None,
@@ -714,7 +890,7 @@ impl HubClient {
             202 => return Ok(HubLinkPollResult::Pending),
             410 => return Ok(HubLinkPollResult::Expired),
             200 => {}
-            other => return Err(parse_error_status(other, &bytes)),
+            other => return Err(parse_error_status_with_retry_after(other, &bytes, retry_after)),
         }
 
         let resp: PollResp = serde_json::from_slice(&bytes)
@@ -813,9 +989,33 @@ impl HubClient {
         allow_dev_relay_urls: bool,
     ) -> Result<(VerifiedRelayMap, SignedEnvelope), HubError> {
         let url = format!("{}/api/v1/ime/relay-map", self.base_url);
-        let env: SignedEnvelope = get_json_ok(&self.agent, &url, None)?;
+        let env: SignedEnvelope = get_json_ok(&self.agent, &url, None, true)?;
         let verified = verify_relay_map(&env, client_keys, allow_dev_relay_urls)?;
         Ok((verified, env))
+    }
+
+    /// Fetches and verifies the Passport-authenticated `SdrRelayMapV3` directory from center
+    /// `bp-ime` (`GET /api/v1/sdr/relay-map`, `190 §6.4(1)`).
+    pub fn fetch_sdr_relay_map_v3(
+        &self,
+        passport: &str,
+        client_keys: &ClientKeySet,
+        allow_dev_relay_urls: bool,
+    ) -> Result<(VerifiedSdrRelayMapV3, sdr_wire::SdrRelayMapV3), HubError> {
+        let url = format!("{}/api/v1/sdr/relay-map", self.base_url);
+        let auth = Zeroizing::new(format!("Bearer {}", passport.trim()));
+        let raw_map: sdr_wire::SdrRelayMapV3 =
+            get_json_ok(&self.agent, &url, Some(auth.as_str()), true)?;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let verified = VerifiedSdrRelayMapV3::verify_and_check(
+            &raw_map,
+            client_keys,
+            now_unix,
+            allow_dev_relay_urls,
+        )?;
+        Ok((verified, raw_map))
     }
 }
 
@@ -852,7 +1052,7 @@ pub fn fetch_signed_relay_map_url(
         ));
     }
     let agent = build_http_agent(timeout);
-    let env: SignedEnvelope = get_json_ok(&agent, trimmed, None)?;
+    let env: SignedEnvelope = get_json_ok(&agent, trimmed, None, false)?;
     let verified = verify_relay_map(&env, client_keys, allow_dev_relay_urls)?;
     Ok((verified, env))
 }
@@ -896,17 +1096,20 @@ impl RelayNodeClient {
         &self.base_url
     }
 
-    /// Health & revocation-sync readiness probe (`GET /ping`).
+    /// Health & revocation-sync readiness probe (`GET /ping`, headerless per §3.4.1).
     pub fn ping(&self) -> Result<RelayPingResponse, HubError> {
         let url = format!("{}/ping", self.base_url);
-        get_json_ok(&self.agent, &url, None)
+        get_json_ok(&self.agent, &url, None, false)
     }
 
     /// Fetches dynamic online compute endpoints on this cloud node (`GET /api/v1/ime/peers`).
+    /// Filters strictly to peers running `protocol_version == CNIME_NET_PROTOCOL_VERSION` (2).
     pub fn get_peers(&self, passport: &str) -> Result<CloudPeersSnapshot, HubError> {
         #[derive(Deserialize)]
         struct RawOnlinePeer {
             device_id: String,
+            #[serde(default)]
+            protocol_version: u16,
             #[serde(default, deserialize_with = "deserialize_null_vec")]
             lan_addrs: Vec<String>,
             #[serde(default, deserialize_with = "deserialize_null_vec")]
@@ -937,10 +1140,13 @@ impl RelayNodeClient {
 
         let url = format!("{}/api/v1/ime/peers", self.base_url);
         let auth = Zeroizing::new(format!("Bearer {}", passport.trim()));
-        let resp: PeersResp = get_json_ok(&self.agent, &url, Some(auth.as_str()))?;
+        let resp: PeersResp = get_json_ok(&self.agent, &url, Some(auth.as_str()), true)?;
         let self_device_id = parse_uuid_bytes(&resp.self_device_id)?;
         let mut peers = Vec::with_capacity(resp.peers.len());
         for raw in resp.peers {
+            if raw.protocol_version != CNIME_NET_PROTOCOL_VERSION {
+                continue;
+            }
             let Ok(device_id) = parse_uuid_bytes(&raw.device_id) else {
                 continue;
             };
@@ -951,6 +1157,7 @@ impl RelayNodeClient {
             };
             peers.push(CloudOnlinePeer {
                 device_id,
+                protocol_version: raw.protocol_version,
                 lan_addrs: raw.lan_addrs,
                 ipv6_addrs: raw.ipv6_addrs,
                 stun_ipv4: (!raw.stun_ipv4.trim().is_empty())
@@ -1015,16 +1222,27 @@ impl RelayNodeClient {
         })
     }
 
-    /// Requests a Tier-4 zero-plaintext E2E WSS ciphertext relay session (`POST /api/v1/ime/relay/open`).
-    /// Strictly validates `relay_id`, `session_id` (43-char base64url), and relative `ws_path`.
+    /// Requests a Tier-4 WSS relay session (`POST /api/v1/ime/relay/open`, `"transport": "wss"`).
     pub fn open_relay(
         &self,
         passport: &str,
         target_device_id: &[u8; 16],
     ) -> Result<RelayOpenResponse, HubError> {
+        self.open_relay_with_transport(passport, target_device_id, RelayTransportKind::Wss)
+    }
+
+    /// Requests an explicit single-transport (`"udp"` or `"wss"`) relay session via
+    /// `POST /api/v1/ime/relay/open`.
+    pub fn open_relay_with_transport(
+        &self,
+        passport: &str,
+        target_device_id: &[u8; 16],
+        transport: RelayTransportKind,
+    ) -> Result<RelayOpenResponse, HubError> {
         #[derive(Serialize)]
         struct OpenRelayReq {
             target_device_id: String,
+            transport: RelayTransportKind,
         }
         let url = format!("{}/api/v1/ime/relay/open", self.base_url);
         let auth = Zeroizing::new(format!("Bearer {}", passport.trim()));
@@ -1034,9 +1252,51 @@ impl RelayNodeClient {
             Some(auth.as_str()),
             &OpenRelayReq {
                 target_device_id: format_uuid(target_device_id),
+                transport,
             },
         )?;
-        validate_relay_open_response(resp)
+        validate_relay_open_response(resp, transport)
+    }
+
+    /// Requests a `mini-sdr` relay session (`CNUR v3` on `:3479` when `cnur_version == Some(3)`,
+    /// or `CNUR v2` / WSS) via `POST /api/v1/ime/relay/open` under the `ime_free` tier (`190 §6.4`).
+    pub fn open_relay_sdr(
+        &self,
+        passport: &str,
+        target_device_id: &[u8; 16],
+        transport: RelayTransportKind,
+        cnur_version: Option<u8>,
+    ) -> Result<sdr_wire::SdrRelayOpenResponse, HubError> {
+        #[derive(Serialize)]
+        struct OpenRelaySdrReq {
+            target_device_id: String,
+            transport: RelayTransportKind,
+            tier: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cnur_version: Option<u8>,
+        }
+        let url = format!("{}/api/v1/ime/relay/open", self.base_url);
+        let auth = Zeroizing::new(format!("Bearer {}", passport.trim()));
+        let resp: sdr_wire::SdrRelayOpenResponse = post_json_ok(
+            &self.agent,
+            &url,
+            Some(auth.as_str()),
+            &OpenRelaySdrReq {
+                target_device_id: format_uuid(target_device_id),
+                transport,
+                tier: "ime_free",
+                cnur_version,
+            },
+        )?;
+        if resp.transport != transport.as_str() {
+            return Err(HubError::Decode(format!(
+                "relay open transport mismatch (expected {}, got {})",
+                transport, resp.transport
+            )));
+        }
+        sdr_wire::validate_relay_open_response(&resp)
+            .map_err(|e| HubError::Decode(e.to_string()))?;
+        Ok(resp)
     }
 
     /// Reports a minimal, secret-free link-state diagnostic observation (`POST /api/v1/ime/link-state`)
@@ -1088,7 +1348,20 @@ impl RelayNodeClient {
 
 pub(crate) fn validate_relay_open_response(
     resp: RelayOpenResponse,
+    expected_transport: RelayTransportKind,
 ) -> Result<RelayOpenResponse, HubError> {
+    if resp.protocol_version != CNIME_NET_PROTOCOL_VERSION {
+        return Err(HubError::Decode(format!(
+            "unexpected relay open protocol_version {}",
+            resp.protocol_version
+        )));
+    }
+    if resp.transport != expected_transport {
+        return Err(HubError::Decode(format!(
+            "relay open transport mismatch (expected {}, got {})",
+            expected_transport, resp.transport
+        )));
+    }
     if validate_kid(&resp.relay_id).is_err() {
         return Err(HubError::Decode("invalid relay_id format".to_owned()));
     }
@@ -1097,15 +1370,51 @@ pub(crate) fn validate_relay_open_response(
             "invalid relay session_id format".to_owned(),
         ));
     }
-    if !is_valid_relay_ws_path(&resp.ws_path)
-        || resp.ws_path.strip_prefix(RELAY_WS_PATH_PREFIX) != Some(resp.session_id.as_str())
-    {
-        return Err(HubError::Decode("invalid relay ws_path".to_owned()));
-    }
     if !(MIN_RELAY_MAX_FRAME_BYTES..=MAX_RELAY_MAX_FRAME_BYTES).contains(&resp.max_frame_bytes) {
         return Err(HubError::Decode(
             "invalid relay max_frame_bytes".to_owned(),
         ));
+    }
+    match resp.transport {
+        RelayTransportKind::Wss => {
+            if !is_valid_relay_ws_path(&resp.ws_path)
+                || resp.ws_path.strip_prefix(RELAY_WS_PATH_PREFIX) != Some(resp.session_id.as_str())
+            {
+                return Err(HubError::Decode("invalid relay ws_path".to_owned()));
+            }
+        }
+        RelayTransportKind::Udp => {
+            if !resp.ws_path.is_empty()
+                && (!is_valid_relay_ws_path(&resp.ws_path)
+                    || resp.ws_path.strip_prefix(RELAY_WS_PATH_PREFIX)
+                        != Some(resp.session_id.as_str()))
+            {
+                return Err(HubError::Decode("invalid relay ws_path".to_owned()));
+            }
+            if resp.udp_addr.trim().is_empty() {
+                return Err(HubError::Decode("udp relay open missing udp_addr".to_owned()));
+            }
+            if resp.udp_session_token_b64.len() != 22
+                || decode_strict_b64url(&resp.udp_session_token_b64)
+                    .map_or(true, |b| b.len() != 16)
+            {
+                return Err(HubError::Decode(
+                    "invalid udp_session_token_b64 (must decode to 16 bytes)".to_owned(),
+                ));
+            }
+            if resp.udp_binding_key_b64.len() != 43
+                || decode_strict_b64url(&resp.udp_binding_key_b64).map_or(true, |b| b.len() != 32)
+            {
+                return Err(HubError::Decode(
+                    "invalid udp_binding_key_b64 (must decode to 32 bytes)".to_owned(),
+                ));
+            }
+            if !(1200..=1500).contains(&resp.udp_max_payload_bytes) {
+                return Err(HubError::Decode(
+                    "invalid udp_max_payload_bytes".to_owned(),
+                ));
+            }
+        }
     }
     Ok(resp)
 }
@@ -1166,11 +1475,12 @@ fn post_json_raw<T: Serialize>(
     url: &str,
     auth_header: Option<&str>,
     body: &T,
-) -> Result<(u16, Vec<u8>), HubError> {
+) -> Result<(u16, Vec<u8>, Option<u64>), HubError> {
     let payload = serde_json::to_vec(body).map_err(|e| HubError::Decode(e.to_string()))?;
     let mut req = agent
         .post(url)
-        .header("Content-Type", "application/json");
+        .header("Content-Type", "application/json")
+        .header(CNIME_PROTO_HTTP_HEADER, CNIME_PROTO_HTTP_HEADER_VALUE);
     if let Some(auth) = auth_header {
         req = req.header("Authorization", auth);
     }
@@ -1178,13 +1488,18 @@ fn post_json_raw<T: Serialize>(
         .send(payload.as_slice())
         .map_err(|e| HubError::Http(e.to_string()))?;
     let status = resp.status().as_u16();
+    let retry_after = resp
+        .headers()
+        .get("Retry-After")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after_secs);
     let bytes = resp
         .body_mut()
         .with_config()
         .limit(MAX_HUB_RESPONSE_BYTES)
         .read_to_vec()
         .map_err(|e| HubError::Http(e.to_string()))?;
-    Ok((status, bytes))
+    Ok((status, bytes, retry_after))
 }
 
 fn post_json_ok<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
@@ -1193,9 +1508,13 @@ fn post_json_ok<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     auth_header: Option<&str>,
     body: &Req,
 ) -> Result<Resp, HubError> {
-    let (status, bytes) = post_json_raw(agent, url, auth_header, body)?;
+    let (status, bytes, retry_after) = post_json_raw(agent, url, auth_header, body)?;
     if status != 200 {
-        return Err(parse_error_status(status, &bytes));
+        return Err(parse_error_status_with_retry_after(
+            status,
+            &bytes,
+            retry_after,
+        ));
     }
     serde_json::from_slice(&bytes).map_err(|e| HubError::Decode(e.to_string()))
 }
@@ -1204,13 +1523,22 @@ fn get_json_ok<Resp: for<'de> Deserialize<'de>>(
     agent: &Agent,
     url: &str,
     auth_header: Option<&str>,
+    include_proto_header: bool,
 ) -> Result<Resp, HubError> {
     let mut req = agent.get(url);
+    if include_proto_header {
+        req = req.header(CNIME_PROTO_HTTP_HEADER, CNIME_PROTO_HTTP_HEADER_VALUE);
+    }
     if let Some(auth) = auth_header {
         req = req.header("Authorization", auth);
     }
     let mut resp = req.call().map_err(|e| HubError::Http(e.to_string()))?;
     let status = resp.status().as_u16();
+    let retry_after = resp
+        .headers()
+        .get("Retry-After")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after_secs);
     let bytes = resp
         .body_mut()
         .with_config()
@@ -1218,12 +1546,20 @@ fn get_json_ok<Resp: for<'de> Deserialize<'de>>(
         .read_to_vec()
         .map_err(|e| HubError::Http(e.to_string()))?;
     if status != 200 {
-        return Err(parse_error_status(status, &bytes));
+        return Err(parse_error_status_with_retry_after(
+            status,
+            &bytes,
+            retry_after,
+        ));
     }
     serde_json::from_slice(&bytes).map_err(|e| HubError::Decode(e.to_string()))
 }
 
-pub(crate) fn parse_error_status(status: u16, bytes: &[u8]) -> HubError {
+pub(crate) fn parse_error_status_with_retry_after(
+    status: u16,
+    bytes: &[u8],
+    retry_after_secs: Option<u64>,
+) -> HubError {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum ErrorField {
@@ -1259,6 +1595,7 @@ pub(crate) fn parse_error_status(status: u16, bytes: &[u8]) -> HubError {
             status,
             code: strip_disallowed_and_truncate(&raw_code, MAX_ERROR_CODE_CHARS),
             message: strip_disallowed_and_truncate(&raw_message, MAX_ERROR_BODY_BYTES),
+            retry_after_secs,
         };
     }
     let capped = &bytes[..bytes.len().min(MAX_ERROR_BODY_BYTES)];
@@ -1267,5 +1604,6 @@ pub(crate) fn parse_error_status(status: u16, bytes: &[u8]) -> HubError {
         status,
         code: String::new(),
         message: strip_disallowed_and_truncate(&raw_msg, MAX_ERROR_BODY_BYTES),
+        retry_after_secs,
     }
 }

@@ -8420,10 +8420,12 @@ fn windows_sensitive_focus_tracker_emits_redacted_edge_diag_logs() {
         privacy_lines[1]
     );
     for line in &privacy_lines {
-        assert!(!line.contains("9876"), "client PID leaked: {line}");
-        assert!(!line.contains("4444"), "HWND hex leaked: {line}");
-        assert!(!line.contains("17476"), "HWND dec leaked: {line}");
-        assert!(!line.contains("321"), "context_id leaked: {line}");
+        // Skip the logger's own ts_ms/pid/tid header: those digits can contain these values by chance.
+        let payload = &line[line.find(" cat=").expect("log line must carry cat=")..];
+        assert!(!payload.contains("9876"), "client PID leaked: {line}");
+        assert!(!payload.contains("4444"), "HWND hex leaked: {line}");
+        assert!(!payload.contains("17476"), "HWND dec leaked: {line}");
+        assert!(!payload.contains("321"), "context_id leaked: {line}");
     }
 
     let _ = fs::remove_dir_all(&dir);

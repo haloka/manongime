@@ -11398,7 +11398,17 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         assert!(revoked, "authoritative imehub 401 must revoke Hub token and hub_only peers");
-        assert_ne!(*ctx.relay_epoch_tx.borrow(), epoch_before);
+        // The revoke path persists the cleared credentials before it cancels relays, so the epoch
+        // bump may land shortly after the store change becomes visible here.
+        let mut epoch_bumped = false;
+        for _ in 0..60 {
+            if *ctx.relay_epoch_tx.borrow() != epoch_before {
+                epoch_bumped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(epoch_bumped, "authoritative imehub 401 must cancel in-flight relays");
 
         // 4. Re-linking with a new token + Passport allows new Tier-4 relays without restarting bridge.
         ctx.relay_state.lock().unwrap().recent_joins.clear();

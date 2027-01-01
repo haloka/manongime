@@ -74,7 +74,7 @@ impl PathKind {
     }
 
     /// Maps `PathKind` to cloud `/api/v1/ime/link-state` canonical channel labels (`BP-OBS-02`):
-    /// both `:3478` CNUR v2 and `:3479` CNUR v3 map to `"UDP_RELAY"`.
+    /// `:3479` CNUR v3 maps to `"UDP_RELAY"`.
     #[must_use]
     pub const fn channel_label(self) -> &'static str {
         match self {
@@ -652,7 +652,7 @@ impl ImePathOrchestrator {
             }
         }
         // `190 §5.1(2)` & `§7 SDR-ADAPT-04`: when `IdleBackground` 15 s expiry closes the last
-        // active connection with `b"idle"`, explicitly emit `DestroyAllRelaySlots` so CNUR v2/v3
+        // active connection with `b"idle"`, explicitly emit `DestroyAllRelaySlots` so CNUR v3
         // keepalive timers and SdrRelayMux slots are torn down completely.
         if self.lifecycle == LifecycleMode::IdleBackground
             && saw_idle_close

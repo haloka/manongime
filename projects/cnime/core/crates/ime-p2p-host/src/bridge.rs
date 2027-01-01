@@ -29,9 +29,9 @@ use ime_p2p_quic::{
     CAPS_HELLO_ACK_KIND, CAPS_HELLO_KIND, CLIPBOARD_ACK_KIND, CLIPBOARD_DISABLED_KIND,
     CLIPBOARD_EMPTY_KIND, CLIPBOARD_LATEST_KIND, CLIPBOARD_SYNC_KIND, CLOCK_SKEW_TOLERANCE_SECS,
     CNIME_NET_PROTOCOL_VERSION,
-    CNIME_PROTOCOL_MISMATCH_CODE, CNUR_DEFAULT_IDLE_TIMEOUT, CNUR_MAX_DATA_PAYLOAD_BYTES,
+    CNIME_PROTOCOL_MISMATCH_CODE, CNUR_V3_MAX_QUIC_PAYLOAD_BYTES,
     CalleeRelayInviteDedupCache, ChannelKind, ClientKeySet, ClipboardSyncAckV1,
-    ClipboardSyncItemV1, ClipboardSyncLatestReqV1, CnurSessionCredentials, CnurUdpRelayClient,
+    ClipboardSyncItemV1, ClipboardSyncLatestReqV1,
     CryptoProfileId, DEFAULT_FALLBACK_RELAY_MAP_URL, DEFAULT_HUB_BASE_URL,
     DEFAULT_STUN_PROBE_HOSTS, DEVICE_TOKEN_BYTES, DUAL_STUN_TOTAL_TIMEOUT_MS,
     DeviceCredentialsBlob, EpochAnchorChallengeV1, FecGroupAssembler, HostPeerEpochAllocator,
@@ -46,7 +46,7 @@ use ime_p2p_quic::{
     P2pConnectionError, P2pMultiProfileServer, P2pServer, P2pStunMuxHandle, PairAckV3,
     PairRequestV3, PairingWindow, PathPromoteAckV2, PathPromoteV2, PeerAuth, PeerPublicKey,
     PlatformKind, ProbePingV1, ProbePongV1, PunchSignal, QrPairingTicket, RANK_BISTREAM_ACK_KIND,
-    RANK_BISTREAM_PUSH_KIND, RANK_BISTREAM_REQ_KIND, RELAY_READY_TIMEOUT, RelayError,
+    RANK_BISTREAM_PUSH_KIND, RANK_BISTREAM_REQ_KIND, RelayError,
     RelayInviteSignal, RelayMapNode, RelayTransportKind, RelayWsConn, SHA384_BYTES,
     SIGNAL_CONNECT_TIMEOUT, SUBKEY_BIND_ACK_KIND, SUBKEY_BIND_REQ_KIND, SdrAppFrameHeaderV1,
     SdrControlBiStreamFrame, SdrPeerConnectionTracker, SdrWireMode, ServerTrustState,
@@ -66,9 +66,9 @@ use ime_p2p_quic::{
     load_cached_sdr_relay_map_v3, local_sdr_capabilities, migrate_cached_lan_addrs,
     parse_uuid_bytes, read_envelope_frame,
     read_sdr_control_frame, read_sdr_stream_preamble, recv_cnip_datagram,
-    resolve_stun_addrs_v4_only, resolve_udp_relay_addr, run_lan_discovery_responder, sanitize_caps,
+    resolve_stun_addrs_v4_only, run_lan_discovery_responder, sanitize_caps,
     sanitize_device_name, send_cnip_datagram, sha384_bytes, spawn_cnur_v3_relay_client,
-    spawn_relay_bridge, spawn_udp_relay_bridge, validate_kid, verify_pair_request_proof,
+    spawn_relay_bridge, validate_kid, verify_pair_request_proof,
     verify_revocation_proof, write_envelope_frame, write_envelope_frame_with_limit,
     write_sdr_control_envelope, write_sdr_epoch_challenge, write_sdr_stream_preamble,
 };
@@ -6840,14 +6840,6 @@ fn apply_relay_invites(
             base_url: String,
             ws_path: String,
         },
-        UdpV2 {
-            udp_addr_spec: String,
-            token_b64: Zeroizing<String>,
-            key_b64: Zeroizing<String>,
-            max_payload_bytes: usize,
-            idle_timeout_s: u64,
-            allow_dev: bool,
-        },
         UdpV3 {
             relay_id: String,
             udp_addr_raw: String,
@@ -6930,7 +6922,7 @@ fn apply_relay_invites(
                     };
                     let placeholder_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 3479));
                     let max_payload = if invite.udp_max_payload_bytes == 0 {
-                        CNUR_MAX_DATA_PAYLOAD_BYTES
+                        CNUR_V3_MAX_QUIC_PAYLOAD_BYTES
                     } else if (1200..=1500).contains(&invite.udp_max_payload_bytes) {
                         invite.udp_max_payload_bytes
                     } else {
@@ -6969,47 +6961,8 @@ fn apply_relay_invites(
                         allow_dev,
                     }
                 } else {
-                    let Ok(udp_addr_spec) = relay_map
-                        .resolve_relay_udp_target(invite.relay_id.trim(), invite.udp_addr.trim())
-                    else {
-                        log_invite_decision(invite, false, "bad_target");
-                        continue;
-                    };
-                    let max_payload = if invite.udp_max_payload_bytes == 0 {
-                        CNUR_MAX_DATA_PAYLOAD_BYTES
-                    } else if (1200..=1500).contains(&invite.udp_max_payload_bytes) {
-                        invite.udp_max_payload_bytes
-                    } else {
-                        log_invite_decision(invite, false, "bad_target");
-                        continue;
-                    };
-                    // Validate base64url token (16B) & binding_key (32B) upfront before reserving slot.
-                    let placeholder_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 3478));
-                    if CnurSessionCredentials::from_b64url(
-                        placeholder_addr,
-                        &invite.udp_session_token_b64,
-                        &invite.udp_binding_key_b64,
-                        max_payload,
-                        invite.udp_idle_timeout_s,
-                    )
-                    .is_err()
-                    {
-                        log_invite_decision(invite, false, "bad_target");
-                        continue;
-                    }
-                    let allow_dev = cfg!(test)
-                        || relay_map.nodes.iter().any(|n| {
-                            n.id == invite.relay_id.trim()
-                                && is_dev_loopback_hub_url(&n.signal_base_url)
-                        });
-                    ResolvedInviteTarget::UdpV2 {
-                        udp_addr_spec: udp_addr_spec.to_owned(),
-                        token_b64: Zeroizing::new(invite.udp_session_token_b64.clone()),
-                        key_b64: Zeroizing::new(invite.udp_binding_key_b64.clone()),
-                        max_payload_bytes: max_payload,
-                        idle_timeout_s: invite.udp_idle_timeout_s,
-                        allow_dev,
-                    }
+                    log_invite_decision(invite, false, "unsupported_v2");
+                    continue;
                 }
             }
         };
@@ -7128,7 +7081,7 @@ fn apply_relay_invites(
         };
 
         let is_udp_v3 = matches!(resolved_target, ResolvedInviteTarget::UdpV3 { .. });
-        let (slot_v2, slot_v3, virtual_addr) = if is_udp_v3 {
+        let (slot_wss, slot_v3, virtual_addr) = if is_udp_v3 {
             let Ok(sdr_slot) = mux.allocate_sdr_relay_slot() else {
                 remove_provisional(&ctx.relay_state, raw_sid, relay_id);
                 log_invite_decision(invite, false, "slot_exhausted");
@@ -7166,7 +7119,7 @@ fn apply_relay_invites(
         {
             remove_provisional(&ctx.relay_state, raw_sid, relay_id);
             let _ = session_cancel_tx.send(true);
-            drop(slot_v2);
+            drop(slot_wss);
             drop(slot_v3);
             log_invite_decision(
                 invite,
@@ -7349,82 +7302,17 @@ fn apply_relay_invites(
                 return;
             }
 
-            let Some(slot) = slot_v2 else {
+            let Some(slot) = slot_wss else {
                 return;
             };
             let mut slot_closed_rx = slot.subscribe_closed();
-            let mut bridge_task = match resolved_target {
-                ResolvedInviteTarget::Wss { base_url, ws_path } => {
-                    let ws = tokio::select! {
-                        biased;
-                        _ = wait_relay_cancelled(&mut session_cancel_rx, &mut epoch_cancel_rx, start_epoch, &mut slot_closed_rx) => {
-                            drop(slot);
-                            p2p_diag!(
-                                relay_ctx.diag_logger,
-                                P2pDiagLevel::Warn,
-                                "relay_bridge_closed",
-                                "peer_id_short={} relay_id={} transport=wss reason=epoch_cancelled",
-                                peer_id_short_task,
-                                relay_kid_task
-                            );
-                            return;
-                        }
-                        res = RelayWsConn::connect_with_timeout(&base_url, &ws_path, &passport_task, RELAY_CONNECT_TIMEOUT) => {
-                            match res {
-                                Ok(ws) => ws,
-                                Err(err) if err.auth_reject_kind().is_some() => {
-                                    drop(slot);
-                                    p2p_diag!(
-                                        relay_ctx.diag_logger,
-                                        P2pDiagLevel::Warn,
-                                        "relay_bridge_closed",
-                                        "peer_id_short={} relay_id={} transport=wss reason=connect_auth_rejected",
-                                        peer_id_short_task,
-                                        relay_kid_task
-                                    );
-                                    relay_ctx.request_passport_refresh(false);
-                                    return;
-                                }
-                                Err(err) => {
-                                    drop(slot);
-                                    let reason = if err.is_protocol_version_mismatch() {
-                                        "protocol_mismatch"
-                                    } else if err.is_daily_quota_exceeded() {
-                                        "daily_quota_exceeded"
-                                    } else if err.is_monthly_fuse_or_table_full() {
-                                        "monthly_fuse_tripped"
-                                    } else {
-                                        match &err {
-                                            RelayError::ReadyTimeout | RelayError::PongTimeout => {
-                                                "connect_timeout"
-                                            }
-                                            RelayError::Handshake(m) if m.contains("timed out") => {
-                                                "connect_timeout"
-                                            }
-                                            _ => "connect_failed",
-                                        }
-                                    };
-                                    p2p_diag!(
-                                        relay_ctx.diag_logger,
-                                        P2pDiagLevel::Warn,
-                                        "relay_bridge_closed",
-                                        "peer_id_short={} relay_id={} transport=wss reason={}",
-                                        peer_id_short_task,
-                                        relay_kid_task,
-                                        reason
-                                    );
-                                    return;
-                                }
-                            }
-                        }
-                    };
-                    drop(passport_task);
-                    if *session_cancel_rx.borrow()
-                        || *epoch_cancel_rx.borrow() != start_epoch
-                        || *slot_closed_rx.borrow()
-                        || stop_flag_task.load(Ordering::Acquire)
-                        || !relay_ctx.is_peer_fp_pinned(&peer_fp48)
-                    {
+            let ResolvedInviteTarget::Wss { base_url, ws_path } = resolved_target else {
+                unreachable!();
+            };
+            let mut bridge_task = {
+                let ws = tokio::select! {
+                    biased;
+                    _ = wait_relay_cancelled(&mut session_cancel_rx, &mut epoch_cancel_rx, start_epoch, &mut slot_closed_rx) => {
                         drop(slot);
                         p2p_diag!(
                             relay_ctx.diag_logger,
@@ -7436,142 +7324,82 @@ fn apply_relay_invites(
                         );
                         return;
                     }
-                    p2p_diag!(
-                        relay_ctx.diag_logger,
-                        P2pDiagLevel::Info,
-                        "relay_bridge_connected",
-                        "peer_id_short={} relay_id={} transport=wss",
-                        peer_id_short_task,
-                        relay_kid_task
-                    );
-                    spawn_relay_bridge(mux_task.clone(), slot, ws, session_cancel_rx)
-                }
-                ResolvedInviteTarget::UdpV2 {
-                    udp_addr_spec,
-                    token_b64,
-                    key_b64,
-                    max_payload_bytes,
-                    idle_timeout_s,
-                    allow_dev,
-                } => {
-                    drop(passport_task);
-                    let resolved_udp_addr = tokio::select! {
-                        biased;
-                        _ = wait_relay_cancelled(&mut session_cancel_rx, &mut epoch_cancel_rx, start_epoch, &mut slot_closed_rx) => {
-                            drop(slot);
-                            return;
-                        }
-                        res = tokio::time::timeout(
-                            RELAY_CONNECT_TIMEOUT,
-                            resolve_udp_relay_addr(&udp_addr_spec, allow_dev),
-                        ) => match res {
-                            Ok(Ok(sa)) => sa,
-                            Ok(Err(_)) => {
+                    res = RelayWsConn::connect_with_timeout(&base_url, &ws_path, &passport_task, RELAY_CONNECT_TIMEOUT) => {
+                        match res {
+                            Ok(ws) => ws,
+                            Err(err) if err.auth_reject_kind().is_some() => {
                                 drop(slot);
                                 p2p_diag!(
                                     relay_ctx.diag_logger,
                                     P2pDiagLevel::Warn,
                                     "relay_bridge_closed",
-                                    "peer_id_short={} relay_id={} transport=udp reason=resolve_failed",
+                                    "peer_id_short={} relay_id={} transport=wss reason=connect_auth_rejected",
                                     peer_id_short_task,
                                     relay_kid_task
                                 );
+                                relay_ctx.request_passport_refresh(false);
                                 return;
                             }
-                            Err(_) => {
+                            Err(err) => {
                                 drop(slot);
+                                let reason = if err.is_protocol_version_mismatch() {
+                                    "protocol_mismatch"
+                                } else if err.is_daily_quota_exceeded() {
+                                    "daily_quota_exceeded"
+                                } else if err.is_monthly_fuse_or_table_full() {
+                                    "monthly_fuse_tripped"
+                                } else {
+                                    match &err {
+                                        RelayError::ReadyTimeout | RelayError::PongTimeout => {
+                                            "connect_timeout"
+                                        }
+                                        RelayError::Handshake(m) if m.contains("timed out") => {
+                                            "connect_timeout"
+                                        }
+                                        _ => "connect_failed",
+                                    }
+                                };
                                 p2p_diag!(
                                     relay_ctx.diag_logger,
                                     P2pDiagLevel::Warn,
                                     "relay_bridge_closed",
-                                    "peer_id_short={} relay_id={} transport=udp reason=resolve_timeout",
+                                    "peer_id_short={} relay_id={} transport=wss reason={}",
                                     peer_id_short_task,
-                                    relay_kid_task
+                                    relay_kid_task,
+                                    reason
                                 );
                                 return;
                             }
                         }
-                    };
-                    let Ok(creds) = CnurSessionCredentials::from_b64url(
-                        resolved_udp_addr,
-                        token_b64.as_str(),
-                        key_b64.as_str(),
-                        max_payload_bytes,
-                        if idle_timeout_s == 0 {
-                            CNUR_DEFAULT_IDLE_TIMEOUT.as_secs()
-                        } else {
-                            idle_timeout_s
-                        },
-                    ) else {
-                        drop(slot);
-                        return;
-                    };
-                    drop(token_b64);
-                    drop(key_b64);
-                    let udp_cancel_rx = session_cancel_rx.clone();
-                    let udp_client = tokio::select! {
-                        biased;
-                        _ = wait_relay_cancelled(&mut session_cancel_rx, &mut epoch_cancel_rx, start_epoch, &mut slot_closed_rx) => {
-                            drop(slot);
-                            p2p_diag!(
-                                relay_ctx.diag_logger,
-                                P2pDiagLevel::Warn,
-                                "relay_bridge_closed",
-                                "peer_id_short={} relay_id={} transport=udp reason=epoch_cancelled",
-                                peer_id_short_task,
-                                relay_kid_task
-                            );
-                            return;
-                        }
-                        res = CnurUdpRelayClient::bind_and_wait_peer(
-                            creds,
-                            false,
-                            RELAY_READY_TIMEOUT,
-                            udp_cancel_rx,
-                        ) => match res {
-                            Ok(c) => c,
-                            Err(_) => {
-                                drop(slot);
-                                p2p_diag!(
-                                    relay_ctx.diag_logger,
-                                    P2pDiagLevel::Warn,
-                                    "relay_bridge_closed",
-                                    "peer_id_short={} relay_id={} transport=udp reason=bind_timeout",
-                                    peer_id_short_task,
-                                    relay_kid_task
-                                );
-                                return;
-                            }
-                        }
-                    };
-                    if *session_cancel_rx.borrow()
-                        || *epoch_cancel_rx.borrow() != start_epoch
-                        || *slot_closed_rx.borrow()
-                        || stop_flag_task.load(Ordering::Acquire)
-                        || !relay_ctx.is_peer_fp_pinned(&peer_fp48)
-                    {
-                        drop(slot);
-                        p2p_diag!(
-                            relay_ctx.diag_logger,
-                            P2pDiagLevel::Warn,
-                            "relay_bridge_closed",
-                            "peer_id_short={} relay_id={} transport=udp reason=epoch_cancelled",
-                            peer_id_short_task,
-                            relay_kid_task
-                        );
-                        return;
                     }
+                };
+                drop(passport_task);
+                if *session_cancel_rx.borrow()
+                    || *epoch_cancel_rx.borrow() != start_epoch
+                    || *slot_closed_rx.borrow()
+                    || stop_flag_task.load(Ordering::Acquire)
+                    || !relay_ctx.is_peer_fp_pinned(&peer_fp48)
+                {
+                    drop(slot);
                     p2p_diag!(
                         relay_ctx.diag_logger,
-                        P2pDiagLevel::Info,
-                        "relay_bridge_connected",
-                        "peer_id_short={} relay_id={} transport=udp",
+                        P2pDiagLevel::Warn,
+                        "relay_bridge_closed",
+                        "peer_id_short={} relay_id={} transport=wss reason=epoch_cancelled",
                         peer_id_short_task,
                         relay_kid_task
                     );
-                    spawn_udp_relay_bridge(mux_task.clone(), slot, udp_client, session_cancel_rx)
+                    return;
                 }
-                ResolvedInviteTarget::UdpV3 { .. } => unreachable!(),
+                p2p_diag!(
+                    relay_ctx.diag_logger,
+                    P2pDiagLevel::Info,
+                    "relay_bridge_connected",
+                    "peer_id_short={} relay_id={} transport=wss",
+                    peer_id_short_task,
+                    relay_kid_task
+                );
+                spawn_relay_bridge(mux_task.clone(), slot, ws, session_cancel_rx)
             };
             tokio::select! {
                 biased;
@@ -13729,30 +13557,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave5_apply_relay_invites_handles_udp_cnur_rejects_mismatched_addr_and_bridges_quic() {
-        use ime_p2p_quic::{
-            CNUR_BIND_ACK_BYTES, CNUR_BIND_CONFIRM_BYTES, CNUR_BIND_FLAG_PEER_BOUND,
-            CNUR_DATA_HEADER_BYTES, CNUR_MAGIC, CNUR_MAX_WIRE_BYTES, CNUR_TYPE_BIND_CONFIRM,
-            CNUR_TYPE_BIND_REQ, CNUR_TYPE_DATA, CNUR_VERSION, P2pClient, TransportProfile,
-            compute_cnur_cookie24, decode_and_verify_bind_confirm, decode_bind_req,
-            encode_b64url, encode_bind_ack, encode_bind_challenge,
+    async fn wave5_apply_relay_invites_rejects_v2_udp_without_dedup_pollution_and_bridges_v3_quic() {
+        use ime_p2p_quic::{CnurV3ClientConfig, P2pClient, TransportProfile, encode_b64url};
+        use sdr_wire::{
+            CNUR_V3_FLAG_PEER_BOUND, CnurV3C2rControlPacket, CnurV3Direction, CnurV3RoleSubkeys,
+            PathLegDescriptor, PathLegKind, RedactedSecretB64, SdrRelayMapNodeV3,
+            decode_v3_c2r_control, decode_v3_data_frame, encode_v3_bind_ack,
+            encode_v3_bind_challenge, encode_v3_data_frame,
         };
 
-        // 1. Spawn a strict loopback CNUR v2 relay server.
-        let token_pc = [0x41_u8; 16];
+        // 1. Spawn a strict loopback CNUR v3 relay server.
+        let token_pc = [0x41_u8; 8];
         let key_pc = [0x51_u8; 32];
-        let token_mob = [0x42_u8; 16];
+        let token_mob = [0x42_u8; 8];
         let key_mob = [0x52_u8; 32];
+        let obf_key = [0x63_u8; 32];
+        let obf_b64 = encode_b64url(&obf_key);
+        let sub_pc = CnurV3RoleSubkeys::derive(&key_pc, &token_pc);
+        let sub_mob = CnurV3RoleSubkeys::derive(&key_mob, &token_mob);
         let relay_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = relay_sock.local_addr().unwrap();
         let (stop_relay_tx, mut stop_relay_rx) = tokio::sync::watch::channel(false);
         let relay_task = tokio::spawn(async move {
-            let cookie_key = [0x66_u8; 32];
-            let bucket = 1_767_000_000_u64 / 30;
+            let cookie24 = [0x66_u8; 24];
             let mut bound_pc: Option<SocketAddr> = None;
             let mut seq_pc = 0_u64;
             let mut bound_mob: Option<SocketAddr> = None;
             let mut seq_mob = 0_u64;
+            let mut r2c_seq_pc = 1_u32;
+            let mut r2c_seq_mob = 1_u32;
+            let mut srv_ctr = 1_u32;
             let mut buf = [0_u8; 2048];
             loop {
                 tokio::select! {
@@ -13761,96 +13595,102 @@ mod tests {
                     recv = relay_sock.recv_from(&mut buf) => {
                         let Ok((n, from)) = recv else { continue; };
                         let pkt = &buf[..n];
-                        if n < 6 || &pkt[0..4] != CNUR_MAGIC || pkt[4] != CNUR_VERSION {
-                            continue;
-                        }
-                        match pkt[5] {
-                            CNUR_TYPE_BIND_REQ => {
-                                let Ok(req) = decode_bind_req(pkt) else { continue; };
-                                if req.session_token != token_pc && req.session_token != token_mob {
-                                    continue;
+                        let mut srv_nonce12 = [0_u8; 12];
+                        srv_nonce12[..4].copy_from_slice(&srv_ctr.to_be_bytes());
+                        srv_ctr = srv_ctr.wrapping_add(1);
+                        if let Some(ctrl) = decode_v3_c2r_control(&sub_pc, pkt) {
+                            match ctrl {
+                                CnurV3C2rControlPacket::BindReq(req) => {
+                                    let ch = encode_v3_bind_challenge(&sub_pc, &token_pc, &srv_nonce12, &req.nonce16, &cookie24, 0, &[]).unwrap();
+                                    let _ = relay_sock.send_to(&ch, from).await;
                                 }
-                                let cookie = compute_cnur_cookie24(
-                                    &cookie_key, from, &req.session_token, &req.client_nonce, req.rebind_seq, bucket,
-                                );
-                                let ch = encode_bind_challenge(&req.session_token, &req.client_nonce, &cookie);
-                                let _ = relay_sock.send_to(&ch, from).await;
-                            }
-                            CNUR_TYPE_BIND_CONFIRM => {
-                                if n != CNUR_BIND_CONFIRM_BYTES { continue; }
-                                let tok: [u8; 16] = pkt[6..22].try_into().unwrap();
-                                let is_pc = tok == token_pc;
-                                let rkey = if is_pc { key_pc } else if tok == token_mob { key_mob } else { continue; };
-                                let Ok(conf) = decode_and_verify_bind_confirm(pkt, &rkey) else { continue; };
-                                let was_both = bound_pc.is_some() && bound_mob.is_some();
-                                if is_pc {
-                                    if conf.rebind_seq <= seq_pc { continue; }
-                                    seq_pc = conf.rebind_seq;
-                                    bound_pc = Some(from);
-                                } else {
-                                    if conf.rebind_seq <= seq_mob { continue; }
-                                    seq_mob = conf.rebind_seq;
-                                    bound_mob = Some(from);
-                                }
-                                let now_both = bound_pc.is_some() && bound_mob.is_some();
-                                let flags = if now_both { CNUR_BIND_FLAG_PEER_BOUND } else { 0 };
-                                let ack = encode_bind_ack(&tok, &rkey, conf.rebind_seq, flags).unwrap();
-                                assert_eq!(ack.len(), CNUR_BIND_ACK_BYTES);
-                                let _ = relay_sock.send_to(&ack, from).await;
-                                if !was_both && now_both {
-                                    if is_pc {
+                                CnurV3C2rControlPacket::BindConfirm(conf) => {
+                                    let was_both = bound_pc.is_some() && bound_mob.is_some();
+                                    if conf.rebind_seq > seq_pc {
+                                        seq_pc = conf.rebind_seq;
+                                        bound_pc = Some(from);
+                                    }
+                                    let now_both = bound_pc.is_some() && bound_mob.is_some();
+                                    let flags = if now_both { CNUR_V3_FLAG_PEER_BOUND } else { 0 };
+                                    let ack = encode_v3_bind_ack(&sub_pc, &token_pc, &srv_nonce12, flags, seq_pc, &[0; 8], &[]).unwrap();
+                                    let _ = relay_sock.send_to(&ack, from).await;
+                                    if !was_both && now_both {
                                         if let Some(m_addr) = bound_mob {
-                                            let p_ack = encode_bind_ack(&token_mob, &key_mob, seq_mob, CNUR_BIND_FLAG_PEER_BOUND).unwrap();
+                                            srv_nonce12[4..8].copy_from_slice(&srv_ctr.to_be_bytes());
+                                            srv_ctr = srv_ctr.wrapping_add(1);
+                                            let p_ack = encode_v3_bind_ack(&sub_mob, &token_mob, &srv_nonce12, CNUR_V3_FLAG_PEER_BOUND, seq_mob, &[0; 8], &[]).unwrap();
                                             let _ = relay_sock.send_to(&p_ack, m_addr).await;
                                         }
-                                    } else if let Some(p_addr) = bound_pc {
-                                        let p_ack = encode_bind_ack(&token_pc, &key_pc, seq_pc, CNUR_BIND_FLAG_PEER_BOUND).unwrap();
-                                        let _ = relay_sock.send_to(&p_ack, p_addr).await;
                                     }
                                 }
                             }
-                            CNUR_TYPE_DATA => {
-                                if n <= CNUR_DATA_HEADER_BYTES || n > CNUR_MAX_WIRE_BYTES { continue; }
-                                let tok: [u8; 16] = pkt[6..22].try_into().unwrap();
-                                let fwd = if tok == token_pc && bound_pc == Some(from) {
-                                    bound_mob.map(|d| (d, token_mob))
-                                } else if tok == token_mob && bound_mob == Some(from) {
-                                    bound_pc.map(|d| (d, token_pc))
-                                } else {
-                                    None
-                                };
-                                if let Some((dst, ptok)) = fwd {
-                                    let mut out = pkt.to_vec();
-                                    out[6..22].copy_from_slice(&ptok);
-                                    let _ = relay_sock.send_to(&out, dst).await;
+                            continue;
+                        }
+                        if let Some(ctrl) = decode_v3_c2r_control(&sub_mob, pkt) {
+                            match ctrl {
+                                CnurV3C2rControlPacket::BindReq(req) => {
+                                    let ch = encode_v3_bind_challenge(&sub_mob, &token_mob, &srv_nonce12, &req.nonce16, &cookie24, 0, &[]).unwrap();
+                                    let _ = relay_sock.send_to(&ch, from).await;
+                                }
+                                CnurV3C2rControlPacket::BindConfirm(conf) => {
+                                    let was_both = bound_pc.is_some() && bound_mob.is_some();
+                                    if conf.rebind_seq > seq_mob {
+                                        seq_mob = conf.rebind_seq;
+                                        bound_mob = Some(from);
+                                    }
+                                    let now_both = bound_pc.is_some() && bound_mob.is_some();
+                                    let flags = if now_both { CNUR_V3_FLAG_PEER_BOUND } else { 0 };
+                                    let ack = encode_v3_bind_ack(&sub_mob, &token_mob, &srv_nonce12, flags, seq_mob, &[0; 8], &[]).unwrap();
+                                    let _ = relay_sock.send_to(&ack, from).await;
+                                    if !was_both && now_both {
+                                        if let Some(p_addr) = bound_pc {
+                                            srv_nonce12[4..8].copy_from_slice(&srv_ctr.to_be_bytes());
+                                            srv_ctr = srv_ctr.wrapping_add(1);
+                                            let p_ack = encode_v3_bind_ack(&sub_pc, &token_pc, &srv_nonce12, CNUR_V3_FLAG_PEER_BOUND, seq_pc, &[0; 8], &[]).unwrap();
+                                            let _ = relay_sock.send_to(&p_ack, p_addr).await;
+                                        }
+                                    }
                                 }
                             }
-                            _ => {}
+                            continue;
+                        }
+                        if bound_pc == Some(from)
+                            && let Ok((_, payload)) = decode_v3_data_frame(&sub_pc, CnurV3Direction::C2r, &token_pc, pkt, None)
+                            && let Some(m_addr) = bound_mob
+                        {
+                            let out = encode_v3_data_frame(&sub_mob, CnurV3Direction::R2c, &token_mob, r2c_seq_mob, &payload).unwrap();
+                            r2c_seq_mob += 1;
+                            let _ = relay_sock.send_to(&out, m_addr).await;
+                        } else if bound_mob == Some(from)
+                            && let Ok((_, payload)) = decode_v3_data_frame(&sub_mob, CnurV3Direction::C2r, &token_mob, pkt, None)
+                            && let Some(p_addr) = bound_pc
+                        {
+                            let out = encode_v3_data_frame(&sub_pc, CnurV3Direction::R2c, &token_pc, r2c_seq_pc, &payload).unwrap();
+                            r2c_seq_pc += 1;
+                            let _ = relay_sock.send_to(&out, p_addr).await;
                         }
                     }
                 }
             }
         });
 
-        // 2. Setup HostBridgeContext + P2pServer with pinned mobile peer and RelayMap containing udp_relay_addr.
+        // 2. Setup HostBridgeContext + P2pServer with pinned mobile peer and VerifiedSdrRelayMapV3.
         let pc_id = MlDsa87Identity::generate().unwrap();
         let mob_id = MlDsa87Identity::generate().unwrap();
         let mob_dev_id = [0xD9_u8; 16];
         let mob_pk = mob_id.public_key_array();
         let passport = "v2.testkid.payload.sig";
+        let now_unix = now_unix_secs();
 
         let dir = PathBuf::from(format!("mem-wave5-udp-invite-{}", std::process::id()));
         let store = Arc::new(InMemoryCredentialsStore::default());
         let creds_path = dir.join(store.credentials_filename());
         let mut blob = DeviceCredentialsBlob::new_unlinked([0xD8; 16], &pc_id);
-        // Isolate this offline loopback test from live Hub passport refresh (`401` on fake
-        // `device_token` would otherwise invoke `revoke_hub_token_and_hub_peers -> cancel_all_relays`
-        // and tear down the virtual relay slot mid-handshake).
         blob.hub_base_url = "http://127.0.0.1:1".to_owned();
         blob.device_token = Some([0x21; DEVICE_TOKEN_BYTES]);
         blob.passport = Some(passport.to_owned());
-        blob.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
-        blob.passport_refreshed_at_unix = now_unix_secs();
+        blob.passport_expires_at_unix = now_unix + 86_400 * 10;
+        blob.passport_refreshed_at_unix = now_unix;
         blob.trusted_peers.push(TrustedPeer {
             device_id: mob_dev_id,
             device_name: "Mob-UDP".to_owned(),
@@ -13863,7 +13703,7 @@ mod tests {
             in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
-            peer_caps: Vec::new(),
+            peer_caps: vec!["minisdr_ime_v1".to_owned(), "cnur_v3".to_owned()],
             force_cnsa2_strict: false,
         });
         store.save(&creds_path, &blob).unwrap();
@@ -13902,37 +13742,62 @@ mod tests {
 
         let relay_map = VerifiedRelayMap {
             map_seq: 1,
-            generated_at: 1_767_000_000,
+            generated_at: now_unix,
             nodes: vec![RelayMapNode {
                 id: "jp-relay-1".to_owned(),
                 region: "jp".to_owned(),
                 signal_base_url: "http://127.0.0.1:18443".to_owned(),
                 relay_ws_base_url: "ws://127.0.0.1:18443".to_owned(),
                 stun_addrs: vec!["127.0.0.1:3478".to_owned()],
-                udp_relay_addr: relay_addr.to_string(),
+                udp_relay_addr: String::new(),
                 priority: 10,
                 protocol_version: CNIME_NET_PROTOCOL_VERSION,
             }],
             raw_sha384: [0_u8; SHA384_BYTES],
             content_sha384: [0_u8; SHA384_BYTES],
         };
+        *ctx.sdr_relay_map_v3_cache.lock().unwrap() = Some((
+            Instant::now(),
+            VerifiedSdrRelayMapV3 {
+                version: 3,
+                map_seq: 1,
+                generated_at: now_unix,
+                expires_at: now_unix + 3600,
+                nodes: vec![SdrRelayMapNodeV3 {
+                    id: "jp-relay-1".to_owned(),
+                    region: "jp".to_owned(),
+                    signal_base_url: "http://127.0.0.1:18443".to_owned(),
+                    relay_ws_base_url: "ws://127.0.0.1:18443".to_owned(),
+                    stun_addrs: vec!["127.0.0.1:3478".to_owned()],
+                    udp_relay_addr: String::new(),
+                    udp_relay_v3_addr: Some(relay_addr.to_string()),
+                    udp_v3_obf_key_b64: Some(RedactedSecretB64::new(obf_b64.clone())),
+                    priority: 10,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                }],
+                content_sha384: [0_u8; SHA384_BYTES],
+            },
+        ));
+
         let mut allowed = HashMap::new();
         allowed.insert(mob_dev_id, sha384_bytes(&mob_pk));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let rt_handle = tokio::runtime::Handle::current();
 
-        // 3. Mismatched udp_addr MUST be rejected without allocating a relay slot!
-        let bad_invite = RelayInviteSignal {
+        // 3. Retired CNUR v2 UDP invite (legs: None) MUST be rejected with unsupported_v2,
+        //    allocate zero relay slots, and NEVER pollute `callee_v3_dedup`!
+        let legacy_v2_sid = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let legacy_v2_invite = RelayInviteSignal {
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             transport: RelayTransportKind::Udp,
-            session_id: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            session_id: legacy_v2_sid.to_owned(),
             from_device_id: format_uuid(&mob_dev_id),
             relay_id: "jp-relay-1".to_owned(),
             ws_path: String::new(),
             expires_in_s: 30,
             sent_at: String::new(),
-            udp_addr: "127.0.0.1:65432".to_owned(),
-            udp_session_token_b64: encode_b64url(&token_pc),
+            udp_addr: "127.0.0.1:3478".to_owned(),
+            udp_session_token_b64: encode_b64url(&[0x41_u8; 16]),
             udp_binding_key_b64: encode_b64url(&key_pc),
             udp_max_payload_bytes: 1232,
             udp_idle_timeout_s: 60,
@@ -13945,7 +13810,7 @@ mod tests {
         };
         apply_relay_invites(
             &ctx,
-            &[bad_invite],
+            &[legacy_v2_invite],
             &relay_map,
             &allowed,
             passport,
@@ -13953,12 +13818,24 @@ mod tests {
             &stop_flag,
         );
         assert_eq!(server.stun_mux().active_relay_slots(), 0);
+        assert!(
+            ctx.relay_state.lock().unwrap().active.is_empty(),
+            "retired v2 UDP invite must not reserve active relay slot"
+        );
+        assert!(
+            ctx.callee_v3_dedup
+                .lock()
+                .unwrap()
+                .check_and_insert(legacy_v2_sid, token_pc, Instant::now()),
+            "retired v2 UDP invite must NOT pollute callee_v3_dedup"
+        );
 
-        // 4. Valid UDP CNUR invite binds PC callee and completes real CNSA 2.0 QUIC handshake!
+        // 4. Valid CNUR v3 UDP invite binds PC callee and completes real CNSA 2.0 QUIC handshake!
+        let good_sid = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
         let good_invite = RelayInviteSignal {
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             transport: RelayTransportKind::Udp,
-            session_id: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_owned(),
+            session_id: good_sid.to_owned(),
             from_device_id: format_uuid(&mob_dev_id),
             relay_id: "jp-relay-1".to_owned(),
             ws_path: String::new(),
@@ -13967,14 +13844,29 @@ mod tests {
             udp_addr: relay_addr.to_string(),
             udp_session_token_b64: encode_b64url(&token_pc),
             udp_binding_key_b64: encode_b64url(&key_pc),
-            udp_max_payload_bytes: 1232,
+            udp_max_payload_bytes: 1220,
             udp_idle_timeout_s: 60,
-            tier: None,
-            server_unix_ms: None,
+            tier: Some("ime_free".to_owned()),
+            server_unix_ms: Some((now_unix as u64) * 1000),
             hard_expire_unix_ms: None,
             hard_expire_in_ms: None,
-            udp_v3_obf_key_b64: String::new(),
-            legs: None,
+            udp_v3_obf_key_b64: obf_b64.clone(),
+            legs: Some(vec![PathLegDescriptor {
+                leg_id: 1,
+                kind: PathLegKind::CnurV3,
+                relay_id: "jp-relay-1".to_owned(),
+                udp_addr: Some(relay_addr.to_string()),
+                ws_path: None,
+                priority: 320,
+                max_quic_mtu: 1200,
+                directional_rate_bytes_per_sec: None,
+                directional_burst_bytes: None,
+                udp_session_token_b64: Some(RedactedSecretB64::new(encode_b64url(&token_pc))),
+                udp_binding_key_b64: Some(RedactedSecretB64::new(encode_b64url(&key_pc))),
+                udp_v3_obf_key_b64: Some(RedactedSecretB64::new(obf_b64)),
+                hard_expire_unix_ms: None,
+                hard_expire_in_ms: None,
+            }]),
         };
         apply_relay_invites(
             &ctx,
@@ -13992,40 +13884,43 @@ mod tests {
             TrustPolicy::PinnedPubkeys(vec![pc_id.public_key_array()]),
         )
         .unwrap();
-        let (_mc_tx, mc_rx) = tokio::sync::watch::channel(false);
-        let mob_creds = CnurSessionCredentials::from_b64url(
+        let mob_creds = build_cnur_v3_credentials(
             relay_addr,
             &encode_b64url(&token_mob),
             &encode_b64url(&key_mob),
-            1232,
+            obf_key,
+            now_unix as u64,
+            1220,
             60,
         )
         .unwrap();
-        let mob_udp = CnurUdpRelayClient::bind_and_wait_peer(
-            mob_creds,
-            true,
-            Duration::from_secs(2),
-            mc_rx.clone(),
-        )
-        .await
-        .expect("mobile CNUR caller must pair with PC callee from apply_relay_invites");
-        let mob_slot = mob_client.stun_mux().allocate_relay_slot().unwrap();
+        let mob_slot = mob_client.stun_mux().allocate_sdr_relay_slot().unwrap();
         let mob_vaddr = mob_slot.virtual_addr();
-        let mob_bridge =
-            spawn_udp_relay_bridge(mob_client.stun_mux().clone(), mob_slot, mob_udp, mc_rx);
+        let mut mob_v3 = spawn_cnur_v3_relay_client(
+            mob_creds,
+            CnurV3ClientConfig::default(),
+            mob_slot,
+            None,
+        )
+        .unwrap();
+        mob_v3
+            .wait_peer_bound(Duration::from_secs(3))
+            .await
+            .expect("mobile CNUR v3 caller must pair with PC callee from apply_relay_invites");
 
         let pc_fp = pc_id.fingerprint_sha384();
         let (mob_conn_res, srv_accept_res) = tokio::join!(
             mob_client.connect_to_pinned(mob_vaddr, &pc_fp, TransportProfile::UdpRelay),
             server.accept(),
         );
-        let mob_conn = mob_conn_res.expect("mobile QUIC handshake via PC CNUR bridge must succeed");
+        let mob_conn =
+            mob_conn_res.expect("mobile QUIC handshake via PC CNUR v3 bridge must succeed");
         let srv_conn = srv_accept_res.unwrap().unwrap();
         assert!(is_virtual_relay_ip(srv_conn.remote_address().ip()));
 
         mob_conn.close(0u32.into(), b"idle");
         srv_conn.close(0u32.into(), b"idle");
-        mob_bridge.abort();
+        mob_v3.abort();
         stop_flag.store(true, Ordering::Release);
         let _ = ctx.relay_epoch_tx.send(1);
         let _ = stop_relay_tx.send(true);

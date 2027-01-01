@@ -41,9 +41,9 @@ use ime_p2p_quic::{
     CAPS_HELLO_ACK_KIND, CAPS_HELLO_KIND, CLIPBOARD_ACK_KIND, CLIPBOARD_DISABLED_KIND,
     CLIPBOARD_LATEST_KIND, CLIPBOARD_SYNC_KIND, CLOCK_SKEW_TOLERANCE_SECS,
     CNIME_NET_PROTOCOL_VERSION,
-    CNIME_PROTOCOL_MISMATCH_CODE, CNUR_DEFAULT_IDLE_TIMEOUT, CachedLanPeerAddrs, ChannelKind,
+    CNIME_PROTOCOL_MISMATCH_CODE, CachedLanPeerAddrs, ChannelKind,
     ClientKeySet, ClipboardSyncItemV1, ClipboardSyncLatestReqV1, CloudOnlinePeer,
-    CnurSessionCredentials, CnurUdpRelayClient, CnurV3ClientConfig, CnurV3RelayClientHandle,
+    CnurV3ClientConfig, CnurV3RelayClientHandle,
     ComputePeerProbe, CryptoProfileId, DEFAULT_FALLBACK_RELAY_MAP_URL, DEFAULT_HUB_BASE_URL,
     DEFAULT_STUN_PROBE_HOSTS, DEVICE_CREDENTIALS_VERSION, DEVICE_TOKEN_BYTES, DRAIN_MAX_MS,
     DUAL_STUN_TOTAL_TIMEOUT_MS, DeviceCredentialsBlob, DirectFailReason, DualStunResult,
@@ -80,12 +80,11 @@ use ime_p2p_quic::{
     load_active_relay_map, load_cached_sdr_relay_map_v3,
     local_net_protocol_version as core_local_net_protocol_version, local_sdr_capabilities,
     match_mdns_tag16, migrate_cached_lan_addrs, open_relay_reusable_async,
-    open_relay_reusable_with_transport_async,
     parse_uuid_bytes, probe_lan_peers, probe_peer_rtt, read_envelope_frame, read_sdr_control_frame,
     read_sdr_stream_preamble, recv_cnip_datagram, resolve_stun_addrs_v4_only,
-    resolve_udp_relay_addr, sanitize_caps, sanitize_device_name, select_best_compute_peer,
+    sanitize_caps, sanitize_device_name, select_best_compute_peer,
     send_cnip_datagram, send_path_promote_v2, sha384_bytes, spawn_cnur_v3_relay_client,
-    spawn_relay_bridge, spawn_udp_relay_bridge, verify_pair_ack_proof, write_envelope_frame,
+    spawn_relay_bridge, verify_pair_ack_proof, write_envelope_frame,
     write_envelope_frame_with_limit, write_sdr_control_envelope, write_sdr_epoch_response,
     write_sdr_stream_preamble,
 };
@@ -2630,11 +2629,8 @@ enum DatagramOutcome {
 
 const CNUR_V3_STAGE1A_BIND_TIMEOUT_MS: u64 = 800;
 const CNUR_V3_STAGE1B_PEER_TIMEOUT_MS: u64 = 1_200;
-/// Short transient backoff on the 1st consecutive Stage 1B `wait_peer_bound` timeout (e.g. peer
-/// PC refreshing its PeerDirectory immediately after a phone's QR->cloud upgrade) so the client
-/// does not lock itself out of `:3479 CNUR v3` for 10 minutes.
-const CNUR_V3_TRANSIENT_PEER_BACKOFF_TTL: Duration = Duration::from_secs(15);
-const CNUR_V3_BACKOFF_TTL: Duration = Duration::from_secs(10 * 60);
+/// Short cooldown for background hot-standby `:3479 CNUR v3` retries after a Stage 1B timeout.
+const CNUR_V3_SECONDARY_COOLDOWN_TTL: Duration = Duration::from_secs(15);
 const UDP_RELAY_BLOCKED_TTL: Duration = Duration::from_secs(5 * 60);
 const CRDT_BACKGROUND_GUARD_MAX_WAIT: Duration = Duration::from_secs(60);
 /// Stable low-latency `LAN` direct connections (`quic_rtt_ms <= 35 ms`, zero consecutive
@@ -4089,11 +4085,10 @@ struct DialAttemptTelemetry {
     udp_relay_blocked: AtomicBool,
     relay_pair_timeout: AtomicBool,
     relay_unreachable: AtomicBool,
+    peer_offline: AtomicBool,
     protocol_mismatch: AtomicBool,
     daily_quota_exceeded: AtomicBool,
     monthly_fuse_tripped: AtomicBool,
-    cnur_v3_peer_timeout_fps: Mutex<Vec<[u8; SHA384_BYTES]>>,
-    cnur_v3_node_unsupported_fps: Mutex<Vec<[u8; SHA384_BYTES]>>,
     node_cooldowns: Mutex<Vec<(String, Duration, Option<&'static str>)>>,
 }
 
@@ -4117,7 +4112,6 @@ struct DialCloudContext {
     lan_discovery_key: Option<[u8; LAN_DISCOVERY_KEY_BYTES]>,
     allow_dev: bool,
     udp_relay_blocked: bool,
-    cnur_v3_backed_off_fps: HashSet<[u8; SHA384_BYTES]>,
     cooled_down_nodes: HashMap<String, Option<&'static str>>,
 }
 
@@ -4763,14 +4757,12 @@ async fn dial_single_target(
         {
             return None;
         }
-        let relay_node_entry = cctx
+        let relay_node_id = cctx
             .relay_map
             .nodes
             .iter()
-            .find(|n| n.signal_base_url == sig_url);
-        let relay_node_id = relay_node_entry.map(|n| n.id.clone());
-        let node_has_udp_relay = relay_node_entry
-            .is_some_and(|n| !n.udp_relay_addr.trim().is_empty());
+            .find(|n| n.signal_base_url == sig_url)
+            .map(|n| n.id.clone());
         if let Some(ref nid) = relay_node_id {
             if let Some(reason_opt) = cctx.cooled_down_nodes.get(nid) {
                 match *reason_opt {
@@ -4801,20 +4793,15 @@ async fn dial_single_target(
         let passport = Zeroizing::new((*cctx.passport).clone());
         let target_uuid = format_uuid(&target_id);
 
-        // Tier-3.5 `:3479` `CNUR v3` whitened UDP relay with strict dual-timer fallback (`190 §6.4`):
-        // - Stage 1A (`800 ms` `wait_bound`): no `BIND_ACK` -> UDP blocked -> skip `:3478` v2, go straight to WSS!
-        // - Stage 1B (`1,200 ms` `wait_peer_bound`): `BIND_ACK` ok but no `peer_bound` -> defer
-        //   per-peer backoff until fallback (`:3478` v2 or WSS) actually connects to the peer, so
-        //   transient `untrusted` / peer-offline races never poison `:3479` CNUR v3!
-        let mut skip_udp_v2_because_udp_blocked = false;
-        let mut v3_stage1a_bound_ok = false;
-        let mut v3_stage1b_timed_out_fp: Option<[u8; SHA384_BYTES]> = None;
+        // Tier-3.5 `:3479` `CNUR v3` whitened UDP relay with direct Tier-4 WSS fallback:
+        // - Stage 1A (`800 ms` `wait_bound`): no `BIND_ACK` -> mark `udp_relay_blocked` (5m) and fall straight to WSS!
+        // - Stage 1B (`1,200 ms` `wait_peer_bound`): `BIND_ACK` ok but no `peer_bound` -> fall straight to WSS
+        //   without poisoning `udp_relay_blocked`.
         let peer_has_cnur_v3_cap = target_fp.is_some_and(|fp| {
             dp_relay
                 .peer_caps
                 .get(&fp)
                 .is_some_and(|caps| caps.iter().any(|c| c == CAP_CNUR_V3))
-                && !cctx.cnur_v3_backed_off_fps.contains(&fp)
         });
         let now_unix_v3 = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -4851,6 +4838,12 @@ async fn dial_single_target(
             };
             match v3_open_res {
                 Some(Ok(v3_resp)) => {
+                    if *cancel_rx_relay.borrow() != start_cancel_gen
+                        || auth_rej_for_relay.load(Ordering::Acquire)
+                        || dp_relay.cutoff.ensure_unsealed(dp_relay.start_epoch).is_err()
+                    {
+                        return None;
+                    }
                     let v3_leg_opt = v3_resp.legs.as_ref().and_then(|legs| {
                         legs.iter()
                             .find(|l| l.kind == sdr_wire::PathLegKind::CnurV3)
@@ -4958,15 +4951,13 @@ async fn dial_single_target(
                                     };
                                     match stage1a_res {
                                         Err(_) => {
-                                            // UDP blocked -> drop setup (aborts v3 & closes slot), skip v2, go directly to WSS!
+                                            // UDP blocked -> drop setup (aborts v3 & closes slot) and go directly to WSS!
                                             drop(setup);
                                             telemetry_for_relay
                                                 .udp_relay_blocked
                                                 .store(true, Ordering::Release);
-                                            skip_udp_v2_because_udp_blocked = true;
                                         }
                                         Ok(bound_info) => {
-                                            v3_stage1a_bound_ok = true;
                                             // Stage 1B: 1,200 ms wait for peer_bound == true (cancel-aware).
                                             let peer_res = if bound_info.peer_bound {
                                                 Ok(bound_info)
@@ -5067,10 +5058,8 @@ async fn dial_single_target(
                                                 }
                                                 Err(_) => {
                                                     // Stage 1B timeout: peer didn't bind v3 -> drop setup and
-                                                    // defer peer-timeout backoff until `:3478` v2 or WSS
-                                                    // fallback proves the peer trusts us and is reachable!
+                                                    // fall straight through to Tier-4 WSS without setting udp_relay_blocked.
                                                     drop(setup);
-                                                    v3_stage1b_timed_out_fp = target_fp;
                                                 }
                                             }
                                         }
@@ -5078,25 +5067,10 @@ async fn dial_single_target(
                                 }
                             }
                         }
-                    } else if v3_leg_opt.is_none() {
-                        // Node returned 200 OK without a `CnurV3` leg (v2-only node) -> record
-                        // 10m memory backoff (preserving `CAP_CNUR_V3`) and fall back to `:3478` v2.
-                        if let Some(fp) = target_fp {
-                            if let Ok(mut list) =
-                                telemetry_for_relay.cnur_v3_peer_timeout_fps.lock()
-                            {
-                                list.push(fp);
-                            }
-                            if let Ok(mut list) =
-                                telemetry_for_relay.cnur_v3_node_unsupported_fps.lock()
-                            {
-                                list.push(fp);
-                            }
-                        }
                     }
                 }
                 Some(Err(err)) => {
-                    // Complete HTTP status enforcement on `:3479` `/relay/open` (`CA-P1-03`):
+                    // Complete HTTP status enforcement on `:3479` `/relay/open`:
                     if err.is_unauthorized() {
                         auth_rej_for_relay.store(true, Ordering::Release);
                         return None;
@@ -5140,30 +5114,24 @@ async fn dial_single_target(
                             Some(LOCAL_FAIL_MONTHLY_FUSE_TRIPPED),
                         );
                         return None;
-                    } else if err.is_udp_relay_disabled() {
-                        // Server disabled UDP relay -> skip `:3478` v2 and fall straight to WSS!
-                        skip_udp_v2_because_udp_blocked = true;
-                    } else if matches!(
-                        err,
-                        HubError::Status {
-                            status: 400 | 404 | 501,
-                            ..
-                        }
-                    ) {
-                        // Node does not accept `relay_protocol_version: 3` -> 10m memory backoff
-                        // (without deleting `CAP_CNUR_V3`) and fall back to `:3478` CNUR v2!
-                        if let Some(fp) = target_fp {
-                            if let Ok(mut list) =
-                                telemetry_for_relay.cnur_v3_peer_timeout_fps.lock()
-                            {
-                                list.push(fp);
-                            }
-                            if let Ok(mut list) =
-                                telemetry_for_relay.cnur_v3_node_unsupported_fps.lock()
-                            {
-                                list.push(fp);
-                            }
-                        }
+                    } else if err.is_udp_relay_disabled()
+                        || matches!(
+                            err,
+                            HubError::Status {
+                                status: 400 | 501,
+                                ..
+                            } | HubError::Decode(_)
+                        )
+                    {
+                        // Server disabled, retired v2 payload rejected on decode, or node does not
+                        // support CNUR v3 UDP -> fall straight through to Tier-4 WSS!
+                        // Note: HTTP 404 (including `peer_offline`) deliberately does NOT fall
+                        // through to WSS on the exact same `/api/v1/ime/relay/open` endpoint.
+                    } else if err.is_peer_offline() {
+                        telemetry_for_relay
+                            .peer_offline
+                            .store(true, Ordering::Release);
+                        return None;
                     } else {
                         telemetry_for_relay
                             .relay_unreachable
@@ -5175,240 +5143,9 @@ async fn dial_single_target(
             }
         }
 
-        // Tier-3.5 bare UDP encrypted relay (`CNUR` v2) attempt BEFORE Tier-4 WSS whenever the
-        // ClientKey-verified RelayMap node advertises `udp_relay_addr` and UDP relay has not been
-        // marked blocked on the current network. Automatically falls back to explicit `"wss"` if
-        // `503 udp_relay_disabled` is returned or if `:3478` UDP bind + QUIC exceeds `1200ms`!
-        if node_has_udp_relay && !cctx.udp_relay_blocked && !skip_udp_v2_because_udp_blocked {
-            let udp_open_res = {
-                let mut cancel_rx_udp_open = cancel_rx_relay.clone();
-                tokio::select! {
-                    biased;
-                    _ = wait_cancel_gen(&mut cancel_rx_udp_open, start_cancel_gen) => return None,
-                    res = open_relay_reusable_with_transport_async(
-                        &sig_url,
-                        &passport,
-                        &target_uuid,
-                        RelayTransportKind::Udp,
-                        RELAY_OPEN_TIMEOUT,
-                    ) => res,
-                }
-            };
-            match udp_open_res {
-                Ok(PreparedRelayOpen {
-                    response: udp_resp, ..
-                }) => {
-                    if *cancel_rx_relay.borrow() != start_cancel_gen
-                        || auth_rej_for_relay.load(Ordering::Acquire)
-                    {
-                        return None;
-                    }
-                    let udp_deadline =
-                        Instant::now() + Duration::from_millis(UDP_RELAY_BLOCK_FALLBACK_MS);
-                    let udp_attempt: Option<(ConnectedPeerLeg, ActiveRelayResources)> = async {
-                        let validated_udp_spec = cctx
-                            .relay_map
-                            .resolve_relay_udp_target(
-                                udp_resp.relay_id.trim(),
-                                udp_resp.udp_addr.trim(),
-                            )
-                            .ok()?;
-                        let rem_resolve = udp_deadline.saturating_duration_since(Instant::now());
-                        if rem_resolve.is_zero() {
-                            return None;
-                        }
-                        let mut cancel_rx_udp = cancel_rx_relay.clone();
-                        let resolved_udp_addr = tokio::select! {
-                            biased;
-                            _ = wait_cancel_gen(&mut cancel_rx_udp, start_cancel_gen) => return None,
-                            res = tokio::time::timeout(
-                                rem_resolve,
-                                resolve_udp_relay_addr(
-                                    validated_udp_spec,
-                                    cctx.allow_dev || cfg!(test),
-                                ),
-                            ) => res.ok()?.ok()?,
-                        };
-                        let creds = CnurSessionCredentials::from_b64url(
-                            resolved_udp_addr,
-                            &udp_resp.udp_session_token_b64,
-                            &udp_resp.udp_binding_key_b64,
-                            udp_resp.udp_max_payload_bytes,
-                            if udp_resp.udp_idle_timeout_s == 0 {
-                                CNUR_DEFAULT_IDLE_TIMEOUT.as_secs()
-                            } else {
-                                udp_resp.udp_idle_timeout_s
-                            },
-                        )
-                        .ok()?;
-                        let rem_bind = udp_deadline.saturating_duration_since(Instant::now());
-                        if rem_bind.is_zero() {
-                            return None;
-                        }
-                        let (relay_cancel_tx, relay_cancel_rx) = tokio::sync::watch::channel(false);
-                        let udp_client = tokio::select! {
-                            biased;
-                            _ = wait_cancel_gen(&mut cancel_rx_udp, start_cancel_gen) => {
-                                let _ = relay_cancel_tx.send(true);
-                                return None;
-                            }
-                            res = CnurUdpRelayClient::bind_and_wait_peer(
-                                creds,
-                                true,
-                                rem_bind,
-                                relay_cancel_rx.clone(),
-                            ) => res.ok()?,
-                        };
-                        if *cancel_rx_relay.borrow() != start_cancel_gen
-                            || auth_rej_for_relay.load(Ordering::Acquire)
-                        {
-                            let _ = relay_cancel_tx.send(true);
-                            return None;
-                        }
-                        let slot = c4_relay.stun_mux().allocate_relay_slot().ok()?;
-                        let virtual_addr = slot.virtual_addr();
-                        let mux = c4_relay.stun_mux().clone();
-                        let bridge_handle = spawn_udp_relay_bridge(
-                            mux.clone(),
-                            slot,
-                            udp_client,
-                            relay_cancel_rx,
-                        );
-                        let Some(abort_id) = dp_relay
-                            .cutoff
-                            .register_relay_abort(
-                                dp_relay.start_epoch,
-                                bridge_handle.abort_handle(),
-                            )
-                        else {
-                            let _ = relay_cancel_tx.send(true);
-                            bridge_handle.abort();
-                            mux.close_relay_slot_for_addr(virtual_addr);
-                            return None;
-                        };
-                        let cutoff_abort_id = Some((dp_relay.cutoff.clone(), abort_id));
-                        let mut relay_guard = ActiveRelayResources {
-                            cancel_tx: relay_cancel_tx,
-                            bridge_handle: Some(bridge_handle),
-                            cnur_v3_owner: None,
-                            mux,
-                            virtual_addr,
-                            cutoff_abort_id,
-                            hard_expire_in_ms: 0,
-                            closed: false,
-                        };
-                        let rem_quic = udp_deadline.saturating_duration_since(Instant::now());
-                        if rem_quic.is_zero() {
-                            relay_guard.shutdown();
-                            return None;
-                        }
-                        let leg_opt = tokio::select! {
-                            biased;
-                            _ = wait_cancel_gen(&mut cancel_rx_udp, start_cancel_gen) => None,
-                            res = tokio::time::timeout(
-                                rem_quic,
-                                connect_single_with_multi_profile_fallback(
-                                    &c4_relay,
-                                    virtual_addr,
-                                    target_fp,
-                                    TransportProfile::UdpRelay,
-                                    Some(&dp_relay),
-                                ),
-                            ) => res.ok().flatten(),
-                        };
-                        match leg_opt {
-                            Some(leg) => Some((leg, relay_guard)),
-                            None => {
-                                relay_guard.shutdown();
-                                None
-                            }
-                        }
-                    }
-                    .await;
-
-                    if let Some((leg, relay_guard)) = udp_attempt {
-                        if let Some(fp) = v3_stage1b_timed_out_fp {
-                            if let Ok(mut list) =
-                                telemetry_for_relay.cnur_v3_peer_timeout_fps.lock()
-                            {
-                                list.push(fp);
-                            }
-                        }
-                        return Some((leg, "UDP_RELAY", false, Some(relay_guard)));
-                    }
-                    if *cancel_rx_relay.borrow() != start_cancel_gen
-                        || auth_rej_for_relay.load(Ordering::Acquire)
-                    {
-                        return None;
-                    }
-                    // UDP :3478 blocked or timed out within 1200ms -> mark UDP blocked until
-                    // network change ONLY when `:3479` Stage 1A did NOT already prove UDP works
-                    // (otherwise both v3 & v2 failing likely reflects transient `untrusted` / peer
-                    // offline, and must NOT ban `:3479` UDP for 5 minutes!).
-                    if !v3_stage1a_bound_ok {
-                        telemetry_for_relay
-                            .udp_relay_blocked
-                            .store(true, Ordering::Release);
-                    }
-                }
-                Err(err) => {
-                    if err.is_unauthorized() {
-                        auth_rej_for_relay.store(true, Ordering::Release);
-                        return None;
-                    } else if err.is_protocol_version_mismatch() {
-                        telemetry_for_relay
-                            .protocol_mismatch
-                            .store(true, Ordering::Release);
-                        telemetry_for_relay.push_node_cooldown(
-                            relay_node_id.as_deref(),
-                            NODE_PROTO_MISMATCH_COOLDOWN,
-                            Some(DirectFailReason::ProtocolVersionMismatch.as_str()),
-                        );
-                        return None;
-                    } else if err.is_daily_quota_exceeded()
-                        || matches!(err, HubError::Status { status: 429, .. })
-                    {
-                        let secs = err
-                            .retry_after_secs()
-                            .unwrap_or(60)
-                            .clamp(1, MAX_RETRY_AFTER_SECS);
-                        telemetry_for_relay
-                            .daily_quota_exceeded
-                            .store(true, Ordering::Release);
-                        telemetry_for_relay.push_node_cooldown(
-                            relay_node_id.as_deref(),
-                            Duration::from_secs(secs),
-                            Some(LOCAL_FAIL_DAILY_QUOTA_EXCEEDED),
-                        );
-                        return None;
-                    } else if err.is_monthly_fuse_or_table_full() {
-                        let secs = err
-                            .retry_after_secs()
-                            .unwrap_or(60)
-                            .clamp(1, MAX_RETRY_AFTER_SECS);
-                        telemetry_for_relay
-                            .monthly_fuse_tripped
-                            .store(true, Ordering::Release);
-                        telemetry_for_relay.push_node_cooldown(
-                            relay_node_id.as_deref(),
-                            Duration::from_secs(secs),
-                            Some(LOCAL_FAIL_MONTHLY_FUSE_TRIPPED),
-                        );
-                        return None;
-                    } else if err.is_udp_relay_disabled() {
-                        // Server has Tier-3.5 UDP disabled -> fall back directly to explicit WSS!
-                    } else {
-                        telemetry_for_relay
-                            .relay_unreachable
-                            .store(true, Ordering::Release);
-                        return None;
-                    }
-                }
-            }
-        }
-
         if *cancel_rx_relay.borrow() != start_cancel_gen
             || auth_rej_for_relay.load(Ordering::Acquire)
+            || dp_relay.cutoff.ensure_unsealed(dp_relay.start_epoch).is_err()
         {
             return None;
         }
@@ -5470,6 +5207,10 @@ async fn dial_single_target(
                         Duration::from_secs(secs),
                         Some(LOCAL_FAIL_MONTHLY_FUSE_TRIPPED),
                     );
+                } else if err.is_peer_offline() {
+                    telemetry_for_relay
+                        .peer_offline
+                        .store(true, Ordering::Release);
                 } else {
                     telemetry_for_relay
                         .relay_unreachable
@@ -5480,6 +5221,7 @@ async fn dial_single_target(
         };
         if *cancel_rx_relay.borrow() != start_cancel_gen
             || auth_rej_for_relay.load(Ordering::Acquire)
+            || dp_relay.cutoff.ensure_unsealed(dp_relay.start_epoch).is_err()
         {
             return None;
         }
@@ -5553,6 +5295,12 @@ async fn dial_single_target(
                 return None;
             }
         };
+        if *cancel_rx_relay.borrow() != start_cancel_gen
+            || auth_rej_for_relay.load(Ordering::Acquire)
+            || dp_relay.cutoff.ensure_unsealed(dp_relay.start_epoch).is_err()
+        {
+            return None;
+        }
         if let Err(err) = ws
             .wait_ready(RELAY_WAIT_READY_TIMEOUT.min(RELAY_READY_TIMEOUT))
             .await
@@ -5607,6 +5355,7 @@ async fn dial_single_target(
         }
         if *cancel_rx_relay.borrow() != start_cancel_gen
             || auth_rej_for_relay.load(Ordering::Acquire)
+            || dp_relay.cutoff.ensure_unsealed(dp_relay.start_epoch).is_err()
         {
             return None;
         }
@@ -5647,11 +5396,6 @@ async fn dial_single_target(
             relay_guard.shutdown();
             return None;
         };
-        if let Some(fp) = v3_stage1b_timed_out_fp {
-            if let Ok(mut list) = telemetry_for_relay.cnur_v3_peer_timeout_fps.lock() {
-                list.push(fp);
-            }
-        }
         Some((leg, "RELAY", false, Some(relay_guard)))
     };
 
@@ -6307,8 +6051,6 @@ struct MobileP2pState {
     active_relay_node_url: Option<String>,
     udp_relay_blocked: bool,
     udp_relay_blocked_until: Option<Instant>,
-    cnur_v3_backoff_until: HashMap<[u8; SHA384_BYTES], Instant>,
-    cnur_v3_stage1b_failures: HashMap<[u8; SHA384_BYTES], u8>,
     secondary_cnur_v3_cooldown_until: HashMap<[u8; SHA384_BYTES], Instant>,
     sdr_v3_fetch_cooldown_until: Option<Instant>,
     last_nat_type: NatType,
@@ -6731,13 +6473,9 @@ impl MobileP2pState {
                     .is_some_and(|caps| caps.iter().any(|c| c == CAP_CNUR_V3))
             });
         let peer_v3_backed_off = self
-            .cnur_v3_backoff_until
+            .secondary_cnur_v3_cooldown_until
             .get(&primary_fp)
-            .is_some_and(|u| *u > now_instant)
-            || self
-                .secondary_cnur_v3_cooldown_until
-                .get(&primary_fp)
-                .is_some_and(|u| *u > now_instant);
+            .is_some_and(|u| *u > now_instant);
         let cloud_v3_plan = if allow_cloud_standby
             && primary_dev_id != [0_u8; 16]
             && self.device_token.is_some()
@@ -6904,6 +6642,11 @@ impl MobileP2pState {
                     };
                     match open_res {
                         Some(Ok(v3_resp)) => {
+                            if cutoff.ensure_unsealed(start_epoch).is_err()
+                                || *cancel_rx.borrow() != start_cancel_gen
+                            {
+                                return;
+                            }
                             let v3_leg_opt = v3_resp.legs.as_ref().and_then(|legs| {
                                 legs.iter()
                                     .find(|l| l.kind == sdr_wire::PathLegKind::CnurV3)
@@ -6912,7 +6655,10 @@ impl MobileP2pState {
                                 if let Some(slot_arc) = self_slot.upgrade() {
                                     if let Ok(mut slot) = slot_arc.lock() {
                                         if let Some(st) = slot.as_mut() {
-                                            st.record_cnur_v3_unsupported(primary_fp, Instant::now());
+                                            st.secondary_cnur_v3_cooldown_until.insert(
+                                                primary_fp,
+                                                Instant::now() + CNUR_V3_SECONDARY_COOLDOWN_TTL,
+                                            );
                                         }
                                     }
                                 }
@@ -7040,18 +6786,15 @@ impl MobileP2pState {
                                         };
                                         let Ok(peer_info) = peer_res else {
                                             drop(setup);
-                                            // Background secondary Stage 1B timeout MUST NOT poison
-                                            // primary `cnur_v3_backoff_until` or escalate
-                                            // `cnur_v3_stage1b_failures` without a fallback win; only
-                                            // rate-limit secondary hot-standby retries for 15s so
-                                            // immediate LAN failover still tries `:3479 CNUR v3` first!
+                                            // Background secondary Stage 1B timeout rate-limits
+                                            // hot-standby retries for 15s without setting udp_relay_blocked.
                                             if let Some(slot_arc) = self_slot.upgrade() {
                                                 if let Ok(mut slot) = slot_arc.lock() {
                                                     if let Some(st) = slot.as_mut() {
                                                         st.secondary_cnur_v3_cooldown_until.insert(
                                                             primary_fp,
                                                             Instant::now()
-                                                                + CNUR_V3_TRANSIENT_PEER_BACKOFF_TTL,
+                                                                + CNUR_V3_SECONDARY_COOLDOWN_TTL,
                                                         );
                                                     }
                                                 }
@@ -7131,6 +6874,21 @@ impl MobileP2pState {
                                     }
                                 }
                             }
+                            if connected.is_none()
+                                && cutoff.ensure_unsealed(start_epoch).is_ok()
+                                && *cancel_rx.borrow() == start_cancel_gen
+                            {
+                                if let Some(slot_arc) = self_slot.upgrade() {
+                                    if let Ok(mut slot) = slot_arc.lock() {
+                                        if let Some(st) = slot.as_mut() {
+                                            st.secondary_cnur_v3_cooldown_until.insert(
+                                                primary_fp,
+                                                Instant::now() + CNUR_V3_SECONDARY_COOLDOWN_TTL,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Some(Err(err)) => {
                             if let Some(slot_arc) = self_slot.upgrade() {
@@ -7174,18 +6932,23 @@ impl MobileP2pState {
                                                     now,
                                                 );
                                             }
-                                        } else if err.is_udp_relay_disabled() {
-                                            st.udp_relay_blocked = true;
-                                            st.udp_relay_blocked_until =
-                                                Some(now + UDP_RELAY_BLOCKED_TTL);
-                                        } else if matches!(
-                                            err,
-                                            HubError::Status {
-                                                status: 400 | 404 | 501,
-                                                ..
-                                            }
-                                        ) {
-                                            st.record_cnur_v3_unsupported(primary_fp, now);
+                                        } else if err.is_udp_relay_disabled()
+                                            || matches!(
+                                                err,
+                                                HubError::Status {
+                                                    status: 400 | 404 | 501,
+                                                    ..
+                                                } | HubError::Decode(_)
+                                            )
+                                        {
+                                            // Server-side `503 udp_relay_v3_disabled` / `400/404/501` /
+                                            // decode mismatch rate-limits hot-standby retries for 15s
+                                            // WITHOUT poisoning global `st.udp_relay_blocked` (only
+                                            // Stage 1A 800ms timeout proves network-level UDP block).
+                                            st.secondary_cnur_v3_cooldown_until.insert(
+                                                primary_fp,
+                                                now + CNUR_V3_SECONDARY_COOLDOWN_TTL,
+                                            );
                                         }
                                     }
                                 }
@@ -7247,7 +7010,7 @@ impl MobileP2pState {
                                 sec_hard_expire_ms,
                             );
                             if sec_channel == "UDP_RELAY" {
-                                st.clear_cnur_v3_backoff_for_peer(&primary_fp);
+                                st.secondary_cnur_v3_cooldown_until.remove(&primary_fp);
                             }
                         } else {
                             stale_to_close = Some((sec_conn, sec_relay.take()));
@@ -7429,38 +7192,12 @@ impl MobileP2pState {
         }
     }
 
-    fn record_cnur_v3_stage1b_timeout(&mut self, fp: [u8; SHA384_BYTES], now: Instant) -> Duration {
-        let count = self.cnur_v3_stage1b_failures.entry(fp).or_insert(0);
-        *count = count.saturating_add(1);
-        let ttl = if *count <= 1 {
-            CNUR_V3_TRANSIENT_PEER_BACKOFF_TTL
-        } else {
-            CNUR_V3_BACKOFF_TTL
-        };
-        self.cnur_v3_backoff_until.insert(fp, now + ttl);
-        ttl
-    }
-
-    fn record_cnur_v3_unsupported(&mut self, fp: [u8; SHA384_BYTES], now: Instant) {
-        self.cnur_v3_stage1b_failures.insert(fp, 2);
-        self.cnur_v3_backoff_until
-            .insert(fp, now + CNUR_V3_BACKOFF_TTL);
-    }
-
-    fn clear_cnur_v3_backoff_for_peer(&mut self, fp: &[u8; SHA384_BYTES]) {
-        self.cnur_v3_backoff_until.remove(fp);
-        self.cnur_v3_stage1b_failures.remove(fp);
-        self.secondary_cnur_v3_cooldown_until.remove(fp);
-    }
-
     fn rebind_sockets(&mut self) {
         self.close_active_conn(b"network-changed");
         self.close_all_relay_slots();
         self.node_cooldowns.clear();
         self.udp_relay_blocked = false;
         self.udp_relay_blocked_until = None;
-        self.cnur_v3_backoff_until.clear();
-        self.cnur_v3_stage1b_failures.clear();
         self.secondary_cnur_v3_cooldown_until.clear();
         self.sdr_v3_fetch_cooldown_until = None;
         let now = self.orchestrator_now_ms();
@@ -8046,8 +7783,6 @@ impl MobileP2pState {
         self.user_epoch = temp.user_epoch;
         self.dir_seq = temp.dir_seq;
         if dir_seq_advanced {
-            self.cnur_v3_backoff_until.clear();
-            self.cnur_v3_stage1b_failures.clear();
             self.secondary_cnur_v3_cooldown_until.clear();
         }
         self.peer_directory_sha384 = temp.peer_directory_sha384.clone();
@@ -9013,8 +8748,6 @@ impl MobileP2pState {
         }
         if bypass_cooldown {
             self.node_cooldowns.clear();
-            self.cnur_v3_backoff_until.clear();
-            self.cnur_v3_stage1b_failures.clear();
             self.secondary_cnur_v3_cooldown_until.clear();
             self.sdr_v3_fetch_cooldown_until = None;
         }
@@ -9831,11 +9564,6 @@ impl MobileP2pState {
             self.udp_relay_blocked = false;
             self.udp_relay_blocked_until = None;
         }
-        let now_v3 = Instant::now();
-        self.cnur_v3_backoff_until
-            .retain(|_, until| *until > now_v3);
-        let cnur_v3_backed_off_fps: HashSet<[u8; SHA384_BYTES]> =
-            self.cnur_v3_backoff_until.keys().copied().collect();
         let had_online_compute = cloud_peers
             .as_deref()
             .is_some_and(|peers| peers.iter().any(|p| p.online && p.can_serve_compute));
@@ -9845,8 +9573,8 @@ impl MobileP2pState {
         if self.sdr_relay_map_v3.as_ref().is_some_and(|m| {
             m.expires_at <= now_unix_v3_cache.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS)
         }) {
-            // `R1-P0-02`: drop expired `VerifiedSdrRelayMapV3` and refresh on demand when cloud is
-            // reachable (or fall back cleanly to CNUR v2 if unavailable).
+            // Drop expired `VerifiedSdrRelayMapV3` and refresh on demand when cloud is
+            // reachable (or fall back cleanly to Tier-4 WSS if unavailable).
             self.sdr_relay_map_v3 = None;
         }
         // `SdrRelayMapV3` has a 1-hour TTL while Passport refreshes every 24 hours; refresh it on
@@ -9945,7 +9673,6 @@ impl MobileP2pState {
                 lan_discovery_key: self.lan_discovery_key,
                 allow_dev,
                 udp_relay_blocked,
-                cnur_v3_backed_off_fps,
                 cooled_down_nodes: cooled_down_nodes.clone(),
             }))
         });
@@ -10181,21 +9908,6 @@ impl MobileP2pState {
             if t.udp_relay_blocked.load(Ordering::Acquire) {
                 any_udp_relay_blocked = true;
             }
-            let unsupported_fps: HashSet<[u8; SHA384_BYTES]> = t
-                .cnur_v3_node_unsupported_fps
-                .lock()
-                .map(|mut g| g.drain(..).collect())
-                .unwrap_or_default();
-            for &fp in &unsupported_fps {
-                self.record_cnur_v3_unsupported(fp, now_after_race);
-            }
-            if let Ok(mut fps) = t.cnur_v3_peer_timeout_fps.lock() {
-                for fp in fps.drain(..) {
-                    if !unsupported_fps.contains(&fp) {
-                        self.record_cnur_v3_stage1b_timeout(fp, now_after_race);
-                    }
-                }
-            }
             if let Ok(mut guard) = t.node_cooldowns.lock() {
                 for (nid, dur, reason) in guard.drain(..) {
                     self.record_node_cooldown(nid, dur, reason, now_after_race);
@@ -10328,7 +10040,7 @@ impl MobileP2pState {
                 let res = self.install_probed_winner_with_mbb(probed, make_before_break);
                 if res.is_ok() {
                     if let Some(fp) = winner_cnur_v3_fp {
-                        self.clear_cnur_v3_backoff_for_peer(&fp);
+                        self.secondary_cnur_v3_cooldown_until.remove(&fp);
                     }
                     if let Some(sec) = secondary_candidate.take() {
                         let sec_is_v3 = sec
@@ -10347,7 +10059,7 @@ impl MobileP2pState {
                         );
                         if sec_is_v3 {
                             if let Some(fp) = sec_fp {
-                                self.clear_cnur_v3_backoff_for_peer(&fp);
+                                self.secondary_cnur_v3_cooldown_until.remove(&fp);
                             }
                         }
                     }
@@ -10400,6 +10112,9 @@ impl MobileP2pState {
                 let any_relay_unreachable = target_telems
                     .iter()
                     .any(|t| t.relay_unreachable.load(Ordering::Acquire));
+                let any_peer_offline = target_telems
+                    .iter()
+                    .any(|t| t.peer_offline.load(Ordering::Acquire));
                 let any_stun_failed = target_telems
                     .iter()
                     .any(|t| t.stun_probe_failed.load(Ordering::Acquire));
@@ -10421,6 +10136,8 @@ impl MobileP2pState {
                     "relay_pair_timeout"
                 } else if any_relay_unreachable {
                     "relay_unreachable"
+                } else if any_peer_offline {
+                    "peer_offline"
                 } else if any_stun_failed {
                     "stun_blocked"
                 } else if any_sym_skip || any_punch {
@@ -10995,8 +10712,6 @@ impl MobileImeSession {
             active_relay_node_url: None,
             udp_relay_blocked: false,
             udp_relay_blocked_until: None,
-            cnur_v3_backoff_until: HashMap::new(),
-            cnur_v3_stage1b_failures: HashMap::new(),
             secondary_cnur_v3_cooldown_until: HashMap::new(),
             sdr_v3_fetch_cooldown_until: None,
             last_nat_type: NatType::Unknown,
@@ -29294,12 +29009,11 @@ mod tests {
 
     #[test]
     fn wave5_mobile_tier35_udp_relay_cnsa2_quic_and_safe001_password_cutoff() {
-        use ime_p2p_quic::{
-            CNUR_BIND_CONFIRM_BYTES, CNUR_BIND_FLAG_PEER_BOUND, CNUR_DATA_HEADER_BYTES,
-            CNUR_MAGIC, CNUR_MAX_WIRE_BYTES, CNUR_TYPE_BIND_CONFIRM, CNUR_TYPE_BIND_REQ,
-            CNUR_TYPE_DATA, CNUR_VERSION, P2pServer, compute_cnur_cookie24,
-            decode_and_verify_bind_confirm, decode_bind_req, encode_b64url, encode_bind_ack,
-            encode_bind_challenge,
+        use ime_p2p_quic::{P2pServer, VerifiedSdrRelayMapV3, encode_b64url};
+        use sdr_wire::{
+            CNUR_V3_FLAG_PEER_BOUND, CnurV3C2rControlPacket, CnurV3Direction, CnurV3RoleSubkeys,
+            RedactedSecretB64, SdrRelayMapNodeV3, decode_v3_c2r_control, decode_v3_data_frame,
+            encode_v3_bind_ack, encode_v3_bind_challenge, encode_v3_data_frame,
         };
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
@@ -29308,12 +29022,18 @@ mod tests {
         let pc_id = MlDsa87Identity::generate().unwrap();
         let mob_uuid = [0x61_u8; 16];
         let pc_uuid = [0x62_u8; 16];
-        let token_pc = [0x71_u8; 16];
+        let token_pc = [0x71_u8; 8];
         let key_pc = [0x81_u8; 32];
-        let token_mob = [0x72_u8; 16];
+        let token_mob = [0x72_u8; 8];
         let key_mob = [0x82_u8; 32];
+        let obf_key = [0x63_u8; 32];
+        let obf_b64 = encode_b64url(&obf_key);
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
 
-        // 1. Spawn mock CNUR v2 UDP relay + PC callee on a background Tokio thread.
+        // 1. Spawn mock CNUR v3 UDP relay + PC callee on a background Tokio thread.
         let (udp_addr_tx, udp_addr_rx) = std::sync::mpsc::channel();
         let close_reason_pc = Arc::new(Mutex::new(Vec::<String>::new()));
         let close_reason_pc_srv = Arc::clone(&close_reason_pc);
@@ -29332,14 +29052,18 @@ mod tests {
                 let relay_addr = relay_sock.local_addr().unwrap();
                 udp_addr_tx.send(relay_addr).unwrap();
 
+                let sub_pc = CnurV3RoleSubkeys::derive(&key_pc, &token_pc);
+                let sub_mob = CnurV3RoleSubkeys::derive(&key_mob, &token_mob);
                 let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
                 let relay_task = tokio::spawn(async move {
-                    let cookie_key = [0x55_u8; 32];
-                    let bucket = 1_767_000_000_u64 / 30;
+                    let cookie24 = [0x55_u8; 24];
                     let mut bound_pc: Option<SocketAddr> = None;
                     let mut seq_pc = 0_u64;
                     let mut bound_mob: Option<SocketAddr> = None;
                     let mut seq_mob = 0_u64;
+                    let mut r2c_seq_pc = 1_u32;
+                    let mut r2c_seq_mob = 1_u32;
+                    let mut srv_ctr = 1_u32;
                     let mut buf = [0_u8; 2048];
                     loop {
                         tokio::select! {
@@ -29348,65 +29072,109 @@ mod tests {
                             recv = relay_sock.recv_from(&mut buf) => {
                                 let Ok((n, from)) = recv else { continue; };
                                 let pkt = &buf[..n];
-                                if n < 6 || &pkt[0..4] != CNUR_MAGIC || pkt[4] != CNUR_VERSION { continue; }
-                                match pkt[5] {
-                                    CNUR_TYPE_BIND_REQ => {
-                                        let Ok(req) = decode_bind_req(pkt) else { continue; };
-                                        let cookie = compute_cnur_cookie24(
-                                            &cookie_key, from, &req.session_token, &req.client_nonce, req.rebind_seq, bucket,
-                                        );
-                                        let ch = encode_bind_challenge(&req.session_token, &req.client_nonce, &cookie);
-                                        let _ = relay_sock.send_to(&ch, from).await;
-                                    }
-                                    CNUR_TYPE_BIND_CONFIRM => {
-                                        if n != CNUR_BIND_CONFIRM_BYTES { continue; }
-                                        let tok: [u8; 16] = pkt[6..22].try_into().unwrap();
-                                        let is_pc = tok == token_pc;
-                                        let rkey = if is_pc { key_pc } else if tok == token_mob { key_mob } else { continue; };
-                                        let Ok(conf) = decode_and_verify_bind_confirm(pkt, &rkey) else { continue; };
-                                        let was_both = bound_pc.is_some() && bound_mob.is_some();
-                                        if is_pc {
-                                            if conf.rebind_seq <= seq_pc { continue; }
-                                            seq_pc = conf.rebind_seq;
-                                            bound_pc = Some(from);
-                                        } else {
-                                            if conf.rebind_seq <= seq_mob { continue; }
-                                            seq_mob = conf.rebind_seq;
-                                            bound_mob = Some(from);
+                                let mut srv_nonce12 = [0_u8; 12];
+                                srv_nonce12[..4].copy_from_slice(&srv_ctr.to_be_bytes());
+                                srv_ctr = srv_ctr.wrapping_add(1);
+                                if let Some(ctrl) = decode_v3_c2r_control(&sub_pc, pkt) {
+                                    match ctrl {
+                                        CnurV3C2rControlPacket::BindReq(req) => {
+                                            let ch = encode_v3_bind_challenge(&sub_pc, &token_pc, &srv_nonce12, &req.nonce16, &cookie24, 0, &[]).unwrap();
+                                            let _ = relay_sock.send_to(&ch, from).await;
                                         }
-                                        let now_both = bound_pc.is_some() && bound_mob.is_some();
-                                        let flags = if now_both { CNUR_BIND_FLAG_PEER_BOUND } else { 0 };
-                                        let ack = encode_bind_ack(&tok, &rkey, conf.rebind_seq, flags).unwrap();
-                                        let _ = relay_sock.send_to(&ack, from).await;
-                                        if !was_both && now_both {
-                                            if is_pc {
+                                        CnurV3C2rControlPacket::BindConfirm(conf) => {
+                                            let was_both = bound_pc.is_some() && bound_mob.is_some();
+                                            if conf.rebind_seq > seq_pc {
+                                                seq_pc = conf.rebind_seq;
+                                                bound_pc = Some(from);
+                                            }
+                                            let now_both = bound_pc.is_some() && bound_mob.is_some();
+                                            let flags = if now_both { CNUR_V3_FLAG_PEER_BOUND } else { 0 };
+                                            let ack = encode_v3_bind_ack(&sub_pc, &token_pc, &srv_nonce12, flags, seq_pc, &[0; 8], &[]).unwrap();
+                                            let _ = relay_sock.send_to(&ack, from).await;
+                                            if !was_both && now_both {
                                                 if let Some(m_addr) = bound_mob {
-                                                    let p_ack = encode_bind_ack(&token_mob, &key_mob, seq_mob, CNUR_BIND_FLAG_PEER_BOUND).unwrap();
+                                                    srv_nonce12[4..8].copy_from_slice(&srv_ctr.to_be_bytes());
+                                                    srv_ctr = srv_ctr.wrapping_add(1);
+                                                    let p_ack = encode_v3_bind_ack(&sub_mob, &token_mob, &srv_nonce12, CNUR_V3_FLAG_PEER_BOUND, seq_mob, &[0; 8], &[]).unwrap();
                                                     let _ = relay_sock.send_to(&p_ack, m_addr).await;
                                                 }
-                                            } else if let Some(p_addr) = bound_pc {
-                                                let p_ack = encode_bind_ack(&token_pc, &key_pc, seq_pc, CNUR_BIND_FLAG_PEER_BOUND).unwrap();
-                                                let _ = relay_sock.send_to(&p_ack, p_addr).await;
                                             }
                                         }
                                     }
-                                    CNUR_TYPE_DATA => {
-                                        if n <= CNUR_DATA_HEADER_BYTES || n > CNUR_MAX_WIRE_BYTES { continue; }
-                                        let tok: [u8; 16] = pkt[6..22].try_into().unwrap();
-                                        let fwd = if tok == token_pc && bound_pc == Some(from) {
-                                            bound_mob.map(|d| (d, token_mob))
-                                        } else if tok == token_mob && bound_mob == Some(from) {
-                                            bound_pc.map(|d| (d, token_pc))
-                                        } else {
-                                            None
-                                        };
-                                        if let Some((dst, ptok)) = fwd {
-                                            let mut out = pkt.to_vec();
-                                            out[6..22].copy_from_slice(&ptok);
-                                            let _ = relay_sock.send_to(&out, dst).await;
+                                    continue;
+                                }
+                                if let Some(ctrl) = decode_v3_c2r_control(&sub_mob, pkt) {
+                                    match ctrl {
+                                        CnurV3C2rControlPacket::BindReq(req) => {
+                                            let ch = encode_v3_bind_challenge(&sub_mob, &token_mob, &srv_nonce12, &req.nonce16, &cookie24, 0, &[]).unwrap();
+                                            let _ = relay_sock.send_to(&ch, from).await;
+                                        }
+                                        CnurV3C2rControlPacket::BindConfirm(conf) => {
+                                            let was_both = bound_pc.is_some() && bound_mob.is_some();
+                                            if conf.rebind_seq > seq_mob {
+                                                seq_mob = conf.rebind_seq;
+                                                bound_mob = Some(from);
+                                            }
+                                            let now_both = bound_pc.is_some() && bound_mob.is_some();
+                                            let flags = if now_both { CNUR_V3_FLAG_PEER_BOUND } else { 0 };
+                                            let ack = encode_v3_bind_ack(&sub_mob, &token_mob, &srv_nonce12, flags, seq_mob, &[0; 8], &[]).unwrap();
+                                            let _ = relay_sock.send_to(&ack, from).await;
+                                            if !was_both && now_both {
+                                                if let Some(p_addr) = bound_pc {
+                                                    srv_nonce12[4..8].copy_from_slice(&srv_ctr.to_be_bytes());
+                                                    srv_ctr = srv_ctr.wrapping_add(1);
+                                                    let p_ack = encode_v3_bind_ack(&sub_pc, &token_pc, &srv_nonce12, CNUR_V3_FLAG_PEER_BOUND, seq_pc, &[0; 8], &[]).unwrap();
+                                                    let _ = relay_sock.send_to(&p_ack, p_addr).await;
+                                                }
+                                            }
                                         }
                                     }
-                                    _ => {}
+                                    continue;
+                                }
+                                if bound_pc == Some(from) {
+                                    if let (Ok((_, payload)), Some(m_addr)) = (
+                                        decode_v3_data_frame(
+                                            &sub_pc,
+                                            CnurV3Direction::C2r,
+                                            &token_pc,
+                                            pkt,
+                                            None,
+                                        ),
+                                        bound_mob,
+                                    ) {
+                                        let out = encode_v3_data_frame(
+                                            &sub_mob,
+                                            CnurV3Direction::R2c,
+                                            &token_mob,
+                                            r2c_seq_mob,
+                                            &payload,
+                                        )
+                                        .unwrap();
+                                        r2c_seq_mob += 1;
+                                        let _ = relay_sock.send_to(&out, m_addr).await;
+                                    }
+                                } else if bound_mob == Some(from) {
+                                    if let (Ok((_, payload)), Some(p_addr)) = (
+                                        decode_v3_data_frame(
+                                            &sub_mob,
+                                            CnurV3Direction::C2r,
+                                            &token_mob,
+                                            pkt,
+                                            None,
+                                        ),
+                                        bound_pc,
+                                    ) {
+                                        let out = encode_v3_data_frame(
+                                            &sub_pc,
+                                            CnurV3Direction::R2c,
+                                            &token_pc,
+                                            r2c_seq_pc,
+                                            &payload,
+                                        )
+                                        .unwrap();
+                                        r2c_seq_pc += 1;
+                                        let _ = relay_sock.send_to(&out, p_addr).await;
+                                    }
                                 }
                             }
                         }
@@ -29420,30 +29188,25 @@ mod tests {
                     TrustPolicy::PinnedPubkeys(vec![mob_pk]),
                 )
                 .unwrap();
-                let (_pc_cancel_tx, pc_cancel_rx) = tokio::sync::watch::channel(false);
-                let pc_creds = CnurSessionCredentials::from_b64url(
+                let pc_creds = build_cnur_v3_credentials(
                     relay_addr,
                     &encode_b64url(&token_pc),
                     &encode_b64url(&key_pc),
-                    1232,
+                    obf_key,
+                    now_unix,
+                    1220,
                     60,
                 )
                 .unwrap();
-                let pc_udp = CnurUdpRelayClient::bind_and_wait_peer(
+                let pc_slot = server.stun_mux().allocate_sdr_relay_slot().unwrap();
+                let mut pc_v3 = spawn_cnur_v3_relay_client(
                     pc_creds,
-                    false,
-                    Duration::from_secs(3),
-                    pc_cancel_rx.clone(),
-                )
-                .await
-                .unwrap();
-                let pc_slot = server.stun_mux().allocate_relay_slot().unwrap();
-                let pc_bridge = spawn_udp_relay_bridge(
-                    server.stun_mux().clone(),
+                    CnurV3ClientConfig::default(),
                     pc_slot,
-                    pc_udp,
-                    pc_cancel_rx,
-                );
+                    None,
+                )
+                .unwrap();
+                pc_v3.wait_bound(Duration::from_secs(3)).await.unwrap();
 
                 if let Ok(Ok(Some(conn))) =
                     tokio::time::timeout(Duration::from_secs(5), server.accept()).await
@@ -29454,7 +29217,7 @@ mod tests {
                 while !stop_bg_srv.load(Ordering::Acquire) {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                pc_bridge.abort();
+                pc_v3.abort();
                 let _ = stop_tx.send(true);
                 let _ = relay_task.await;
                 server.close();
@@ -29463,7 +29226,7 @@ mod tests {
 
         let udp_relay_addr = udp_addr_rx.recv().unwrap();
 
-        // 2. Spawn mock HTTP cloud relay control plane serving `/api/v1/ime/relay/open` for `"transport": "udp"`.
+        // 2. Spawn mock HTTP cloud relay control plane serving `/api/v1/ime/relay/open` for CNUR v3 UDP.
         let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let http_addr = http_listener.local_addr().unwrap();
         let seen_transports = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -29471,17 +29234,79 @@ mod tests {
         let udp_addr_str = udp_relay_addr.to_string();
         let tok_mob_b64 = encode_b64url(&token_mob);
         let key_mob_b64 = encode_b64url(&key_mob);
+        let sid_b64 = encode_b64url(&[0xCC_u8; 32]);
+        let obf_b64_http = obf_b64.clone();
         let http_handle = std::thread::spawn(move || {
             if let Ok((mut s, _)) = http_listener.accept() {
-                let mut buf = [0_u8; 4096];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let req_text = String::from_utf8_lossy(&buf[..n]);
-                if req_text.contains("\"transport\":\"udp\"") {
-                    seen_transports_srv.lock().unwrap().push("udp".to_owned());
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0_u8; 2048];
+                let mut expected_total: Option<usize> = None;
+                while let Ok(n) = s.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&raw_bytes[..pos]);
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + cl);
+                        }
+                    }
+                    if expected_total.is_some_and(|tot| raw_bytes.len() >= tot) {
+                        break;
+                    }
                 }
-                let body = format!(
-                    r#"{{"protocol_version":2,"transport":"udp","session_id":"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC","relay_id":"jp-udp-1","ws_path":"","expires_in_s":30,"max_frame_bytes":1232,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800,"udp_addr":"{udp_addr_str}","udp_session_token_b64":"{tok_mob_b64}","udp_binding_key_b64":"{key_mob_b64}","udp_max_payload_bytes":1232,"udp_idle_timeout_s":60}}"#
-                );
+                let req_text = String::from_utf8_lossy(&raw_bytes);
+                if req_text.contains("\"transport\":\"udp\"")
+                    && req_text.contains("\"cnur_version\":3")
+                {
+                    seen_transports_srv.lock().unwrap().push("v3".to_owned());
+                }
+                let body = serde_json::json!({
+                    "protocol_version": CNIME_NET_PROTOCOL_VERSION,
+                    "transport": "udp",
+                    "session_id": sid_b64,
+                    "relay_id": "jp-udp-1",
+                    "ws_path": "",
+                    "expires_at": "2036-01-01T00:00:00Z",
+                    "expires_in_s": 30,
+                    "max_frame_bytes": 1220,
+                    "pair_timeout_s": 10,
+                    "idle_timeout_s": 60,
+                    "max_lifetime_s": 1800,
+                    "udp_addr": udp_addr_str,
+                    "udp_session_token_b64": tok_mob_b64,
+                    "udp_binding_key_b64": key_mob_b64,
+                    "udp_max_payload_bytes": 1220,
+                    "udp_idle_timeout_s": 60,
+                    "server_unix_ms": now_unix * 1000,
+                    "hard_expire_unix_ms": (now_unix + 1800) * 1000,
+                    "hard_expire_in_ms": 1_800_000,
+                    "legs": [{
+                        "leg_id": 1,
+                        "kind": "cnur_v3",
+                        "relay_id": "jp-udp-1",
+                        "udp_addr": udp_addr_str,
+                        "priority": 100,
+                        "max_quic_mtu": 1220,
+                        "udp_v3_obf_key_b64": obf_b64_http,
+                        "hard_expire_unix_ms": (now_unix + 1800) * 1000,
+                        "hard_expire_in_ms": 1_800_000
+                    }]
+                })
+                .to_string();
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -29497,8 +29322,9 @@ mod tests {
         blob.hub_base_url = sig_url.clone();
         blob.passport = Some("v2.testkid.payload.sig".to_owned());
         blob.passport_expires_at_unix = 4_102_444_800;
-        blob.trusted_peers
-            .push(make_relay_test_peer(pc_uuid, "UDP-Relay-PC", &pc_id, false));
+        let mut pc_peer = make_relay_test_peer(pc_uuid, "UDP-Relay-PC", &pc_id, false);
+        pc_peer.peer_caps = vec![CAP_CNUR_V3.to_owned()];
+        blob.trusted_peers.push(pc_peer);
         session
             .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
             .unwrap();
@@ -29507,18 +29333,37 @@ mod tests {
             let st = slot.as_mut().unwrap();
             st.relay_map = Some(VerifiedRelayMap {
                 map_seq: 1,
-                generated_at: 1_767_000_000,
+                generated_at: now_unix as i64,
                 nodes: vec![ime_p2p_quic::RelayMapNode {
                     id: "jp-udp-1".to_owned(),
                     region: "jp".to_owned(),
                     signal_base_url: sig_url.clone(),
                     relay_ws_base_url: format!("ws://{http_addr}"),
                     stun_addrs: vec!["127.0.0.1:3478".to_owned()],
-                    udp_relay_addr: udp_relay_addr.to_string(),
+                    udp_relay_addr: String::new(),
                     priority: 10,
                     protocol_version: CNIME_NET_PROTOCOL_VERSION,
                 }],
                 raw_sha384: [0_u8; SHA384_BYTES],
+                content_sha384: [0_u8; SHA384_BYTES],
+            });
+            st.sdr_relay_map_v3 = Some(VerifiedSdrRelayMapV3 {
+                version: 3,
+                map_seq: 1,
+                generated_at: now_unix as i64,
+                expires_at: (now_unix + 3600) as i64,
+                nodes: vec![SdrRelayMapNodeV3 {
+                    id: "jp-udp-1".to_owned(),
+                    region: "jp".to_owned(),
+                    signal_base_url: sig_url.clone(),
+                    relay_ws_base_url: format!("ws://{http_addr}"),
+                    stun_addrs: vec!["127.0.0.1:3478".to_owned()],
+                    udp_relay_addr: String::new(),
+                    udp_relay_v3_addr: Some(udp_relay_addr.to_string()),
+                    udp_v3_obf_key_b64: Some(RedactedSecretB64::new(obf_b64)),
+                    priority: 10,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                }],
                 content_sha384: [0_u8; SHA384_BYTES],
             });
             st.cached_cloud_peers = Some((
@@ -29539,15 +29384,15 @@ mod tests {
             ));
         }
 
-        // 3. Connect via Tier-3.5 UDP Relay (`"UDP_RELAY"`).
+        // 3. Connect via Tier-3.5 CNUR v3 UDP Relay (`"UDP_RELAY"`).
         assert!(session.wakeup_peer());
         let info = session.active_peer_info().expect("must connect via UDP_RELAY");
         assert_eq!(info.channel, "UDP_RELAY");
         assert!(!info.is_lan);
-        assert_eq!(*seen_transports.lock().unwrap(), vec!["udp".to_owned()]);
+        assert_eq!(*seen_transports.lock().unwrap(), vec!["v3".to_owned()]);
 
         // 4. SAFE-001 password cutoff immediately tears down UDP_RELAY, reclaims virtual slot
-        //    (dropping + zeroizing CnurBindingKey), and enters SuspendedSensitive with zero traffic!
+        //    (dropping + zeroizing CNUR v3 keys), and enters SuspendedSensitive with zero traffic!
         session.set_sensitive_input_context(true);
         assert!(session.active_peer_info().is_none());
         {
@@ -29567,7 +29412,8 @@ mod tests {
 
     #[test]
     fn wave5_mobile_udp_relay_1200ms_block_and_503_disabled_fallback_to_tier4_wss() {
-        use ime_p2p_quic::encode_b64url;
+        use ime_p2p_quic::{VerifiedSdrRelayMapV3, encode_b64url};
+        use sdr_wire::{RedactedSecretB64, SdrRelayMapNodeV3};
         use std::io::{Read as _, Write as _};
         use std::net::{TcpListener, UdpSocket};
 
@@ -29575,8 +29421,12 @@ mod tests {
         let pc_id = MlDsa87Identity::generate().unwrap();
         let mob_uuid = [0x91_u8; 16];
         let pc_uuid = [0x92_u8; 16];
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
 
-        // Bind a black-hole UDP socket that NEVER replies (simulating corporate firewall blocking :3478).
+        // Bind a black-hole UDP socket that NEVER replies (simulating corporate firewall blocking :3479).
         let blackhole_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         let blackhole_addr = blackhole_udp.local_addr().unwrap();
 
@@ -29585,19 +29435,52 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::<String>::new()));
         let requests_srv = Arc::clone(&requests);
         let bh_str = blackhole_addr.to_string();
-        let tok_b64 = encode_b64url(&[0x31_u8; 16]);
+        let tok_b64 = encode_b64url(&[0x31_u8; 8]);
         let key_b64 = encode_b64url(&[0x41_u8; 32]);
+        let sid_b64 = encode_b64url(&[0xDD_u8; 32]);
+        let obf_b64 = encode_b64url(&[0x51_u8; 32]);
+        let obf_b64_http = obf_b64.clone();
 
         let http_handle = std::thread::spawn(move || {
             for idx in 0..4_usize {
                 let Ok((mut s, _)) = http_listener.accept() else {
                     break;
                 };
-                let mut buf = [0_u8; 4096];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let transport = if text.contains("\"transport\":\"udp\"") {
-                    "udp"
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0_u8; 2048];
+                let mut expected_total: Option<usize> = None;
+                while let Ok(n) = s.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&raw_bytes[..pos]);
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + cl);
+                        }
+                    }
+                    if expected_total.is_some_and(|tot| raw_bytes.len() >= tot) {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw_bytes).into_owned();
+                let transport = if text.contains("\"cnur_version\":3") {
+                    "v3"
+                } else if text.contains("\"transport\":\"udp\"") {
+                    "v2"
                 } else if text.contains("\"transport\":\"wss\"") {
                     "wss"
                 } else {
@@ -29608,9 +29491,39 @@ mod tests {
                 let (status, body) = match idx {
                     0 => (
                         "200 OK",
-                        format!(
-                            r#"{{"protocol_version":2,"transport":"udp","session_id":"DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD","relay_id":"jp-fb-1","ws_path":"","expires_in_s":30,"max_frame_bytes":1232,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800,"udp_addr":"{bh_str}","udp_session_token_b64":"{tok_b64}","udp_binding_key_b64":"{key_b64}","udp_max_payload_bytes":1232,"udp_idle_timeout_s":60}}"#
-                        ),
+                        serde_json::json!({
+                            "protocol_version": CNIME_NET_PROTOCOL_VERSION,
+                            "transport": "udp",
+                            "session_id": sid_b64,
+                            "relay_id": "jp-fb-1",
+                            "ws_path": "",
+                            "expires_at": "2036-01-01T00:00:00Z",
+                            "expires_in_s": 30,
+                            "max_frame_bytes": 1220,
+                            "pair_timeout_s": 10,
+                            "idle_timeout_s": 60,
+                            "max_lifetime_s": 1800,
+                            "udp_addr": bh_str,
+                            "udp_session_token_b64": tok_b64,
+                            "udp_binding_key_b64": key_b64,
+                            "udp_max_payload_bytes": 1220,
+                            "udp_idle_timeout_s": 60,
+                            "server_unix_ms": now_unix * 1000,
+                            "hard_expire_unix_ms": (now_unix + 1800) * 1000,
+                            "hard_expire_in_ms": 1_800_000,
+                            "legs": [{
+                                "leg_id": 1,
+                                "kind": "cnur_v3",
+                                "relay_id": "jp-fb-1",
+                                "udp_addr": bh_str,
+                                "priority": 100,
+                                "max_quic_mtu": 1220,
+                                "udp_v3_obf_key_b64": obf_b64_http,
+                                "hard_expire_unix_ms": (now_unix + 1800) * 1000,
+                                "hard_expire_in_ms": 1_800_000
+                            }]
+                        })
+                        .to_string(),
                     ),
                     2 => (
                         "503 Service Unavailable",
@@ -29636,8 +29549,9 @@ mod tests {
         blob.hub_base_url = sig_url.clone();
         blob.passport = Some("v2.testkid.payload.sig".to_owned());
         blob.passport_expires_at_unix = 4_102_444_800;
-        blob.trusted_peers
-            .push(make_relay_test_peer(pc_uuid, "FB-PC", &pc_id, false));
+        let mut pc_peer = make_relay_test_peer(pc_uuid, "FB-PC", &pc_id, false);
+        pc_peer.peer_caps = vec![CAP_MINISDR_IME_V1.to_owned(), CAP_CNUR_V3.to_owned()];
+        blob.trusted_peers.push(pc_peer);
         session
             .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
             .unwrap();
@@ -29647,18 +29561,37 @@ mod tests {
             let st = slot.as_mut().unwrap();
             st.relay_map = Some(VerifiedRelayMap {
                 map_seq: 1,
-                generated_at: 1_767_000_000,
+                generated_at: now_unix as i64,
                 nodes: vec![ime_p2p_quic::RelayMapNode {
                     id: "jp-fb-1".to_owned(),
                     region: "jp".to_owned(),
                     signal_base_url: sig_url.clone(),
                     relay_ws_base_url: format!("ws://{http_addr}"),
                     stun_addrs: vec!["127.0.0.1:3478".to_owned()],
-                    udp_relay_addr: blackhole_addr.to_string(),
+                    udp_relay_addr: String::new(),
                     priority: 10,
                     protocol_version: CNIME_NET_PROTOCOL_VERSION,
                 }],
                 raw_sha384: [0_u8; SHA384_BYTES],
+                content_sha384: [0_u8; SHA384_BYTES],
+            });
+            st.sdr_relay_map_v3 = Some(VerifiedSdrRelayMapV3 {
+                version: 3,
+                map_seq: 1,
+                generated_at: now_unix as i64,
+                expires_at: (now_unix + 3600) as i64,
+                nodes: vec![SdrRelayMapNodeV3 {
+                    id: "jp-fb-1".to_owned(),
+                    region: "jp".to_owned(),
+                    signal_base_url: sig_url.clone(),
+                    relay_ws_base_url: format!("ws://{http_addr}"),
+                    stun_addrs: vec!["127.0.0.1:3478".to_owned()],
+                    udp_relay_addr: String::new(),
+                    udp_relay_v3_addr: Some(blackhole_addr.to_string()),
+                    udp_v3_obf_key_b64: Some(RedactedSecretB64::new(obf_b64.clone())),
+                    priority: 10,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                }],
                 content_sha384: [0_u8; SHA384_BYTES],
             });
             st.cached_cloud_peers = Some((
@@ -29679,7 +29612,8 @@ mod tests {
             ));
         };
 
-        // Case A: Blackholed UDP -> times out at ~1200ms -> flips `udp_relay_blocked = true` -> immediately tries `"wss"`!
+        // Case A: Blackholed `:3479` CNUR v3 UDP -> Stage 1A times out at ~800ms -> flips
+        // `udp_relay_blocked = true` -> immediately tries `"wss"` with ZERO `:3478` v2 attempt!
         seed_cloud(&session);
         let t0 = Instant::now();
         {
@@ -29688,19 +29622,19 @@ mod tests {
         }
         let elapsed_a = t0.elapsed();
         assert!(
-            elapsed_a >= Duration::from_millis(1_100) && elapsed_a < Duration::from_secs(4),
-            "1200ms UDP block fallback took unexpected duration {elapsed_a:?}"
+            elapsed_a >= Duration::from_millis(700) && elapsed_a < Duration::from_secs(4),
+            "800ms CNUR v3 Stage 1A block fallback took unexpected duration {elapsed_a:?}"
         );
         {
             let slot = session.p2p.lock().unwrap();
             assert!(
                 slot.as_ref().unwrap().udp_relay_blocked,
-                "1200ms UDP block must cache udp_relay_blocked until network change"
+                "800ms CNUR v3 Stage 1A block must cache udp_relay_blocked until network change"
             );
         }
 
         // Case B: `notify_network_changed()` resets `udp_relay_blocked = false`; `503 udp_relay_disabled`
-        // immediately falls back to explicit `"wss"` with zero 1200ms wait!
+        // immediately falls back to explicit `"wss"` with zero Stage 1A wait and zero `:3478` v2 retry!
         session.notify_network_changed();
         {
             let slot = session.p2p.lock().unwrap();
@@ -29714,8 +29648,8 @@ mod tests {
         }
         let elapsed_b = t1.elapsed();
         assert!(
-            elapsed_b < Duration::from_millis(800),
-            "503 udp_relay_disabled must fall back to WSS immediately without 1200ms wait, took {elapsed_b:?}"
+            elapsed_b < Duration::from_millis(700),
+            "503 udp_relay_disabled must fall back to WSS immediately without Stage 1A wait, took {elapsed_b:?}"
         );
 
         drop(blackhole_udp);
@@ -29724,9 +29658,9 @@ mod tests {
         assert_eq!(
             *requests.lock().unwrap(),
             vec![
-                "udp".to_owned(),
+                "v3".to_owned(),
                 "wss".to_owned(),
-                "udp".to_owned(),
+                "v3".to_owned(),
                 "wss".to_owned(),
             ]
         );
@@ -32678,7 +32612,7 @@ mod tests {
     }
 
     #[test]
-    fn ca_p1_03_cnur_v3_open_relay_429_503_cooldown_zero_v2_wss_and_400_404_501_10m_backoff_to_v2() {
+    fn ca_p1_03_cnur_v3_open_relay_status_policy_cooldown_peer_offline_and_wss_fallback() {
         use ime_p2p_quic::{ClientPublicKey, ClientSigningKey, RelayMapNode, VerifiedRelayMap};
         use sdr_wire::{RedactedSecretB64, SdrRelayMapNodeV3, SdrRelayMapV3};
         use std::io::{Read as _, Write as _};
@@ -32852,7 +32786,6 @@ mod tests {
                     lan_discovery_key: None,
                     allow_dev: true,
                     udp_relay_blocked: false,
-                    cnur_v3_backed_off_fps: HashSet::new(),
                     cooled_down_nodes: HashMap::new(),
                 });
                 let target = DialTarget {
@@ -32948,8 +32881,8 @@ mod tests {
         );
 
         // Case 3: `:3479` `/relay/open` returns HTTP 400 (unsupported v3) ->
-        //         records 10m `cnur_v3_peer_timeout_fps` backoff AND seamlessly falls back to `:3478` v2!
-        let (reqs_400, telem_400) = run_case(vec![
+        //         skips `:3478` v2 completely and falls straight to WSS `/relay/open`!
+        let (reqs_400, _telem_400) = run_case(vec![
             (
                 400,
                 r#"{"error":"bad_request","message":"unknown version"}"#.to_owned(),
@@ -32957,14 +32890,14 @@ mod tests {
             ),
             (
                 503,
-                r#"{"error":"monthly_fuse_tripped","message":"stop after v2 attempt"}"#.to_owned(),
+                r#"{"error":"monthly_fuse_tripped","message":"stop after wss attempt"}"#.to_owned(),
                 Some(30),
             ),
         ]);
         assert_eq!(
             reqs_400.len(),
             2,
-            "HTTP 400 on :3479 MUST fall back to :3478 CNUR v2 (expected 2 calls: v3 then v2)"
+            "HTTP 400 on :3479 MUST fall straight to WSS (expected 2 calls: v3 then wss, zero v2)"
         );
         assert!(
             reqs_400[0].contains("\"cnur_version\":3"),
@@ -32972,22 +32905,38 @@ mod tests {
             reqs_400[0]
         );
         assert!(
-            !reqs_400[1].contains("\"cnur_version\":3")
-                && reqs_400[1].contains("\"transport\":\"udp\""),
-            "second request must fall back to :3478 CNUR v2 UDP, got: {}",
+            !reqs_400[1].contains("\"transport\":\"udp\"")
+                && reqs_400[1].contains("\"transport\":\"wss\""),
+            "second request must fall straight to WSS (zero :3478 CNUR v2 retry), got: {}",
             reqs_400[1]
         );
+
+        // Case 4a: `:3479` `/relay/open` returns real bp-imerelay nested HTTP 503
+        //          `udp_relay_v3_disabled` -> MUST fall straight through to WSS!
+        let (reqs_udp_v3_off, _telem_udp_v3_off) = run_case(vec![
+            (
+                503,
+                r#"{"error":{"code":"udp_relay_v3_disabled","message":"cnur v3 udp relay is not enabled on this node"}}"#.to_owned(),
+                None,
+            ),
+            (
+                503,
+                r#"{"error":"monthly_fuse_tripped","message":"stop at wss"}"#.to_owned(),
+                Some(30),
+            ),
+        ]);
+        assert_eq!(
+            reqs_udp_v3_off.len(),
+            2,
+            "HTTP 503 udp_relay_v3_disabled on :3479 MUST fall straight to WSS (zero v2 retry)"
+        );
         assert!(
-            telem_400
-                .cnur_v3_peer_timeout_fps
-                .lock()
-                .unwrap()
-                .contains(&pc_fp),
-            "HTTP 400 on :3479 MUST record 10m memory backoff for target_fp"
+            reqs_udp_v3_off[0].contains("\"cnur_version\":3")
+                && reqs_udp_v3_off[1].contains("\"transport\":\"wss\""),
+            "expected [cnur_version=3, wss], got: {reqs_udp_v3_off:?}"
         );
 
-        // Case 4: `:3479` `/relay/open` returns HTTP 503 `udp_relay_disabled` ->
-        //         skips `:3478` v2 completely and falls straight to WSS `/relay/open`!
+        // Case 4b: legacy HTTP 503 `udp_relay_disabled` -> ALSO falls straight to WSS!
         let (reqs_udp_off, _telem_udp_off) = run_case(vec![
             (
                 503,
@@ -33009,6 +32958,433 @@ mod tests {
             !reqs_udp_off[1].contains("\"transport\":\"udp\""),
             "second request after udp_relay_disabled must be WSS (not UDP v2)"
         );
+
+        // Case 5: un-upgraded/misconfigured node returns HTTP 200 with a retired CNUR v2 UDP
+        //         payload (no cnur_v3 leg / 16B token -> HubError::Decode) -> MUST fall straight to WSS!
+        let (reqs_legacy_200, _telem_legacy_200) = run_case(vec![
+            (
+                200,
+                r#"{"protocol_version":2,"transport":"udp","session_id":"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8","relay_id":"relay-test-01","ws_path":"","expires_at":"2026-12-30T01:00:10Z","expires_in_s":10,"max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800,"udp_addr":"127.0.0.1:3478","udp_session_token_b64":"EBESExQVFhcYGRobHB0eHw","udp_binding_key_b64":"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8","udp_max_payload_bytes":1232,"udp_idle_timeout_s":60}"#.to_owned(),
+                None,
+            ),
+            (
+                503,
+                r#"{"error":"monthly_fuse_tripped","message":"stop at wss"}"#.to_owned(),
+                Some(30),
+            ),
+        ]);
+        assert_eq!(
+            reqs_legacy_200.len(),
+            2,
+            "retired CNUR v2 200 OK payload (HubError::Decode) MUST fall straight to WSS"
+        );
+        assert!(
+            reqs_legacy_200[0].contains("\"cnur_version\":3")
+                && reqs_legacy_200[1].contains("\"transport\":\"wss\""),
+            "expected [cnur_version=3, wss], got: {reqs_legacy_200:?}"
+        );
+
+        // Case 6: node returns HTTP 200 with retired `"kind":"cnur_v2"` leg -> HubError::Decode -> WSS!
+        let (reqs_v2_leg_200, _telem_v2_leg_200) = run_case(vec![
+            (
+                200,
+                r#"{"protocol_version":2,"transport":"udp","session_id":"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8","relay_id":"relay-test-01","ws_path":"","expires_at":"2026-12-30T01:00:10Z","expires_in_s":10,"max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800,"udp_addr":"127.0.0.1:3478","udp_session_token_b64":"EBESExQVFhcYGRobHB0eHw","udp_binding_key_b64":"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8","udp_max_payload_bytes":1232,"udp_idle_timeout_s":60,"legs":[{"leg_id":1,"kind":"cnur_v2","relay_id":"relay-test-01","udp_addr":"127.0.0.1:3478","priority":350,"max_quic_mtu":1200}]}"#.to_owned(),
+                None,
+            ),
+            (
+                503,
+                r#"{"error":"monthly_fuse_tripped","message":"stop at wss"}"#.to_owned(),
+                Some(30),
+            ),
+        ]);
+        assert_eq!(
+            reqs_v2_leg_200.len(),
+            2,
+            "retired cnur_v2 leg 200 OK payload (HubError::Decode) MUST fall straight to WSS"
+        );
+        assert!(
+            reqs_v2_leg_200[0].contains("\"cnur_version\":3")
+                && reqs_v2_leg_200[1].contains("\"transport\":\"wss\""),
+            "expected [cnur_version=3, wss], got: {reqs_v2_leg_200:?}"
+        );
+
+        // Case 7a: `:3479` `/relay/open` returns real bpimerelay nested HTTP 404 `peer_offline` ->
+        //          MUST stop immediately with ZERO redundant WSS `/relay/open` call to the same node,
+        //          and MUST classify as `peer_offline` (not `relay_unreachable`)!
+        let (reqs_404_offline, telem_404_offline) = run_case(vec![(
+            404,
+            r#"{"error":{"code":"peer_offline","message":"target device is offline"}}"#.to_owned(),
+            None,
+        )]);
+        assert_eq!(
+            reqs_404_offline.len(),
+            1,
+            "HTTP 404 peer_offline on :3479 MUST stop immediately with ZERO redundant WSS retry: {reqs_404_offline:?}"
+        );
+        assert!(reqs_404_offline[0].contains("\"cnur_version\":3"));
+        assert!(telem_404_offline.peer_offline.load(Ordering::Acquire));
+        assert!(!telem_404_offline.relay_unreachable.load(Ordering::Acquire));
+
+        // Case 7b: `:3479` `/relay/open` returns generic HTTP 404 ->
+        //          ALSO stops immediately without sending a redundant WSS request to the same route,
+        //          and classifies as `relay_unreachable` (not `peer_offline`).
+        let (reqs_404_generic, telem_404_generic) =
+            run_case(vec![(404, r#"{}"#.to_owned(), None)]);
+        assert_eq!(
+            reqs_404_generic.len(),
+            1,
+            "HTTP 404 on :3479 MUST stop immediately with ZERO redundant WSS retry: {reqs_404_generic:?}"
+        );
+        assert!(!telem_404_generic.peer_offline.load(Ordering::Acquire));
+        assert!(telem_404_generic.relay_unreachable.load(Ordering::Acquire));
+
+        // Case 8: `:3479` `/relay/open` returns HTTP 501 Not Implemented ->
+        //         falls straight through to WSS!
+        let (reqs_501, _telem_501) = run_case(vec![
+            (
+                501,
+                r#"{"error":"not_implemented","message":"cnur v3 not implemented"}"#.to_owned(),
+                None,
+            ),
+            (
+                503,
+                r#"{"error":"monthly_fuse_tripped","message":"stop at wss"}"#.to_owned(),
+                Some(30),
+            ),
+        ]);
+        assert_eq!(
+            reqs_501.len(),
+            2,
+            "HTTP 501 on :3479 MUST fall straight to WSS (expected 2 calls: v3 then wss)"
+        );
+        assert!(
+            reqs_501[0].contains("\"cnur_version\":3")
+                && reqs_501[1].contains("\"transport\":\"wss\""),
+            "expected [cnur_version=3, wss], got: {reqs_501:?}"
+        );
+    }
+
+    #[test]
+    fn dial_skips_cnur_v3_straight_to_wss_when_peer_lacks_cap_or_map_missing_and_respects_cutoff() {
+        use ime_p2p_quic::{
+            ClientKeySet, ClientPublicKey, ClientSigningKey, RelayMapNode, VerifiedRelayMap,
+            VerifiedSdrRelayMapV3, encode_b64url,
+        };
+        use sdr_wire::{RedactedSecretB64, SdrRelayMapNodeV3, SdrRelayMapV3};
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_pk = pc_id.public_key_array();
+        let pc_fp = pc_id.fingerprint_sha384();
+        let pc_dev_id = [0x46_u8; 16];
+        let mob_seed = [0x47_u8; 32];
+
+        let run_skip_case = |peer_has_v3: bool,
+                             map_mode: &'static str,
+                             seal_mode: &'static str|
+         -> Vec<String> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop_http = Arc::new(AtomicBool::new(false));
+            let stop_http_bg = Arc::clone(&stop_http);
+            let reqs_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let reqs_bg = Arc::clone(&reqs_seen);
+            let cutoff = SensitiveCutoffHandle::new();
+            let cutoff_http = cutoff.clone();
+
+            let http_thread = std::thread::spawn(move || {
+                let mut call_idx = 0_usize;
+                let wss_ok_body = r#"{"protocol_version":2,"transport":"wss","session_id":"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8","relay_id":"relay-test-01","ws_path":"/api/v1/ime/relay?session=QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8","expires_in_s":30,"max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}"#;
+                while !stop_http_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut raw = Vec::new();
+                            let mut buf = [0_u8; 4096];
+                            let mut expected_total: Option<usize> = None;
+                            while let Ok(n) = stream.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                raw.extend_from_slice(&buf[..n]);
+                                if expected_total.is_none() {
+                                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                                        let cl = hdrs
+                                            .lines()
+                                            .find_map(|l| {
+                                                let (k, v) = l.split_once(':')?;
+                                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                                    v.trim().parse::<usize>().ok()
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .unwrap_or(0);
+                                        expected_total = Some(pos + 4 + cl);
+                                    }
+                                }
+                                if expected_total.is_some_and(|tot| raw.len() >= tot) {
+                                    break;
+                                }
+                            }
+                            if raw.is_empty() {
+                                continue;
+                            }
+                            let req_str = String::from_utf8_lossy(&raw).to_string();
+                            let first_line = req_str.lines().next().unwrap_or("");
+                            let body = req_str
+                                .split_once("\r\n\r\n")
+                                .map_or("", |(_, b)| b);
+                            reqs_bg
+                                .lock()
+                                .unwrap()
+                                .push(format!("{first_line}|{body}"));
+                            let (status, reason, resp_body) =
+                                if seal_mode == "during_v3_open" && call_idx == 0 {
+                                    cutoff_http.enter_sensitive();
+                                    (
+                                        503_u16,
+                                        "Service Unavailable",
+                                        r#"{"error":{"code":"udp_relay_v3_disabled","message":"disabled"}}"#,
+                                    )
+                                } else if seal_mode == "during_wss_open" && call_idx == 0 {
+                                    cutoff_http.enter_sensitive();
+                                    (200_u16, "OK", wss_ok_body)
+                                } else if seal_mode == "wss_200_unsealed" && call_idx == 0 {
+                                    (200_u16, "OK", wss_ok_body)
+                                } else {
+                                    (
+                                        503_u16,
+                                        "Service Unavailable",
+                                        r#"{"error":"monthly_fuse_tripped","message":"stop"}"#,
+                                    )
+                                };
+                            call_idx += 1;
+                            let resp = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                resp_body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let sig_url = format!("http://{addr}");
+            let sk = ClientSigningKey::from_seed("ck-skip-v3", [0x63; 32]).unwrap();
+            let ks = ClientKeySet::new(vec![ClientPublicKey {
+                kid: sk.public_key().kid,
+                pubkey: sk.public_key().pubkey,
+            }])
+            .unwrap();
+            let now_i64 = now_unix_secs();
+            let v3_map_opt = match map_mode {
+                "none" => None,
+                "valid" | "expired" => {
+                    let (gen_at, exp_at) = if map_mode == "expired" {
+                        (now_i64 - 7200, now_i64 - 3600)
+                    } else {
+                        (now_i64 - 10, now_i64 + 3600)
+                    };
+                    let mut raw_v3 = SdrRelayMapV3 {
+                        version: 3,
+                        map_seq: 1,
+                        generated_at: gen_at,
+                        expires_at: exp_at,
+                        nodes: vec![SdrRelayMapNodeV3 {
+                            id: "relay-test-01".to_owned(),
+                            region: "local".to_owned(),
+                            signal_base_url: sig_url.clone(),
+                            relay_ws_base_url: format!("ws://{addr}"),
+                            stun_addrs: vec!["127.0.0.1:3478".to_owned()],
+                            udp_relay_addr: String::new(),
+                            udp_relay_v3_addr: Some("127.0.0.1:3479".to_owned()),
+                            udp_v3_obf_key_b64: Some(RedactedSecretB64::new(encode_b64url(
+                                &[0x42; 32],
+                            ))),
+                            priority: 10,
+                            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                        }],
+                        kid: "ck-skip-v3".to_owned(),
+                        signature_b64: encode_b64url(&[0_u8; 64]),
+                        extra_sigs: Vec::new(),
+                    };
+                    let msg = raw_v3.signing_message().unwrap();
+                    raw_v3.signature_b64 = encode_b64url(&sk.sign_domain(b"", &msg));
+                    let verify_now = if map_mode == "expired" {
+                        gen_at + 10
+                    } else {
+                        now_i64
+                    };
+                    Some(
+                        VerifiedSdrRelayMapV3::verify_and_check(&raw_v3, &ks, verify_now, true)
+                            .unwrap(),
+                    )
+                }
+                _ => unreachable!(),
+            };
+
+            let v2_map = VerifiedRelayMap {
+                map_seq: 1,
+                generated_at: now_i64 - 10,
+                raw_sha384: [0x11; SHA384_BYTES],
+                content_sha384: [0x11; SHA384_BYTES],
+                nodes: vec![RelayMapNode {
+                    id: "relay-test-01".to_owned(),
+                    region: "local".to_owned(),
+                    priority: 10,
+                    signal_base_url: sig_url.clone(),
+                    relay_ws_base_url: format!("ws://{addr}"),
+                    stun_addrs: vec!["127.0.0.1:3478".to_owned()],
+                    udp_relay_addr: String::new(),
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                }],
+            };
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let telem = Arc::new(DialAttemptTelemetry::default());
+            rt.block_on(async move {
+                let mob_local = MlDsa87Identity::from_seed(mob_seed).unwrap();
+                let c4 = Arc::new(
+                    P2pClient::new(
+                        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                        &mob_local,
+                        TrustPolicy::PinnedPubkeys(vec![pc_pk]),
+                    )
+                    .unwrap(),
+                );
+                let mut paired_records = HashMap::new();
+                paired_records.insert(pc_fp, PairedPeerRecord::from_mldsa87(pc_pk));
+                let mut peer_caps = HashMap::new();
+                if peer_has_v3 {
+                    peer_caps.insert(pc_fp, local_sdr_capabilities());
+                } else {
+                    peer_caps.insert(pc_fp, vec!["minisdr_ime_v1".to_owned()]);
+                }
+                let dp = Arc::new(PeerDialProfileContext {
+                    paired_records,
+                    peer_caps,
+                    force_cnsa2_strict: HashMap::new(),
+                    cutoff,
+                    start_epoch: 0,
+                });
+                let cctx = Arc::new(DialCloudContext {
+                    self_device_id: [0x88; 16],
+                    passport: Zeroizing::new("test-passport".to_owned()),
+                    relay_map: v2_map,
+                    sdr_relay_map_v3: v3_map_opt,
+                    lan_discovery_key: None,
+                    allow_dev: true,
+                    udp_relay_blocked: false,
+                    cooled_down_nodes: HashMap::new(),
+                });
+                let target = DialTarget {
+                    device_id: Some(pc_dev_id),
+                    relay_target: Some(pc_dev_id),
+                    signal_base_url: Some(sig_url),
+                    peer_nat_type: NatType::Unknown,
+                    fallback_name: "RelayTest-PC".to_owned(),
+                    lan_addrs: Vec::new(),
+                    ipv6_addrs: Vec::new(),
+                    stun_v4: None,
+                    fallback_infer_ms: 5,
+                    fallback_on_ac: true,
+                    has_cloud_telemetry: true,
+                    needs_sync_probe: false,
+                };
+                let trusted_meta: TrustedPeerMetaList =
+                    Arc::new(vec![(pc_fp, pc_dev_id, "RelayTest-PC".to_owned())]);
+                let (_tx, rx) = tokio::sync::watch::channel(0_u64);
+                let _ = dial_single_target(
+                    target,
+                    c4.clone(),
+                    None,
+                    Some(cctx),
+                    dp,
+                    trusted_meta,
+                    Arc::new(LocalNicSnapshot::default()),
+                    Arc::new(AtomicBool::new(false)),
+                    telem,
+                    Arc::new(tokio::sync::OnceCell::new()),
+                    None,
+                    None,
+                    rx,
+                    0,
+                )
+                .await;
+                c4.close();
+            });
+
+            stop_http.store(true, Ordering::Release);
+            http_thread.join().unwrap();
+            let reqs = reqs_seen.lock().unwrap().clone();
+            reqs
+        };
+
+        // 1. Peer missing CAP_CNUR_V3 -> skips :3479, goes straight to WSS (zero UDP requests).
+        let reqs_no_cap = run_skip_case(false, "valid", "none");
+        assert_eq!(reqs_no_cap.len(), 1);
+        assert!(
+            reqs_no_cap[0].contains("\"transport\":\"wss\"")
+                && !reqs_no_cap[0].contains("\"transport\":\"udp\""),
+            "peer without CAP_CNUR_V3 must go straight to WSS: {reqs_no_cap:?}"
+        );
+
+        // 2. Missing SdrRelayMapV3 -> skips :3479, goes straight to WSS.
+        let reqs_no_map = run_skip_case(true, "none", "none");
+        assert_eq!(reqs_no_map.len(), 1);
+        assert!(
+            reqs_no_map[0].contains("\"transport\":\"wss\""),
+            "missing SdrRelayMapV3 must go straight to WSS: {reqs_no_map:?}"
+        );
+
+        // 3. Expired SdrRelayMapV3 -> skips :3479, goes straight to WSS.
+        let reqs_exp_map = run_skip_case(true, "expired", "none");
+        assert_eq!(reqs_exp_map.len(), 1);
+        assert!(
+            reqs_exp_map[0].contains("\"transport\":\"wss\""),
+            "expired SdrRelayMapV3 must go straight to WSS: {reqs_exp_map:?}"
+        );
+
+        // 4. SAFE-001 cutoff sealed during :3479 attempt -> MUST NOT issue outbound WSS fallback!
+        let reqs_cutoff = run_skip_case(true, "valid", "during_v3_open");
+        assert_eq!(
+            reqs_cutoff.len(),
+            1,
+            "SAFE-001 cutoff sealed mid-dial MUST block fallback WSS /relay/open: {reqs_cutoff:?}"
+        );
+        assert!(reqs_cutoff[0].contains("\"cnur_version\":3"));
+
+        // 5a. Positive control: unsealed 200 OK WSS /relay/open proceeds to GET WebSocket upgrade.
+        let reqs_wss_unsealed = run_skip_case(false, "valid", "wss_200_unsealed");
+        assert_eq!(
+            reqs_wss_unsealed.len(),
+            2,
+            "unsealed 200 OK WSS /relay/open must proceed to WebSocket upgrade: {reqs_wss_unsealed:?}"
+        );
+        assert!(reqs_wss_unsealed[1].starts_with("GET /api/v1/ime/relay?session="));
+
+        // 5b. SAFE-001 cutoff sealed during in-flight WSS /relay/open -> MUST abort BEFORE WebSocket upgrade!
+        let reqs_wss_cutoff = run_skip_case(false, "valid", "during_wss_open");
+        assert_eq!(
+            reqs_wss_cutoff.len(),
+            1,
+            "SAFE-001 cutoff sealed during WSS /relay/open MUST block outbound WebSocket upgrade: {reqs_wss_cutoff:?}"
+        );
+        assert!(reqs_wss_cutoff[0].contains("\"transport\":\"wss\""));
     }
 
     #[test]
@@ -33350,29 +33726,6 @@ mod tests {
                 .iter()
                 .any(|c| c.device_id == pc_a_cloud_did),
             "rebuild_trust_state_from_peers must migrate in-memory cached_lan_addrs"
-        );
-
-        // CNUR v3 backoff audit:
-        // 1st Stage 1B timeout -> short 15s transient backoff (NOT 10 minutes!)
-        let fp_pc = pc_a.fingerprint_sha384();
-        let now = Instant::now();
-        let ttl1 = st.record_cnur_v3_stage1b_timeout(fp_pc, now);
-        assert_eq!(ttl1, CNUR_V3_TRANSIENT_PEER_BACKOFF_TTL);
-        // 2nd consecutive Stage 1B timeout -> escalates to 10m backoff
-        let ttl2 = st.record_cnur_v3_stage1b_timeout(fp_pc, now);
-        assert_eq!(ttl2, CNUR_V3_BACKOFF_TTL);
-        // Successful CNUR v3 connect clears both backoff & failure counter!
-        st.clear_cnur_v3_backoff_for_peer(&fp_pc);
-        assert!(!st.cnur_v3_backoff_until.contains_key(&fp_pc));
-        assert_eq!(
-            st.record_cnur_v3_stage1b_timeout(fp_pc, now),
-            CNUR_V3_TRANSIENT_PEER_BACKOFF_TTL
-        );
-        // Node-unsupported (400/404/501) immediately applies full 10m backoff.
-        st.record_cnur_v3_unsupported(fp_pc, now);
-        assert_eq!(
-            st.cnur_v3_backoff_until.get(&fp_pc).copied(),
-            Some(now + CNUR_V3_BACKOFF_TTL)
         );
         drop(slot);
 
@@ -33756,14 +34109,8 @@ mod tests {
     }
 
     #[test]
-    fn cnur_v3_stage1b_timeout_zero_backoff_when_fallback_fails_and_escalates_on_fallback_win() {
-        use ime_p2p_quic::{
-            CNUR_BIND_CONFIRM_BYTES, CNUR_BIND_FLAG_PEER_BOUND, CNUR_DATA_HEADER_BYTES,
-            CNUR_MAGIC, CNUR_MAX_WIRE_BYTES, CNUR_TYPE_BIND_CONFIRM, CNUR_TYPE_BIND_REQ,
-            CNUR_TYPE_DATA, CNUR_VERSION, P2pServer, compute_cnur_cookie24,
-            decode_and_verify_bind_confirm, decode_bind_req, encode_b64url, encode_bind_ack,
-            encode_bind_challenge,
-        };
+    fn cnur_v3_stage1a_and_stage1b_failures_fall_straight_to_wss_without_v2() {
+        use ime_p2p_quic::{VerifiedSdrRelayMapV3, encode_b64url};
         use std::io::{Read as _, Write as _};
         use std::net::{TcpListener, UdpSocket};
 
@@ -33771,7 +34118,6 @@ mod tests {
         let pc_id = MlDsa87Identity::generate().unwrap();
         let mob_uuid = [0xE1_u8; 16];
         let pc_uuid = [0xE2_u8; 16];
-        let pc_fp = pc_id.fingerprint_sha384();
 
         let v3_tok = [0x31_u8; 8];
         let v3_key = [0x32_u8; 32];
@@ -33780,25 +34126,16 @@ mod tests {
         let v3_key_b64 = encode_b64url(&v3_key);
         let v3_obf_b64 = encode_b64url(&v3_obf);
 
-        let v2_tok_pc = [0x41_u8; 16];
-        let v2_key_pc = [0x42_u8; 32];
-        let v2_tok_mob = [0x43_u8; 16];
-        let v2_key_mob = [0x44_u8; 32];
-        let v2_tok_mob_b64 = encode_b64url(&v2_tok_mob);
-        let v2_key_mob_b64 = encode_b64url(&v2_key_mob);
-
-        let blackhole_v2 = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let blackhole_v2_addr = blackhole_v2.local_addr().unwrap();
+        let blackhole_v3 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blackhole_v3_addr = blackhole_v3.local_addr().unwrap();
 
         // Spawn in-process `:3479` CNUR v3 stub (always replies Stage 1A BIND_ACK with peer_bound=false,
-        // triggering a real Stage 1B wait_peer_bound timeout) + real `:3478` CNUR v2 relay & P2pServer.
-        let (addrs_tx, addrs_rx) = std::sync::mpsc::channel();
+        // triggering a real Stage 1B wait_peer_bound timeout).
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let stop_bg = Arc::new(AtomicBool::new(false));
         let stop_bg_srv = Arc::clone(&stop_bg);
         let v3_stage1a_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let v3_stage1a_hits_srv = Arc::clone(&v3_stage1a_hits);
-        let mob_pk = mob_id.public_key_array();
-        let pc_seed = *pc_id.seed();
 
         let bg_handle = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -33806,9 +34143,9 @@ mod tests {
                 .build()
                 .unwrap();
             rt.block_on(async move {
-                // 1) CNUR v3 Stage 1A-only stub (never sets peer_bound=true).
                 let v3_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
                 let v3_addr = v3_sock.local_addr().unwrap();
+                addr_tx.send(v3_addr).unwrap();
                 let (stop_tx, mut stop_rx_v3) = tokio::sync::watch::channel(false);
                 let v3_sock_bg = Arc::clone(&v3_sock);
                 let v3_task = tokio::spawn(async move {
@@ -33865,149 +34202,23 @@ mod tests {
                         }
                     }
                 });
-
-                // 2) Working CNUR v2 UDP relay + PC P2pServer accepting multiple consecutive connections.
-                let v2_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let v2_addr = v2_sock.local_addr().unwrap();
-                let mut stop_rx_v2 = stop_tx.subscribe();
-                let v2_task = tokio::spawn(async move {
-                    let cookie_key = [0x66_u8; 32];
-                    let bucket = 1_767_000_000_u64 / 30;
-                    let mut bound_pc: Option<SocketAddr> = None;
-                    let mut seq_pc = 0_u64;
-                    let mut bound_mob: Option<SocketAddr> = None;
-                    let mut seq_mob = 0_u64;
-                    let mut buf = [0_u8; 2048];
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = stop_rx_v2.changed() => if *stop_rx_v2.borrow() { break; },
-                            recv = v2_sock.recv_from(&mut buf) => {
-                                let Ok((n, from)) = recv else { continue; };
-                                let pkt = &buf[..n];
-                                if n < 6 || &pkt[0..4] != CNUR_MAGIC || pkt[4] != CNUR_VERSION { continue; }
-                                match pkt[5] {
-                                    CNUR_TYPE_BIND_REQ => {
-                                        let Ok(req) = decode_bind_req(pkt) else { continue; };
-                                        let cookie = compute_cnur_cookie24(
-                                            &cookie_key, from, &req.session_token, &req.client_nonce, req.rebind_seq, bucket,
-                                        );
-                                        let ch = encode_bind_challenge(&req.session_token, &req.client_nonce, &cookie);
-                                        let _ = v2_sock.send_to(&ch, from).await;
-                                    }
-                                    CNUR_TYPE_BIND_CONFIRM => {
-                                        if n != CNUR_BIND_CONFIRM_BYTES { continue; }
-                                        let tok: [u8; 16] = pkt[6..22].try_into().unwrap();
-                                        let is_pc = tok == v2_tok_pc;
-                                        let rkey = if is_pc { v2_key_pc } else if tok == v2_tok_mob { v2_key_mob } else { continue; };
-                                        let Ok(conf) = decode_and_verify_bind_confirm(pkt, &rkey) else { continue; };
-                                        let was_both = bound_pc.is_some() && bound_mob.is_some();
-                                        if is_pc {
-                                            if conf.rebind_seq <= seq_pc { continue; }
-                                            seq_pc = conf.rebind_seq;
-                                            bound_pc = Some(from);
-                                        } else {
-                                            if conf.rebind_seq < seq_mob { continue; }
-                                            seq_mob = conf.rebind_seq;
-                                            bound_mob = Some(from);
-                                        }
-                                        let both = bound_pc.is_some() && bound_mob.is_some();
-                                        let flags = if both { CNUR_BIND_FLAG_PEER_BOUND } else { 0 };
-                                        let ack = encode_bind_ack(&tok, &rkey, conf.rebind_seq, flags).unwrap();
-                                        let _ = v2_sock.send_to(&ack, from).await;
-                                        if both && !was_both {
-                                            if let (Some(other_addr), other_tok, other_key, other_seq) = if is_pc {
-                                                (bound_mob, v2_tok_mob, v2_key_mob, seq_mob)
-                                            } else {
-                                                (bound_pc, v2_tok_pc, v2_key_pc, seq_pc)
-                                            } {
-                                                let notify = encode_bind_ack(&other_tok, &other_key, other_seq, CNUR_BIND_FLAG_PEER_BOUND).unwrap();
-                                                let _ = v2_sock.send_to(&notify, other_addr).await;
-                                            }
-                                        }
-                                    }
-                                    CNUR_TYPE_DATA => {
-                                        if n <= CNUR_DATA_HEADER_BYTES || n > CNUR_MAX_WIRE_BYTES { continue; }
-                                        let tok: [u8; 16] = pkt[6..22].try_into().unwrap();
-                                        let fwd = if tok == v2_tok_pc {
-                                            bound_mob.map(|a| (a, v2_tok_mob))
-                                        } else if tok == v2_tok_mob {
-                                            bound_pc.map(|a| (a, v2_tok_pc))
-                                        } else {
-                                            None
-                                        };
-                                        if let Some((dst, ptok)) = fwd {
-                                            let mut out = pkt.to_vec();
-                                            out[6..22].copy_from_slice(&ptok);
-                                            let _ = v2_sock.send_to(&out, dst).await;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                });
-
-                let pc_ident = MlDsa87Identity::from_seed(pc_seed).unwrap();
-                let server = P2pServer::bind(
-                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                    &pc_ident,
-                    TrustPolicy::PinnedPubkeys(vec![mob_pk]),
-                )
-                .unwrap();
-                let (_pc_cancel_tx, pc_cancel_rx) = tokio::sync::watch::channel(false);
-                let pc_creds = CnurSessionCredentials::from_b64url(
-                    v2_addr,
-                    &encode_b64url(&v2_tok_pc),
-                    &encode_b64url(&v2_key_pc),
-                    1232,
-                    60,
-                )
-                .unwrap();
-                let pc_udp = CnurUdpRelayClient::bind_and_wait_peer(
-                    pc_creds,
-                    false,
-                    Duration::from_secs(3),
-                    pc_cancel_rx.clone(),
-                )
-                .await
-                .unwrap();
-                let pc_slot = server.stun_mux().allocate_relay_slot().unwrap();
-                let pc_bridge = spawn_udp_relay_bridge(
-                    server.stun_mux().clone(),
-                    pc_slot,
-                    pc_udp,
-                    pc_cancel_rx,
-                );
-                addrs_tx.send((v3_addr, v2_addr)).unwrap();
-
-                let mut accepted = Vec::new();
                 while !stop_bg_srv.load(Ordering::Acquire) {
-                    if let Ok(Ok(Some(conn))) =
-                        tokio::time::timeout(Duration::from_millis(50), server.accept()).await
-                    {
-                        accepted.push(conn);
-                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                drop(accepted);
-                pc_bridge.abort();
                 let _ = stop_tx.send(true);
                 let _ = v3_task.await;
-                let _ = v2_task.await;
-                server.close();
             });
         });
 
-        let (v3_addr, v2_addr) = addrs_rx.recv().unwrap();
+        let v3_addr = addr_rx.recv().unwrap();
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
 
         // Mock HTTP relay control plane switching between:
-        // - mode 0: v3 -> v3_addr (Stage 1B timeout), v2 -> blackhole_v2_addr (fails), wss -> 503 (fails)
-        // - mode 1: v3 -> v3_addr (Stage 1B timeout), v2 -> v2_addr (real P2pServer wins!)
+        // - mode 0: v3 -> v3_addr (Stage 1A succeeds, Stage 1B times out), wss -> 503
+        // - mode 1: v3 -> blackhole_v3_addr (Stage 1A times out), wss -> 503
         let mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mode_srv = Arc::clone(&mode);
         let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -34019,10 +34230,8 @@ mod tests {
         let reqs_seen_srv = Arc::clone(&reqs_seen);
 
         let v3_sid = encode_b64url(&[0xDD_u8; 32]);
-        let v2_sid = encode_b64url(&[0xEE_u8; 32]);
         let v3_addr_str = v3_addr.to_string();
-        let v2_addr_str = v2_addr.to_string();
-        let blackhole_v2_str = blackhole_v2_addr.to_string();
+        let blackhole_v3_str = blackhole_v3_addr.to_string();
         let v3_obf_b64_http = v3_obf_b64.clone();
         let http_handle = std::thread::spawn(move || {
             while !stop_http_srv.load(Ordering::Acquire) {
@@ -34065,11 +34274,16 @@ mod tests {
                         let cur_mode = mode_srv.load(Ordering::Acquire);
                         let (status, resp_body) = if body_in.contains("\"cnur_version\":3") {
                             reqs_seen_srv.lock().unwrap().push("v3".to_owned());
+                            let target_v3 = if cur_mode == 0 {
+                                &v3_addr_str
+                            } else {
+                                &blackhole_v3_str
+                            };
                             let resp = serde_json::json!({
                                 "protocol_version": CNIME_NET_PROTOCOL_VERSION,
                                 "transport": "udp",
                                 "session_id": v3_sid,
-                                "relay_id": "jp-v3-backoff-1",
+                                "relay_id": "jp-v3-direct-wss-1",
                                 "ws_path": "",
                                 "expires_at": "2036-01-01T00:00:00Z",
                                 "expires_in_s": 30,
@@ -34077,7 +34291,7 @@ mod tests {
                                 "pair_timeout_s": 10,
                                 "idle_timeout_s": 60,
                                 "max_lifetime_s": 1800,
-                                "udp_addr": v3_addr_str,
+                                "udp_addr": target_v3,
                                 "udp_session_token_b64": v3_tok_b64,
                                 "udp_binding_key_b64": v3_key_b64,
                                 "udp_max_payload_bytes": 1220,
@@ -34088,8 +34302,8 @@ mod tests {
                                 "legs": [{
                                     "leg_id": 1,
                                     "kind": "cnur_v3",
-                                    "relay_id": "jp-v3-backoff-1",
-                                    "udp_addr": v3_addr_str,
+                                    "relay_id": "jp-v3-direct-wss-1",
+                                    "udp_addr": target_v3,
                                     "priority": 100,
                                     "max_quic_mtu": 1220,
                                     "udp_v3_obf_key_b64": v3_obf_b64_http,
@@ -34101,31 +34315,10 @@ mod tests {
                             (200, resp)
                         } else if body_in.contains("\"transport\":\"udp\"") {
                             reqs_seen_srv.lock().unwrap().push("v2".to_owned());
-                            let target_v2 = if cur_mode == 0 {
-                                &blackhole_v2_str
-                            } else {
-                                &v2_addr_str
-                            };
-                            let resp = serde_json::json!({
-                                "protocol_version": CNIME_NET_PROTOCOL_VERSION,
-                                "transport": "udp",
-                                "session_id": v2_sid,
-                                "relay_id": "jp-v3-backoff-1",
-                                "ws_path": "",
-                                "expires_at": "2036-01-01T00:00:00Z",
-                                "expires_in_s": 30,
-                                "max_frame_bytes": 1232,
-                                "pair_timeout_s": 10,
-                                "idle_timeout_s": 60,
-                                "max_lifetime_s": 1800,
-                                "udp_addr": target_v2,
-                                "udp_session_token_b64": v2_tok_mob_b64,
-                                "udp_binding_key_b64": v2_key_mob_b64,
-                                "udp_max_payload_bytes": 1232,
-                                "udp_idle_timeout_s": 60
-                            })
-                            .to_string();
-                            (200, resp)
+                            (
+                                400,
+                                r#"{"error":"cnur_v2_retired","message":"v2 retired"}"#.to_owned(),
+                            )
                         } else {
                             reqs_seen_srv.lock().unwrap().push("wss".to_owned());
                             (
@@ -34161,19 +34354,19 @@ mod tests {
             .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
             .unwrap();
 
-        let seed_maps = |session: &MobileImeSession, udp_v2_target: SocketAddr| {
+        let seed_maps = |session: &MobileImeSession, udp_v3_target: SocketAddr| {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
             st.relay_map = Some(VerifiedRelayMap {
                 map_seq: 1,
                 generated_at: i64::try_from(now_unix).unwrap(),
                 nodes: vec![ime_p2p_quic::RelayMapNode {
-                    id: "jp-v3-backoff-1".to_owned(),
+                    id: "jp-v3-direct-wss-1".to_owned(),
                     region: "jp".to_owned(),
                     signal_base_url: sig_url.clone(),
                     relay_ws_base_url: format!("ws://{http_addr}"),
                     stun_addrs: Vec::new(),
-                    udp_relay_addr: udp_v2_target.to_string(),
+                    udp_relay_addr: String::new(),
                     priority: 10,
                     protocol_version: CNIME_NET_PROTOCOL_VERSION,
                 }],
@@ -34186,13 +34379,13 @@ mod tests {
                 generated_at: i64::try_from(now_unix).unwrap(),
                 expires_at: i64::try_from(now_unix + 3600).unwrap(),
                 nodes: vec![sdr_wire::SdrRelayMapNodeV3 {
-                    id: "jp-v3-backoff-1".to_owned(),
+                    id: "jp-v3-direct-wss-1".to_owned(),
                     region: "jp".to_owned(),
                     signal_base_url: sig_url.clone(),
                     relay_ws_base_url: format!("ws://{http_addr}"),
                     stun_addrs: Vec::new(),
-                    udp_relay_addr: udp_v2_target.to_string(),
-                    udp_relay_v3_addr: Some(v3_addr.to_string()),
+                    udp_relay_addr: String::new(),
+                    udp_relay_v3_addr: Some(udp_v3_target.to_string()),
                     udp_v3_obf_key_b64: Some(sdr_wire::RedactedSecretB64::new(v3_obf_b64.clone())),
                     priority: 10,
                     protocol_version: CNIME_NET_PROTOCOL_VERSION,
@@ -34217,119 +34410,68 @@ mod tests {
             ));
         };
 
-        // Path A: `:3479` v3 Stage 1A passes & Stage 1B times out, AND both `:3478` v2 and WSS fail
-        //         (simulating PC still refreshing directory after `untrusted`).
-        //         MUST NOT poison `cnur_v3_backoff_until`, `cnur_v3_stage1b_failures`, or `udp_relay_blocked`!
+        // Path A: `:3479` v3 Stage 1A passes & Stage 1B times out -> falls STRAIGHT to WSS
+        // with ZERO `:3478` v2 attempt and MUST NOT set `udp_relay_blocked`!
         mode.store(0, Ordering::Release);
-        seed_maps(&session, blackhole_v2_addr);
+        seed_maps(&session, v3_addr);
         {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
             assert!(st.elect_and_connect(true).is_err());
             assert!(
-                !st.cnur_v3_backoff_until.contains_key(&pc_fp),
-                "v3 Stage 1B timeout + fallback failure must NOT insert cnur_v3_backoff_until"
-            );
-            assert!(
-                !st.cnur_v3_stage1b_failures.contains_key(&pc_fp),
-                "v3 Stage 1B timeout + fallback failure must NOT increment cnur_v3_stage1b_failures"
-            );
-            assert!(
                 !st.udp_relay_blocked,
-                "Stage 1A BIND_ACK already proved UDP reaches relay; must NOT set udp_relay_blocked"
+                "Stage 1A BIND_ACK already proved UDP reaches :3479; must NOT set udp_relay_blocked"
             );
             st.cooldown_until = None;
         }
         assert_eq!(
             *reqs_seen.lock().unwrap(),
-            vec!["v3".to_owned(), "v2".to_owned(), "wss".to_owned()],
-            "Path A must complete full v3 Stage 1B timeout -> v2 fallback fail -> wss fail"
+            vec!["v3".to_owned(), "wss".to_owned()],
+            "Path A must go v3 Stage 1B timeout -> wss directly (zero v2 attempt)"
         );
         assert!(
             v3_stage1a_hits.load(Ordering::Acquire) >= 1,
             "Path A must have actually completed Stage 1A BIND_ACK before Stage 1B timed out"
         );
 
-        // Path B (1st strike): Switch to working `:3478` v2 fallback (peer trusts us and connects
-        //         over v2 after v3 Stage 1B timeout). Using `bypass_cooldown = false` (automatic
-        //         reconnect path) proves Path A left zero backoff so this retry MUST attempt
-        //         `:3479` v3 FIRST, then win via `:3478` v2, and record ONLY the short 15s
-        //         transient backoff (`failures == 1`)!
+        // Path B: `:3479` v3 Stage 1A blackholed -> sets `udp_relay_blocked = true` and falls
+        // STRAIGHT to WSS with ZERO `:3478` v2 attempt!
         reqs_seen.lock().unwrap().clear();
         mode.store(1, Ordering::Release);
-        seed_maps(&session, v2_addr);
+        seed_maps(&session, blackhole_v3_addr);
         {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            let _conn = st
-                .elect_and_connect(false)
-                .expect("v2 fallback must connect cleanly");
-            assert_eq!(
-                st.active_peer.as_ref().map(|p| p.channel.as_str()),
-                Some("UDP_RELAY")
-            );
-            assert_eq!(st.cnur_v3_stage1b_failures.get(&pc_fp).copied(), Some(1));
-            let rem = st
-                .cnur_v3_backoff_until
-                .get(&pc_fp)
-                .expect("1st fallback win must record short transient backoff")
-                .saturating_duration_since(Instant::now());
+            assert!(st.elect_and_connect(true).is_err());
             assert!(
-                rem > Duration::from_secs(5) && rem <= CNUR_V3_TRANSIENT_PEER_BACKOFF_TTL,
-                "1st strike backoff must be ~15s transient TTL, got {rem:?}"
+                st.udp_relay_blocked,
+                "Stage 1A blackhole on :3479 MUST set udp_relay_blocked"
             );
-            st.close_active_conn(b"test-next-round");
-            // Simulate 15s transient backoff expiring while keeping consecutive failure counter == 1.
-            st.cnur_v3_backoff_until.clear();
+            st.cooldown_until = None;
         }
         assert_eq!(
             *reqs_seen.lock().unwrap(),
-            vec!["v3".to_owned(), "v2".to_owned()],
-            "immediate retry after Path A must try :3479 v3 first before falling back to :3478 v2"
-        );
-        assert!(
-            v3_stage1a_hits.load(Ordering::Acquire) >= 2,
-            "Path B strike 1 must have completed Stage 1A BIND_ACK before falling back to v2"
+            vec!["v3".to_owned(), "wss".to_owned()],
+            "Path B must go v3 Stage 1A timeout -> wss directly (zero v2 attempt)"
         );
 
-        // Path B (2nd consecutive strike): v3 Stage 1B times out again & v2 fallback wins again
-        //         on automatic reconnect (`bypass_cooldown = false`) -> escalates to full 10m
-        //         `CNUR_V3_BACKOFF_TTL` (`failures == 2`)!
+        // Path C: While `udp_relay_blocked == true`, next dial skips `:3479` UDP and goes straight to WSS.
         reqs_seen.lock().unwrap().clear();
-        seed_maps(&session, v2_addr);
+        seed_maps(&session, v3_addr);
         {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            let _conn = st
-                .elect_and_connect(false)
-                .expect("2nd v2 fallback must connect cleanly");
-            assert_eq!(
-                st.active_peer.as_ref().map(|p| p.channel.as_str()),
-                Some("UDP_RELAY")
-            );
-            assert_eq!(st.cnur_v3_stage1b_failures.get(&pc_fp).copied(), Some(2));
-            let rem = st
-                .cnur_v3_backoff_until
-                .get(&pc_fp)
-                .expect("2nd consecutive fallback win must escalate to 10m backoff")
-                .saturating_duration_since(Instant::now());
-            assert!(
-                rem > Duration::from_secs(5 * 60) && rem <= CNUR_V3_BACKOFF_TTL,
-                "2nd strike backoff must escalate to ~10m TTL, got {rem:?}"
-            );
+            assert!(st.elect_and_connect(true).is_err());
         }
         assert_eq!(
             *reqs_seen.lock().unwrap(),
-            vec!["v3".to_owned(), "v2".to_owned()]
-        );
-        assert!(
-            v3_stage1a_hits.load(Ordering::Acquire) >= 3,
-            "Path B strike 2 must have completed Stage 1A BIND_ACK before falling back to v2"
+            vec!["wss".to_owned()],
+            "udp_relay_blocked must skip UDP and go directly to WSS until network change or TTL"
         );
 
         stop_http.store(true, Ordering::Release);
         stop_bg.store(true, Ordering::Release);
-        drop(blackhole_v2);
+        drop(blackhole_v3);
         drop(session);
         http_handle.join().unwrap();
         bg_handle.join().unwrap();
@@ -34673,8 +34815,8 @@ mod tests {
             ));
         };
 
-        // Part 1: Background secondary `:3479` v3 Stage 1B timeout MUST NOT poison primary
-        // `cnur_v3_backoff_until` or `cnur_v3_stage1b_failures` (only sets secondary cooldown)!
+        // Part 1: Background secondary `:3479` v3 Stage 1B timeout sets `secondary_cnur_v3_cooldown_until`
+        // and MUST NOT poison `udp_relay_blocked` or block primary `:3479` retries!
         seed_cloud_maps(&session);
         {
             let mut slot = session.p2p.lock().unwrap();
@@ -34717,12 +34859,8 @@ mod tests {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
             assert!(
-                !st.cnur_v3_backoff_until.contains_key(&pc_fp),
-                "background secondary Stage 1B timeout must NOT poison primary cnur_v3_backoff_until"
-            );
-            assert!(
-                !st.cnur_v3_stage1b_failures.contains_key(&pc_fp),
-                "background secondary Stage 1B timeout must NOT increment primary cnur_v3_stage1b_failures"
+                !st.udp_relay_blocked,
+                "background secondary Stage 1B timeout must NOT set udp_relay_blocked"
             );
             st.close_active_conn(b"lan-blocked");
             st.peer_addr = None;
@@ -34734,9 +34872,8 @@ mod tests {
         );
 
         // Part 2: Immediate primary failover (`bypass_cooldown = false`) STILL tries `:3479` v3
-        // FIRST (proving secondary timeout didn't poison primary), hits Stage 1B timeout, skips v2
-        // (`503 udp_relay_disabled`), connects over Tier-4 WSS (`RELAY`), and records 1st-strike
-        // 15s transient backoff (`failures == 1`)!
+        // FIRST (proving secondary cooldown is isolated from primary), hits Stage 1B timeout,
+        // and connects directly over Tier-4 WSS (`RELAY`) with ZERO `:3478` v2 attempt!
         reqs_seen.lock().unwrap().clear();
         seed_cloud_maps(&session);
         {
@@ -34750,21 +34887,15 @@ mod tests {
                 Some("RELAY"),
                 "WSS fallback must connect on RELAY channel"
             );
-            assert_eq!(st.cnur_v3_stage1b_failures.get(&pc_fp).copied(), Some(1));
-            let rem = st
-                .cnur_v3_backoff_until
-                .get(&pc_fp)
-                .expect("WSS fallback win after v3 Stage 1B timeout must record 15s transient backoff")
-                .saturating_duration_since(Instant::now());
             assert!(
-                rem > Duration::from_secs(5) && rem <= CNUR_V3_TRANSIENT_PEER_BACKOFF_TTL,
-                "WSS fallback 1st-strike backoff must be ~15s transient TTL, got {rem:?}"
+                !st.udp_relay_blocked,
+                "primary Stage 1B timeout followed by WSS win must NOT set udp_relay_blocked"
             );
         }
         assert_eq!(
             *reqs_seen.lock().unwrap(),
-            vec!["v3".to_owned(), "v2".to_owned(), "wss".to_owned()],
-            "primary failover must attempt v3 first -> v2 disabled -> wss win"
+            vec!["v3".to_owned(), "wss".to_owned()],
+            "primary failover must attempt v3 first -> wss win directly (zero v2 attempt)"
         );
         assert!(v3_stage1a_hits.load(Ordering::Acquire) >= 2);
 
@@ -34772,6 +34903,215 @@ mod tests {
         v3_task.abort();
         http_task.abort();
         pc_accept.abort();
+    }
+
+    #[test]
+    fn secondary_cnur_v3_udp_relay_v3_disabled_sets_cooldown_without_poisoning_global_udp_blocked() {
+        use ime_p2p_quic::{
+            P2pMultiProfileServer, RelayMapNode, UnifiedTrustState, VerifiedRelayMap,
+            VerifiedSdrRelayMapV3, encode_b64url,
+        };
+        use sdr_wire::{RedactedSecretB64, SdrRelayMapNodeV3};
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_fp = pc_id.fingerprint_sha384();
+        let mob_uuid = [0xC1_u8; 16];
+        let pc_uuid = [0xC2_u8; 16];
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let passport = test_make_passport("sec-v3-disabled", (now_unix + 86_400 * 10) as i64);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let sig_url = format!("http://{http_addr}");
+        let ws_base_url = format!("ws://{http_addr}");
+        let stop_http = Arc::new(AtomicBool::new(false));
+        let stop_http_bg = Arc::clone(&stop_http);
+        let v3_open_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let v3_open_hits_bg = Arc::clone(&v3_open_hits);
+
+        let http_thread = thread::spawn(move || {
+            let body = r#"{"error":{"code":"udp_relay_v3_disabled","message":"cnur v3 disabled on this node"}}"#;
+            while !stop_http_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut raw = Vec::new();
+                        let mut buf = [0_u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        while let Ok(n) = stream.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&buf[..n]);
+                            if expected_total.is_none() {
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                                    let cl = hdrs
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    expected_total = Some(pos + 4 + cl);
+                                }
+                            }
+                            if expected_total.is_some_and(|tot| raw.len() >= tot) {
+                                break;
+                            }
+                        }
+                        if !raw.is_empty() {
+                            let req = String::from_utf8_lossy(&raw);
+                            if req.contains("\"cnur_version\":3") {
+                                v3_open_hits_bg.fetch_add(1, Ordering::AcqRel);
+                            }
+                            let resp = format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let pc_server = {
+            let _g = rt.enter();
+            let ut = Arc::new(Mutex::new(UnifiedTrustState::default()));
+            ut.lock().unwrap().pair_or_repin_peer(mob_id.public_key_array());
+            P2pMultiProfileServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                ut,
+            )
+            .unwrap()
+        };
+        let pc_lan_addr = pc_server.local_addr().unwrap();
+        let pc_accept = rt.spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(Some(accepted)) = pc_server.accept_multi_profile().await {
+                held.push(accepted.conn);
+            }
+        });
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = sig_url.clone();
+        blob.device_token = Some([0x78; DEVICE_TOKEN_BYTES]);
+        blob.passport = Some(passport);
+        blob.passport_expires_at_unix = (now_unix + 86_400 * 10) as i64;
+        blob.passport_refreshed_at_unix = now_unix as i64;
+        let mut peer = make_relay_test_peer(pc_uuid, "SEC-DIS-PC", &pc_id, false);
+        peer.peer_caps = vec![CAP_MINISDR_IME_V1.to_owned(), CAP_CNUR_V3.to_owned()];
+        blob.trusted_peers.push(peer);
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.relay_map = Some(VerifiedRelayMap {
+                map_seq: 1,
+                generated_at: now_unix as i64,
+                nodes: vec![RelayMapNode {
+                    id: "jp-sec-dis".to_owned(),
+                    region: "jp".to_owned(),
+                    signal_base_url: sig_url.clone(),
+                    relay_ws_base_url: ws_base_url.clone(),
+                    stun_addrs: Vec::new(),
+                    udp_relay_addr: String::new(),
+                    priority: 10,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                }],
+                raw_sha384: [0_u8; SHA384_BYTES],
+                content_sha384: [0_u8; SHA384_BYTES],
+            });
+            st.sdr_relay_map_v3 = Some(VerifiedSdrRelayMapV3 {
+                version: 3,
+                map_seq: 1,
+                generated_at: now_unix as i64,
+                expires_at: (now_unix + 3600) as i64,
+                nodes: vec![SdrRelayMapNodeV3 {
+                    id: "jp-sec-dis".to_owned(),
+                    region: "jp".to_owned(),
+                    signal_base_url: sig_url.clone(),
+                    relay_ws_base_url: ws_base_url,
+                    stun_addrs: Vec::new(),
+                    udp_relay_addr: String::new(),
+                    udp_relay_v3_addr: Some("127.0.0.1:3479".to_owned()),
+                    udp_v3_obf_key_b64: Some(RedactedSecretB64::new(encode_b64url(&[0x55; 32]))),
+                    priority: 10,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                }],
+                content_sha384: [0_u8; SHA384_BYTES],
+            });
+            st.peer_addr = Some(pc_lan_addr);
+            let _lan_conn = st
+                .elect_and_connect(true)
+                .expect("primary LAN must connect cleanly");
+            let now_ms = st.orchestrator_now_ms();
+            st.orchestrator
+                .handle_input(now_ms, PathInput::LifecycleChanged(LifecycleMode::Active));
+            st.consecutive_timeouts = 2;
+            st.active_relay_node_url = Some(sig_url);
+            st.maybe_spawn_background_secondary_leg();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut cooled = false;
+        while Instant::now() < deadline {
+            let slot = session.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            if st.secondary_cnur_v3_cooldown_until.contains_key(&pc_fp) {
+                cooled = true;
+                break;
+            }
+            drop(slot);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            cooled,
+            "secondary 503 udp_relay_v3_disabled must record secondary_cnur_v3_cooldown_until"
+        );
+        {
+            let slot = session.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            assert!(
+                !st.udp_relay_blocked && st.udp_relay_blocked_until.is_none(),
+                "server-side 503 udp_relay_v3_disabled in secondary dial MUST NOT poison global udp_relay_blocked"
+            );
+        }
+        assert_eq!(v3_open_hits.load(Ordering::Acquire), 1);
+
+        stop_http.store(true, Ordering::Release);
+        drop(session);
+        pc_accept.abort();
+        http_thread.join().unwrap();
     }
 
     #[test]

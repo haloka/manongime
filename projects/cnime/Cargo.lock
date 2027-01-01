@@ -2146,7 +2146,7 @@ dependencies = [
 [[package]]
 name = "sdr-crypto"
 version = "0.1.0"
-source = "git+https://github.com/haloka/mini-sdr.git?rev=9a75f1119b88526d8375403e77be9c64b5a96e2c#9a75f1119b88526d8375403e77be9c64b5a96e2c"
+source = "git+https://github.com/haloka/mini-sdr.git?rev=6c0c898c0047dc1760b6b45ef02777e18701a15f#6c0c898c0047dc1760b6b45ef02777e18701a15f"
 dependencies = [
  "aws-lc-rs",
  "quinn",
@@ -2162,7 +2162,7 @@ dependencies = [
 [[package]]
 name = "sdr-fec"
 version = "0.1.0"
-source = "git+https://github.com/haloka/mini-sdr.git?rev=9a75f1119b88526d8375403e77be9c64b5a96e2c#9a75f1119b88526d8375403e77be9c64b5a96e2c"
+source = "git+https://github.com/haloka/mini-sdr.git?rev=6c0c898c0047dc1760b6b45ef02777e18701a15f#6c0c898c0047dc1760b6b45ef02777e18701a15f"
 dependencies = [
  "bytes",
  "sdr-wire",
@@ -2172,7 +2172,7 @@ dependencies = [
 [[package]]
 name = "sdr-orchestrator"
 version = "0.1.0"
-source = "git+https://github.com/haloka/mini-sdr.git?rev=9a75f1119b88526d8375403e77be9c64b5a96e2c#9a75f1119b88526d8375403e77be9c64b5a96e2c"
+source = "git+https://github.com/haloka/mini-sdr.git?rev=6c0c898c0047dc1760b6b45ef02777e18701a15f#6c0c898c0047dc1760b6b45ef02777e18701a15f"
 dependencies = [
  "aws-lc-rs",
  "sdr-wire",
@@ -2183,7 +2183,7 @@ dependencies = [
 [[package]]
 name = "sdr-quic"
 version = "0.1.0"
-source = "git+https://github.com/haloka/mini-sdr.git?rev=9a75f1119b88526d8375403e77be9c64b5a96e2c#9a75f1119b88526d8375403e77be9c64b5a96e2c"
+source = "git+https://github.com/haloka/mini-sdr.git?rev=6c0c898c0047dc1760b6b45ef02777e18701a15f#6c0c898c0047dc1760b6b45ef02777e18701a15f"
 dependencies = [
  "bytes",
  "quinn",
@@ -2201,7 +2201,7 @@ dependencies = [
 [[package]]
 name = "sdr-udp-relay"
 version = "0.1.0"
-source = "git+https://github.com/haloka/mini-sdr.git?rev=9a75f1119b88526d8375403e77be9c64b5a96e2c#9a75f1119b88526d8375403e77be9c64b5a96e2c"
+source = "git+https://github.com/haloka/mini-sdr.git?rev=6c0c898c0047dc1760b6b45ef02777e18701a15f#6c0c898c0047dc1760b6b45ef02777e18701a15f"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2216,7 +2216,7 @@ dependencies = [
 [[package]]
 name = "sdr-wire"
 version = "0.1.0"
-source = "git+https://github.com/haloka/mini-sdr.git?rev=9a75f1119b88526d8375403e77be9c64b5a96e2c#9a75f1119b88526d8375403e77be9c64b5a96e2c"
+source = "git+https://github.com/haloka/mini-sdr.git?rev=6c0c898c0047dc1760b6b45ef02777e18701a15f#6c0c898c0047dc1760b6b45ef02777e18701a15f"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",

@@ -84,6 +84,35 @@ where
     Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn deserialize_signal_legs<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<sdr_wire::PathLegDescriptor>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw_opt = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    let Some(items) = raw_opt else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if item
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            == Some("cnur_v2")
+        {
+            // Isolate retired `"cnur_v2"` legs on the persistent `/signal` stream so an
+            // un-upgraded node or legacy invite never disconnects `/signal` WS; the invite
+            // then flows cleanly into `apply_relay_invites` -> `reject_reason=unsupported_v2`.
+            continue;
+        }
+        let leg: sdr_wire::PathLegDescriptor =
+            serde_json::from_value(item).map_err(serde::de::Error::custom)?;
+        out.push(leg);
+    }
+    Ok(if out.is_empty() { None } else { Some(out) })
+}
+
 #[derive(Deserialize)]
 struct RawSignalFrame {
     #[serde(rename = "type")]
@@ -138,7 +167,7 @@ struct RawSignalFrame {
     hard_expire_in_ms: Option<u64>,
     #[serde(default)]
     udp_v3_obf_key_b64: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_signal_legs")]
     legs: Option<Vec<sdr_wire::PathLegDescriptor>>,
     #[serde(default)]
     proof: Option<SignedEnvelope>,
@@ -605,5 +634,32 @@ mod tests {
         assert_eq!(err3.auth_reject_kind(), Some(AuthRejectKind::PassportSuperseded));
         let _ = (WS_CLOSE_PASSPORT_EXPIRED, WS_CLOSE_PASSPORT_SUPERSEDED);
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn decode_signal_text_isolates_retired_cnur_v2_leg_without_killing_signal_ws() {
+        let v2_leg_frame = br#"{"type":"relay_invite","protocol_version":2,"transport":"udp","session_id":"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_","from_device_id":"33333333-3333-3333-3333-333333333333","relay_id":"jp-osaka-1","ws_path":"","expires_in_s":10,"sent_at":"2026-12-30T01:00:00Z","udp_addr":"203.0.113.50:3478","udp_session_token_b64":"kJGSk5SVlpeYmZqbnJ2enw","udp_binding_key_b64":"oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8","udp_max_payload_bytes":1232,"udp_idle_timeout_s":60,"legs":[{"leg_id":1,"kind":"cnur_v2","relay_id":"jp-osaka-1","udp_addr":"203.0.113.50:3478","priority":350,"max_quic_mtu":1200}]}"#;
+        let ev = decode_signal_text(v2_leg_frame)
+            .expect("retired cnur_v2 leg must not tear down /signal WS");
+        match ev {
+            SignalServerEvent::RelayInvite(inv) => {
+                assert_eq!(inv.transport, RelayTransportKind::Udp);
+                assert!(
+                    inv.cnur_v3_leg().is_none(),
+                    "retired cnur_v2 leg must yield no cnur_v3 leg so apply_relay_invites rejects with unsupported_v2"
+                );
+                assert!(inv.legs.is_none());
+            }
+            other => panic!("expected RelayInvite, got {other:?}"),
+        }
+
+        let v3_leg_frame = br#"{"type":"relay_invite","protocol_version":2,"transport":"udp","session_id":"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_","from_device_id":"33333333-3333-3333-3333-333333333333","relay_id":"jp-osaka-1","ws_path":"","expires_in_s":10,"sent_at":"2026-12-30T01:00:00Z","udp_addr":"203.0.113.50:3479","udp_session_token_b64":"kJGSk5SVlpc","udp_binding_key_b64":"oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8","udp_max_payload_bytes":1220,"udp_idle_timeout_s":60,"legs":[{"leg_id":1,"kind":"cnur_v3","relay_id":"jp-osaka-1","udp_addr":"203.0.113.50:3479","priority":320,"max_quic_mtu":1200,"udp_v3_obf_key_b64":"wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t8"}]}"#;
+        let ev3 = decode_signal_text(v3_leg_frame).expect("valid cnur_v3 invite must decode");
+        match ev3 {
+            SignalServerEvent::RelayInvite(inv) => {
+                assert!(inv.cnur_v3_leg().is_some());
+            }
+            other => panic!("expected RelayInvite, got {other:?}"),
+        }
     }
 }

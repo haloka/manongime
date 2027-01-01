@@ -80,24 +80,11 @@ pub use path_orchestrator::{
     SWITCH_COOLDOWN_MS, StrictDisconnectLifecyclePolicy, UDP_RELAY_BLOCK_FALLBACK_MS,
 };
 pub use relay_udp::{
-    CNUR_ACK_DOMAIN, CNUR_BIND_ACK_BYTES, CNUR_BIND_CHALLENGE_BYTES, CNUR_BIND_CONFIRM_BYTES,
-    CNUR_BIND_FLAG_PEER_BOUND, CNUR_BIND_REQ_BYTES, CNUR_BIND_RETRY_INTERVAL,
-    CNUR_BINDING_KEY_BYTES, CNUR_CONFIRM_DOMAIN, CNUR_COOKIE_BYTES, CNUR_COOKIE_DOMAIN,
-    CNUR_DATA_HEADER_BYTES, CNUR_DEFAULT_HANDSHAKE_TIMEOUT, CNUR_DEFAULT_IDLE_TIMEOUT,
-    CNUR_DEFAULT_KEEPALIVE_REBIND_INTERVAL, CNUR_MAC_BYTES, CNUR_MAGIC,
-    CNUR_MAX_DATA_PAYLOAD_BYTES, CNUR_MAX_WIRE_BYTES, CNUR_NONCE_BYTES,
-    CNUR_SESSION_TOKEN_BYTES, CNUR_SILENCE_REBIND_THRESHOLD, CNUR_TYPE_BIND_ACK,
-    CNUR_TYPE_BIND_CHALLENGE, CNUR_TYPE_BIND_CONFIRM, CNUR_TYPE_BIND_REQ, CNUR_TYPE_DATA,
-    CNUR_VERSION, CalleeRelayInviteDedupCache, CnurBindAck, CnurBindChallenge, CnurBindConfirm,
-    CnurBindReq, CnurBindingKey, CnurSessionCredentials, CnurSessionToken, CnurUdpRelayClient,
-    CnurV3BoundInfo, CnurV3ClientConfig, CnurV3Key, CnurV3ObfKey, CnurV3RelayClientHandle,
-    CnurV3RelayEvent, CnurV3SessionCredentials, CnurV3Token, CnurV3UdpRelayClient,
-    IME_FREE_WIRE_RATE_CAP_BPS, OsQuinnUdpIo, build_cnur_v3_credentials, compute_cnur_ack_mac,
-    compute_cnur_confirm_mac, compute_cnur_cookie24, compute_cnur_v3_initial_rtt,
-    decode_and_verify_bind_ack, decode_and_verify_bind_confirm, decode_bind_challenge,
-    decode_bind_req, decode_data_frame, encode_bind_ack, encode_bind_challenge,
-    encode_bind_confirm, encode_bind_req, encode_data_frame, resolve_udp_relay_addr,
-    spawn_cnur_v3_relay_client, spawn_udp_relay_bridge, spawn_udp_relay_bridge_with_roam,
+    CNUR_DEFAULT_IDLE_TIMEOUT, CNUR_V3_MAX_QUIC_PAYLOAD_BYTES, CNUR_V3_MAX_WIRE_BYTES,
+    CalleeRelayInviteDedupCache, CnurV3BoundInfo, CnurV3ClientConfig, CnurV3Key, CnurV3ObfKey,
+    CnurV3RelayClientHandle, CnurV3RelayEvent, CnurV3SessionCredentials, CnurV3Token,
+    CnurV3UdpRelayClient, IME_FREE_WIRE_RATE_CAP_BPS, OsQuinnUdpIo, build_cnur_v3_credentials,
+    compute_cnur_v3_initial_rtt, normalize_udp_addr, spawn_cnur_v3_relay_client,
 };
 pub use relay_ws::{
     MAX_RELAY_DATAGRAM_BYTES, PreparedRelayOpen, RELAY_IDLE_PING_INTERVAL, RELAY_PONG_TIMEOUT,
@@ -105,7 +92,6 @@ pub use relay_ws::{
     WS_CLOSE_DAILY_QUOTA_EXCEEDED, WS_CLOSE_MONTHLY_FUSE_TRIPPED, WS_CLOSE_PASSPORT_EXPIRED,
     WS_CLOSE_PASSPORT_SUPERSEDED, WS_CLOSE_POLICY_VIOLATION, WS_CLOSE_PROTOCOL_MISMATCH,
     WS_CLOSE_SUPERSEDED, open_relay_async, open_relay_reusable_async,
-    open_relay_reusable_with_transport_async,
 };
 pub use signal_ws::{
     SIGNAL_CONNECT_TIMEOUT, SIGNAL_WS_PATH, SignalPresenceFrame, SignalServerEvent, SignalWsConn,
@@ -1760,6 +1746,61 @@ mod tests {
             assert!(!err.is_unauthorized(), "non-401 error must not trigger unauthorized: {err}");
         }
         srv.join().unwrap();
+
+        assert!(
+            HubError::Status {
+                status: 503,
+                code: "udp_relay_v3_disabled".to_owned(),
+                message: "disabled".to_owned(),
+                retry_after_secs: None,
+            }
+            .is_udp_relay_disabled()
+        );
+        assert!(
+            HubError::Status {
+                status: 503,
+                code: "udp_relay_disabled".to_owned(),
+                message: "disabled".to_owned(),
+                retry_after_secs: None,
+            }
+            .is_udp_relay_disabled()
+        );
+        assert!(
+            !HubError::Status {
+                status: 503,
+                code: "monthly_fuse_tripped".to_owned(),
+                message: "fuse".to_owned(),
+                retry_after_secs: Some(60),
+            }
+            .is_udp_relay_disabled()
+        );
+        assert!(
+            HubError::Status {
+                status: 404,
+                code: "peer_offline".to_owned(),
+                message: "target offline".to_owned(),
+                retry_after_secs: None,
+            }
+            .is_peer_offline()
+        );
+        assert!(
+            !HubError::Status {
+                status: 404,
+                code: String::new(),
+                message: "not found".to_owned(),
+                retry_after_secs: None,
+            }
+            .is_peer_offline()
+        );
+        assert!(
+            !HubError::Status {
+                status: 503,
+                code: "peer_offline".to_owned(),
+                message: "wrong status".to_owned(),
+                retry_after_secs: None,
+            }
+            .is_peer_offline()
+        );
     }
 
     #[tokio::test]
@@ -2374,13 +2415,14 @@ mod tests {
         };
         let rm_env = sign_envelope(DOMAIN_RELAY_MAP, &rm_wire, &[&ck]).unwrap();
         let vrm = verify_relay_map(&rm_env, &ks, false).unwrap();
+        assert_eq!(vrm.nodes.len(), 1);
+        assert_eq!(vrm.nodes[0].id, "jp-osaka-1");
         assert_eq!(
-            vrm.resolve_relay_udp_target("jp-osaka-1", "relay-jp1.socie.link:3478"),
-            Ok("relay-jp1.socie.link:3478")
-        );
-        assert!(
-            vrm.resolve_relay_udp_target("jp-osaka-1", "evil.example.com:3478")
-                .is_err()
+            vrm.preferred_stun_hosts(),
+            vec![
+                "relay-jp1.socie.link:3478".to_owned(),
+                "v4.p.socie.link:3478".to_owned(),
+            ]
         );
 
         // Golden 6: RevocationProof v2 exact deterministic JSON & domain bytes.

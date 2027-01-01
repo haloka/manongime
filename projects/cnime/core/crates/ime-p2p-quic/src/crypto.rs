@@ -1063,6 +1063,96 @@ mod tests {
         assert!(dbg.contains("sdr_relay_map_v3_seq"));
         assert!(dbg.contains("has_sdr_relay_map_v3"));
     }
+
+    #[test]
+    fn legacy_credentials_json_with_redundant_cnur_v2_fields_deserializes_cleanly() {
+        let self_id = MlDsa87Identity::generate().unwrap();
+        let blob = DeviceCredentialsBlob::new_unlinked([0x42; 16], &self_id);
+        let mut val: serde_json::Value =
+            serde_json::from_slice(&blob.to_json_bytes().unwrap()).unwrap();
+
+        // Inject redundant legacy CNUR v2 fields on disk (both top-level unknown keys and
+        // `sdr_relay_map_v3.nodes[*]` with/without `udp_relay_addr`) to verify upgrade safety.
+        val["legacy_cnur_v2_field"] = serde_json::json!("198.51.100.10:3478");
+        val["sdr_relay_map_v3"] = serde_json::json!({
+            "version": 3,
+            "map_seq": 7,
+            "generated_at": 1_767_000_000_i64,
+            "expires_at": 1_767_086_400_i64,
+            "nodes": [
+                {
+                    "id": "jp-legacy-1",
+                    "region": "jp",
+                    "signal_base_url": "https://relay-jp1.example.com",
+                    "relay_ws_base_url": "wss://relay-jp1.example.com",
+                    "stun_addrs": ["198.51.100.10:3478"],
+                    "udp_relay_addr": "198.51.100.10:3478",
+                    "udp_relay_v3_addr": "198.51.100.10:3479",
+                    "priority": 10,
+                    "protocol_version": CNIME_NET_PROTOCOL_VERSION
+                },
+                {
+                    "id": "jp-v3-only-2",
+                    "region": "jp",
+                    "signal_base_url": "https://relay-jp2.example.com",
+                    "relay_ws_base_url": "wss://relay-jp2.example.com",
+                    "stun_addrs": ["198.51.100.11:3478"],
+                    "udp_relay_v3_addr": "198.51.100.11:3479",
+                    "priority": 20,
+                    "protocol_version": CNIME_NET_PROTOCOL_VERSION
+                }
+            ],
+            "kid": "ck-1",
+            "signature_b64": "AAAA"
+        });
+
+        let parsed = DeviceCredentialsBlob::from_json_bytes(&serde_json::to_vec(&val).unwrap())
+            .expect("legacy credentials JSON with redundant v2 fields must deserialize cleanly");
+        let v3_map = parsed
+            .sdr_relay_map_v3
+            .as_ref()
+            .expect("sdr_relay_map_v3 preserved");
+        assert_eq!(v3_map.nodes.len(), 2);
+        assert_eq!(v3_map.nodes[0].udp_relay_addr, "198.51.100.10:3478");
+        assert_eq!(v3_map.nodes[1].udp_relay_addr, "");
+        assert_eq!(
+            v3_map.nodes[1].udp_relay_v3_addr.as_deref(),
+            Some("198.51.100.11:3479")
+        );
+
+        // Also verify `RelayMapWire` tolerates both legacy present and omitted `udp_relay_addr`.
+        let rm_json = serde_json::json!({
+            "v": 2,
+            "pv": CNIME_NET_PROTOCOL_VERSION,
+            "map_seq": 2,
+            "generated_at": 1_767_000_000_i64,
+            "nodes": [
+                {
+                    "id": "n1",
+                    "region": "jp",
+                    "signal_base_url": "https://n1.example.com",
+                    "relay_ws_base_url": "wss://n1.example.com",
+                    "stun_addrs": ["198.51.100.10:3478"],
+                    "udp_relay_addr": "198.51.100.10:3478",
+                    "priority": 10,
+                    "protocol_version": CNIME_NET_PROTOCOL_VERSION
+                },
+                {
+                    "id": "n2",
+                    "region": "jp",
+                    "signal_base_url": "https://n2.example.com",
+                    "relay_ws_base_url": "wss://n2.example.com",
+                    "stun_addrs": ["198.51.100.11:3478"],
+                    "priority": 20,
+                    "protocol_version": CNIME_NET_PROTOCOL_VERSION
+                }
+            ]
+        });
+        let rm: crate::passport::RelayMapWire = serde_json::from_value(rm_json)
+            .expect("RelayMapWire with/without udp_relay_addr must deserialize cleanly");
+        assert_eq!(rm.nodes[0].udp_relay_addr, "198.51.100.10:3478");
+        assert_eq!(rm.nodes[1].udp_relay_addr, "");
+    }
 }
 
 #[must_use]

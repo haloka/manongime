@@ -119,7 +119,7 @@ impl RelaySlotGuard {
     }
 
     /// Consumes this wrapper and returns the underlying `sdr_udp_relay::RelaySlotGuard` for
-    /// zero-copy handoff to `sdr_udp_relay::CnurV3UdpRelayClient` / `CnurUdpRelayClient`.
+    /// zero-copy handoff to `sdr_udp_relay::CnurV3UdpRelayClient`.
     pub fn into_sdr_guard(mut self) -> Option<sdr_udp_relay::RelaySlotGuard> {
         let _ = self.closed_tx.send(true);
         if let Ok(mut map) = self.slot_closers.lock() {
@@ -358,7 +358,7 @@ impl P2pStunMuxHandle {
         map_target_for_socket(&self.send_sock, self.is_dual_stack, target).is_some()
     }
 
-    /// Allocates a raw `sdr_udp_relay::RelaySlotGuard` directly for zero-copy `CNUR v2/v3` clients.
+    /// Allocates a raw `sdr_udp_relay::RelaySlotGuard` directly for zero-copy `CNUR v3` clients.
     pub fn allocate_sdr_relay_slot(&self) -> io::Result<sdr_udp_relay::RelaySlotGuard> {
         self.sdr_mux.allocate_relay_slot()
     }

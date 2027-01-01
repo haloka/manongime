@@ -5,9 +5,9 @@
 //! 1. `:3479` CNUR v3 whitened UDP relay bind + `resolve_relay_udp_v3_target_async` verification
 //!    + `HybridBalanced` (`minisdr-ime/1-hyb768`) QUIC handshake + `0x0A` IME burst datagram
 //!    + `0x04` multi-turn CRDT v3 BiStream over the live Go relay.
-//! 2. `:3478` CNUR v2 fallback + `Cnsa2Strict` QUIC handshake over the live Go relay.
+//! 2. Explicit `400 cnur_v2_retired` rejection when requesting `cnur_version: 2` over UDP.
 //! 3. WSS fallback over the live Go relay.
-//! 4. Shared v2+v3 per-subject session cap (5th concurrent session returns HTTP `429`).
+//! 4. CNUR v3 per-subject session cap (5th concurrent session returns HTTP `429`).
 //!
 //! Set `CNIME_TEST_RELAY_BIN` to the compiled `bpimerelay` binary path to execute.
 //! When `CNIME_TEST_RELAY_BIN_REQUIRED=1`, missing binary fails the test instead of skipping.
@@ -23,18 +23,16 @@ use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use ime_ipc_protocol::{CancelPayload, Frame, MessageKind};
 use ime_p2p_quic::{
     AppAlpnNamespace, CNIME_NET_PROTOCOL_VERSION, CNIME_PROTO_HTTP_HEADER,
-    CNIME_PROTO_HTTP_HEADER_VALUE, ChannelKind, ClientKeySet, ClientPublicKey, CnurBindingKey,
-    CnurSessionCredentials, CnurSessionToken, CnurUdpRelayClient, CnurV3ClientConfig,
-    CryptoProfileId,
-    FecGroupAssembler, FecTier, HubClient, ImeBurstInnerHeaderV1, MlDsa87Identity, P2pClient,
-    P2pMultiProfileServer, PairedPeerRecord, RelayNodeClient, RelayTransportKind,
-    RelayWsConn, SdrControlBiStreamFrame, SdrWireMode, SignalPresenceFrame, SignalServerEvent,
-    SignalWsConn, SmallBurstFecSender, SyncEnvelope, TransportProfile, TrustPolicy,
-    UnifiedTrustState, build_cnur_v3_credentials, decode_ime_burst_wire, decode_strict_b64url,
-    encode_b64url, encode_hex, encode_ime_burst_message, format_uuid, read_sdr_control_frame,
-    read_sdr_stream_preamble, recv_cnip_datagram, resolve_udp_relay_addr, send_cnip_datagram,
-    spawn_cnur_v3_relay_client, spawn_relay_bridge, spawn_udp_relay_bridge,
-    write_sdr_control_envelope, write_sdr_stream_preamble,
+    CNIME_PROTO_HTTP_HEADER_VALUE, ChannelKind, ClientKeySet, ClientPublicKey, CnurV3ClientConfig,
+    CryptoProfileId, FecGroupAssembler, FecTier, HubClient, HubError, ImeBurstInnerHeaderV1,
+    MlDsa87Identity, P2pClient, P2pMultiProfileServer, PairedPeerRecord, RelayNodeClient,
+    RelayTransportKind, RelayWsConn, SdrControlBiStreamFrame, SdrWireMode, SignalPresenceFrame,
+    SignalServerEvent, SignalWsConn, SmallBurstFecSender, SyncEnvelope, TransportProfile,
+    TrustPolicy, UnifiedTrustState, build_cnur_v3_credentials, decode_ime_burst_wire,
+    encode_b64url, encode_hex, encode_ime_burst_message, format_uuid,
+    read_sdr_control_frame, read_sdr_stream_preamble,
+    spawn_cnur_v3_relay_client, spawn_relay_bridge, write_sdr_control_envelope,
+    write_sdr_stream_preamble,
 };
 use sdr_wire::{
     PathLegKind, RedactedSecretB64, SdrRelayMapNodeV3, SdrRelayMapV3,
@@ -215,10 +213,10 @@ fn local_bpimerelay_cnur_v3_hybrid_0x0a_0x04_v2_wss_and_429_e2e() {
     let obf_key_b64 = encode_b64url(&obf_key);
 
     let http_port = free_tcp_port();
-    let udp_v2_port = free_udp_port();
+    let stun_port = free_udp_port();
     let udp_v3_port = free_udp_port();
     let http_addr = format!("127.0.0.1:{http_port}");
-    let udp_v2_addr = format!("127.0.0.1:{udp_v2_port}");
+    let stun_addr = format!("127.0.0.1:{stun_port}");
     let udp_v3_addr = format!("127.0.0.1:{udp_v3_port}");
     let relay_base_url = format!("http://{http_addr}");
     let relay_ws_base_url = format!("ws://{http_addr}");
@@ -239,8 +237,7 @@ fn local_bpimerelay_cnur_v3_hybrid_0x0a_0x04_v2_wss_and_429_e2e() {
         .env("BP_IMERELAY_NODE_ID", node_id)
         .env("BP_IMERELAY_HOST", "127.0.0.1")
         .env("BP_IMERELAY_ADDR", &http_addr)
-        .env("BP_IMERELAY_STUN_ADDR", &udp_v2_addr)
-        .env("BP_IMERELAY_UDP_RELAY_ADDR", &udp_v2_addr)
+        .env("BP_IMERELAY_STUN_ADDR", &stun_addr)
         .env("BP_IMERELAY_UDP_RELAY_V3_LISTEN_ADDR", &udp_v3_addr)
         .env("BP_IMERELAY_UDP_RELAY_V3_ADDR", &udp_v3_addr)
         .env("BP_IMERELAY_UDP_RELAY_V3_OBF_KEY_B64", &obf_key_b64)
@@ -312,8 +309,8 @@ fn local_bpimerelay_cnur_v3_hybrid_0x0a_0x04_v2_wss_and_429_e2e() {
             region: "local".to_owned(),
             signal_base_url: relay_base_url.clone(),
             relay_ws_base_url: relay_ws_base_url.clone(),
-            stun_addrs: vec![udp_v2_addr.clone()],
-            udp_relay_addr: udp_v2_addr.clone(),
+            stun_addrs: vec![stun_addr.clone()],
+            udp_relay_addr: String::new(),
             udp_relay_v3_addr: Some(udp_v3_addr.clone()),
             udp_v3_obf_key_b64: Some(RedactedSecretB64::new(obf_key_b64.clone())),
             priority: 10,
@@ -666,99 +663,24 @@ fn local_bpimerelay_cnur_v3_hybrid_0x0a_0x04_v2_wss_and_429_e2e() {
         pc_server.stun_mux().close_relay_slot_for_addr(pc_vaddr);
 
         // =====================================================================
-        // 2. :3478 CNUR v2 fallback + Cnsa2Strict QUIC over live Go relay
+        // 2. Retired CNUR v2 request MUST be rejected with HTTP 400 cnur_v2_retired
         // =====================================================================
-        let v2_open = relay_cli
-            .open_relay_with_transport(&mob_passport, &pc_did, RelayTransportKind::Udp)
-            .expect("open_relay v2");
-        let pc_v2_inv = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match pc_sig.next_event().await.expect("pc signal v2") {
-                    SignalServerEvent::RelayInvite(inv) => break inv,
-                    _ => continue,
-                }
-            }
-        })
-        .await
-        .expect("pc v2 invite");
-        let v2_sa = resolve_udp_relay_addr(v2_open.udp_addr.trim(), true)
-            .await
-            .expect("resolve v2 addr");
-        let decode_16 = |s: &str| -> [u8; 16] {
-            decode_strict_b64url(s.trim()).unwrap().try_into().unwrap()
-        };
-        let decode_32 = |s: &str| -> [u8; 32] {
-            decode_strict_b64url(s.trim()).unwrap().try_into().unwrap()
-        };
-        let mob_v2_creds = CnurSessionCredentials {
-            relay_addr: v2_sa,
-            session_token: CnurSessionToken::new(decode_16(&v2_open.udp_session_token_b64)),
-            binding_key: CnurBindingKey::new(decode_32(&v2_open.udp_binding_key_b64)),
-            max_payload_bytes: v2_open.udp_max_payload_bytes,
-            idle_timeout: Duration::from_secs(v2_open.udp_idle_timeout_s.max(30)),
-        };
-        let pc_v2_creds = CnurSessionCredentials {
-            relay_addr: v2_sa,
-            session_token: CnurSessionToken::new(decode_16(&pc_v2_inv.udp_session_token_b64)),
-            binding_key: CnurBindingKey::new(decode_32(&pc_v2_inv.udp_binding_key_b64)),
-            max_payload_bytes: pc_v2_inv.udp_max_payload_bytes,
-            idle_timeout: Duration::from_secs(pc_v2_inv.udp_idle_timeout_s.max(30)),
-        };
-        let (_v2_stop_tx, v2_stop_rx) = watch::channel(false);
-        let (mob_v2_cli, pc_v2_cli) = tokio::join!(
-            CnurUdpRelayClient::bind_and_wait_peer(
-                mob_v2_creds,
-                true,
-                Duration::from_secs(3),
-                v2_stop_rx.clone()
+        let v2_err = relay_cli
+            .open_relay_sdr(&mob_passport, &pc_did, RelayTransportKind::Udp, Some(2))
+            .expect_err("cnur_version=2 must be explicitly rejected with 400 cnur_v2_retired");
+        assert!(
+            matches!(
+                v2_err,
+                HubError::Status { status: 400, ref code, .. } if code == "cnur_v2_retired"
             ),
-            CnurUdpRelayClient::bind_and_wait_peer(
-                pc_v2_creds,
-                true,
-                Duration::from_secs(3),
-                v2_stop_rx.clone()
-            ),
+            "expected HTTP 400 cnur_v2_retired, got: {v2_err:?}"
         );
-        let mob_v2_slot = mob_client.stun_mux().allocate_relay_slot().unwrap();
-        let mob_v2_vaddr = mob_v2_slot.virtual_addr();
-        let pc_v2_slot = pc_server.stun_mux().allocate_relay_slot().unwrap();
-        let pc_v2_vaddr = pc_v2_slot.virtual_addr();
-        let mob_v2_bridge = spawn_udp_relay_bridge(
-            mob_client.stun_mux().clone(),
-            mob_v2_slot,
-            mob_v2_cli.expect("mob v2 bind"),
-            v2_stop_rx.clone(),
-        );
-        let pc_v2_bridge = spawn_udp_relay_bridge(
-            pc_server.stun_mux().clone(),
-            pc_v2_slot,
-            pc_v2_cli.expect("pc v2 bind"),
-            v2_stop_rx.clone(),
-        );
-        let (mob_v2_q, srv_v2_q) = tokio::join!(
-            mob_client.connect_to_pinned(mob_v2_vaddr, &pc_fp, TransportProfile::UdpRelay),
-            pc_server.accept_multi_profile(),
-        );
-        let mob_v2_q = mob_v2_q.expect("Cnsa2Strict over CNUR v2");
-        let srv_v2_q = srv_v2_q.expect("accept v2").expect("v2 accepted");
-        send_cnip_datagram(&mob_v2_q, &req_frame).unwrap();
-        let got_v2 = tokio::time::timeout(Duration::from_secs(3), recv_cnip_datagram(&srv_v2_q.conn))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(got_v2.header.request_id, 901);
-        mob_v2_q.close(0u32.into(), b"idle");
-        srv_v2_q.conn.close(0u32.into(), b"idle");
-        mob_v2_bridge.abort();
-        pc_v2_bridge.abort();
-        mob_client.stun_mux().close_relay_slot_for_addr(mob_v2_vaddr);
-        pc_server.stun_mux().close_relay_slot_for_addr(pc_v2_vaddr);
 
         // =====================================================================
         // 3. WSS relay fallback over live Go relay
         // =====================================================================
         let wss_open = relay_cli
-            .open_relay_with_transport(&mob_passport, &pc_did, RelayTransportKind::Wss)
+            .open_relay(&mob_passport, &pc_did)
             .expect("open_relay wss");
         let pc_wss_inv = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -807,19 +729,13 @@ fn local_bpimerelay_cnur_v3_hybrid_0x0a_0x04_v2_wss_and_429_e2e() {
         pc_server.stun_mux().close_relay_slot_for_addr(pc_ws_vaddr);
 
         // =====================================================================
-        // 4. Shared v2 + v3 concurrent session cap (5th session -> HTTP 429)
+        // 4. CNUR v3 concurrent session cap (5th session -> HTTP 429)
         // =====================================================================
         let mut saw_429 = false;
-        for idx in 0..8_u8 {
-            let res = if idx % 2 == 0 {
-                relay_cli
-                    .open_relay_sdr(&mob_passport, &pc_did, RelayTransportKind::Udp, Some(3))
-                    .map(|_| ())
-            } else {
-                relay_cli
-                    .open_relay_with_transport(&mob_passport, &pc_did, RelayTransportKind::Udp)
-                    .map(|_| ())
-            };
+        for _idx in 0..8_u8 {
+            let res = relay_cli
+                .open_relay_sdr(&mob_passport, &pc_did, RelayTransportKind::Udp, Some(3))
+                .map(|_| ());
             if let Err(err) = res {
                 assert!(
                     err.is_daily_quota_exceeded() || err.to_string().contains("429"),
@@ -831,7 +747,7 @@ fn local_bpimerelay_cnur_v3_hybrid_0x0a_0x04_v2_wss_and_429_e2e() {
         }
         assert!(
             saw_429,
-            "combined v2 + v3 concurrent UDP relay cap must reject 5th+ session with HTTP 429"
+            "CNUR v3 concurrent UDP relay cap must reject 5th+ session with HTTP 429"
         );
 
         pc_server.close();

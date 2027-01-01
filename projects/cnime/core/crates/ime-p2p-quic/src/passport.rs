@@ -982,25 +982,6 @@ impl VerifiedRelayMap {
         Ok((node.relay_ws_base_url.as_str(), ws_path.to_owned()))
     }
 
-    /// Resolves and validates a Tier-3.5 UDP relay endpoint strictly against this ClientKey-verified
-    /// `RelayMap` (`udp_addr` MUST be non-empty and match `node.udp_relay_addr` identically).
-    pub fn resolve_relay_udp_target(
-        &self,
-        relay_id: &str,
-        udp_addr: &str,
-    ) -> Result<&str, EnvelopeError> {
-        let node = self
-            .find_node(relay_id)
-            .ok_or_else(|| EnvelopeError::UnknownRelayNode(relay_id.to_owned()))?;
-        let trimmed = udp_addr.trim();
-        if node.udp_relay_addr.is_empty() || trimmed != node.udp_relay_addr {
-            return Err(EnvelopeError::InvalidPayload(
-                "udp_addr does not match verified RelayMap node".to_owned(),
-            ));
-        }
-        Ok(node.udp_relay_addr.as_str())
-    }
-
     /// Returns STUN probe host list from the preferred node (or default dual-IP STUN hosts).
     #[must_use]
     pub fn preferred_stun_hosts(&self) -> Vec<String> {
@@ -1233,10 +1214,33 @@ impl VerifiedSdrRelayMapV3 {
     ) -> Result<(SocketAddr, [u8; 32]), EnvelopeError> {
         let (canonical_addr, obf_key) =
             self.verify_relay_udp_v3_spec(relay_id, offered_udp_addr, offered_obf_key_b64)?;
-        let resolved = crate::relay_udp::resolve_udp_relay_addr(canonical_addr, allow_test_local)
+        if let Ok(literal) = canonical_addr.parse::<SocketAddr>() {
+            let norm = normalize_udp_sockaddr(literal);
+            validate_resolved_udp_relay_sockaddr(norm, allow_test_local)?;
+            return Ok((norm, obf_key));
+        }
+        let resolved = tokio::net::lookup_host(canonical_addr)
             .await
-            .map_err(|e| EnvelopeError::InvalidPayload(e.to_string()))?;
-        Ok((resolved, obf_key))
+            .map_err(|_| {
+                EnvelopeError::InvalidPayload("failed to resolve udp_relay_v3_addr".to_owned())
+            })?;
+        let mut fallback_v6: Option<SocketAddr> = None;
+        for candidate in resolved {
+            let norm = normalize_udp_sockaddr(candidate);
+            if validate_resolved_udp_relay_sockaddr(norm, allow_test_local).is_err() {
+                continue;
+            }
+            if norm.is_ipv4() {
+                return Ok((norm, obf_key));
+            }
+            if fallback_v6.is_none() {
+                fallback_v6 = Some(norm);
+            }
+        }
+        let addr = fallback_v6.ok_or_else(|| {
+            EnvelopeError::InvalidPayload("no valid resolved udp_relay_v3_addr".to_owned())
+        })?;
+        Ok((addr, obf_key))
     }
 
     fn verify_relay_udp_v3_spec<'a>(

@@ -18,7 +18,7 @@ use crate::crypto::{
 use crate::pairing::strip_disallowed_and_truncate;
 use crate::passport::{
     ClientKeySet, EnvelopeError, NatType, SignedEnvelope, VerifiedPeerDirectory, VerifiedRelayMap,
-    VerifiedSdrRelayMapV3, decode_strict_b64url, inspect_passport_expiry_unix,
+    VerifiedSdrRelayMapV3, inspect_passport_expiry_unix,
     parse_canonical_uuid, parse_rfc3339_unix_secs, validate_kid, verify_peer_directory,
     verify_relay_map,
 };
@@ -123,7 +123,19 @@ impl HubError {
                 status: 503,
                 code,
                 ..
-            } if code == "udp_relay_disabled"
+            } if matches!(code.as_str(), "udp_relay_v3_disabled" | "udp_relay_disabled")
+        )
+    }
+
+    #[must_use]
+    pub fn is_peer_offline(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                status: 404,
+                code,
+                ..
+            } if code == "peer_offline"
         )
     }
 
@@ -1228,17 +1240,6 @@ impl RelayNodeClient {
         passport: &str,
         target_device_id: &[u8; 16],
     ) -> Result<RelayOpenResponse, HubError> {
-        self.open_relay_with_transport(passport, target_device_id, RelayTransportKind::Wss)
-    }
-
-    /// Requests an explicit single-transport (`"udp"` or `"wss"`) relay session via
-    /// `POST /api/v1/ime/relay/open`.
-    pub fn open_relay_with_transport(
-        &self,
-        passport: &str,
-        target_device_id: &[u8; 16],
-        transport: RelayTransportKind,
-    ) -> Result<RelayOpenResponse, HubError> {
         #[derive(Serialize)]
         struct OpenRelayReq {
             target_device_id: String,
@@ -1252,14 +1253,14 @@ impl RelayNodeClient {
             Some(auth.as_str()),
             &OpenRelayReq {
                 target_device_id: format_uuid(target_device_id),
-                transport,
+                transport: RelayTransportKind::Wss,
             },
         )?;
-        validate_relay_open_response(resp, transport)
+        validate_relay_open_response(resp, RelayTransportKind::Wss)
     }
 
     /// Requests a `mini-sdr` relay session (`CNUR v3` on `:3479` when `cnur_version == Some(3)`,
-    /// or `CNUR v2` / WSS) via `POST /api/v1/ime/relay/open` under the `ime_free` tier (`190 §6.4`).
+    /// or WSS) via `POST /api/v1/ime/relay/open` under the `ime_free` tier.
     pub fn open_relay_sdr(
         &self,
         passport: &str,
@@ -1384,36 +1385,10 @@ pub(crate) fn validate_relay_open_response(
             }
         }
         RelayTransportKind::Udp => {
-            if !resp.ws_path.is_empty()
-                && (!is_valid_relay_ws_path(&resp.ws_path)
-                    || resp.ws_path.strip_prefix(RELAY_WS_PATH_PREFIX)
-                        != Some(resp.session_id.as_str()))
-            {
-                return Err(HubError::Decode("invalid relay ws_path".to_owned()));
-            }
-            if resp.udp_addr.trim().is_empty() {
-                return Err(HubError::Decode("udp relay open missing udp_addr".to_owned()));
-            }
-            if resp.udp_session_token_b64.len() != 22
-                || decode_strict_b64url(&resp.udp_session_token_b64)
-                    .map_or(true, |b| b.len() != 16)
-            {
-                return Err(HubError::Decode(
-                    "invalid udp_session_token_b64 (must decode to 16 bytes)".to_owned(),
-                ));
-            }
-            if resp.udp_binding_key_b64.len() != 43
-                || decode_strict_b64url(&resp.udp_binding_key_b64).map_or(true, |b| b.len() != 32)
-            {
-                return Err(HubError::Decode(
-                    "invalid udp_binding_key_b64 (must decode to 32 bytes)".to_owned(),
-                ));
-            }
-            if !(1200..=1500).contains(&resp.udp_max_payload_bytes) {
-                return Err(HubError::Decode(
-                    "invalid udp_max_payload_bytes".to_owned(),
-                ));
-            }
+            return Err(HubError::Decode(
+                "legacy CNUR v2 UDP relay response is retired; use CNUR v3 via open_relay_sdr"
+                    .to_owned(),
+            ));
         }
     }
     Ok(resp)

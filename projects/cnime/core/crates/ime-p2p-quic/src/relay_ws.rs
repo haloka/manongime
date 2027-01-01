@@ -1701,25 +1701,6 @@ pub async fn open_relay_reusable_async(
     target_device_id_uuid: &str,
     timeout: Duration,
 ) -> Result<PreparedRelayOpen, HubError> {
-    open_relay_reusable_with_transport_async(
-        signal_base_url,
-        passport,
-        target_device_id_uuid,
-        RelayTransportKind::Wss,
-        timeout,
-    )
-    .await
-}
-
-/// Fully async, cancel-safe `POST /api/v1/ime/relay/open` client supporting explicit single-transport
-/// selection (`"udp"` or `"wss"`).
-pub async fn open_relay_reusable_with_transport_async(
-    signal_base_url: &str,
-    passport: &str,
-    target_device_id_uuid: &str,
-    transport: RelayTransportKind,
-    timeout: Duration,
-) -> Result<PreparedRelayOpen, HubError> {
     let target_bytes = parse_uuid_bytes(target_device_id_uuid.trim())?;
     let origin =
         parse_hub_origin(signal_base_url).map_err(|e| HubError::InvalidUrl(e.to_string()))?;
@@ -1732,7 +1713,7 @@ pub async fn open_relay_reusable_with_transport_async(
         proxy,
         passport,
         &target_bytes,
-        transport,
+        RelayTransportKind::Wss,
         timeout,
         None,
     )
